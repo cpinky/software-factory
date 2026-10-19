@@ -1,0 +1,28 @@
+[project]
+name = "cloudagent"
+version = "0.1.0"
+description = "Sandboxed cloud coding agent on Amazon Bedrock AgentCore Runtime"
+requires-python = ">=3.11"
+dependencies = [
+    "bedrock-agentcore>=0.1.0",
+    "strands-agents>=0.1.0",
+    "boto3>=1.34.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+desktop = ["pywebview>=5.0"]
+
+[project.scripts]
+cloudagent = "cli.main:main"
+cloudagent-desktop = "desktop.app:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["agent*", "cli*", "desktop*"]
+
+[tool.setuptools.package-data]
+desktop = ["ui/*"]

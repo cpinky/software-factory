@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CloudAgent</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M7 18.5h10.5a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 7.4 9.1 4.75 4.75 0 0 0 7 18.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+        <path d="m10.5 12.5-1.75 1.75 1.75 1.75M13.5 12.5l1.75 1.75-1.75 1.75" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>CloudAgent</span>
+    </div>
+
+    <button id="new-task-btn" class="btn btn-primary btn-block">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      New task
+      <kbd>⌘N</kbd>
+    </button>
+
+    <div class="search">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      <input id="search" type="search" placeholder="Search tasks" autocomplete="off" spellcheck="false">
+    </div>
+
+    <nav id="session-list" class="session-list" aria-label="Tasks"></nav>
+
+    <div class="scene-picker">
+      <div class="scene-dots" id="scene-dots" role="group" aria-label="Scenes"></div>
+      <div class="scene-caption"><b data-scene-num>01</b> <span data-scene-name>the desk</span></div>
+    </div>
+
+    <footer class="sidebar-footer">
+      <button id="settings-btn" class="btn btn-ghost btn-sm">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.8v1.6M8 12.6v1.6M14.2 8h-1.6M3.4 8H1.8M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1M12.4 12.4l-1.1-1.1M4.7 4.7 3.6 3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        Settings
+      </button>
+      <span id="conn" class="conn" title="Not checked yet"><span class="dot"></span><span id="conn-label">—</span></span>
+    </footer>
+  </aside>
+
+  <main class="main">
+    <!-- New task -->
+    <section id="view-new" class="view view-new">
+      <div class="new-wrap">
+        <div class="hero-row">
+          <div class="hero-copy">
+            <div class="eyebrow"><span class="scene-tag"><b data-scene-num>01</b> <span data-scene-name>the desk</span></span><span id="greeting">Welcome back</span></div>
+            <h1 class="hero">What should the agent <span class="mark">build</span> next?</h1>
+            <p class="lede">It clones the repo into a private cloud sandbox, makes the change, runs it, and commits. You review the diff before anything reaches GitHub.</p>
+          </div>
+          <div class="scene-mount hero-scene" data-mount="hero"></div>
+        </div>
+
+        <form id="new-form" class="new-card" autocomplete="off">
+          <textarea id="task-input" rows="5" placeholder="e.g. Add input validation to the signup form and a test for the empty-email case" required></textarea>
+          <div class="new-row">
+            <label class="field repo-field">
+              <span>Repository</span>
+              <input id="repo-input" list="recent-repos" placeholder="https://github.com/owner/repo" spellcheck="false" required>
+              <datalist id="recent-repos"></datalist>
+            </label>
+            <label class="field branch-field">
+              <span>Base branch</span>
+              <input id="branch-input" value="main" spellcheck="false">
+            </label>
+            <button id="start-btn" type="submit" class="btn btn-primary btn-lg">
+              Start task <kbd>⌘↩</kbd>
+            </button>
+          </div>
+        </form>
+
+        <div class="suggestions" id="suggestions">
+          <button type="button" class="chip">Add unit tests for the untested functions</button>
+          <button type="button" class="chip">Fix the failing build and explain the cause</button>
+          <button type="button" class="chip">Add a README section on local setup</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Session -->
+    <section id="view-session" class="view view-session" hidden>
+      <header class="session-header">
+        <div class="session-title">
+          <div class="scene-line"><span class="scene-tag"><b data-scene-num>02</b> <span data-scene-name>the workshop</span></span><span class="scene-mood" data-scene-mood></span></div>
+          <h2 id="s-title"></h2>
+          <div class="session-meta">
+            <span class="status-pill" id="s-status"></span>
+            <button class="meta-link" id="s-repo" type="button"></button>
+            <span class="meta-sep">·</span>
+            <span class="branch" id="s-branch"></span>
+          </div>
+        </div>
+        <div class="scene-mount band-scene" data-mount="band"></div>
+      </header>
+
+      <div class="tabs" role="tablist">
+        <button role="tab" class="tab" data-tab="conversation" aria-selected="true">Conversation <kbd>⌘1</kbd></button>
+        <button role="tab" class="tab" data-tab="changes" aria-selected="false">Changes <span class="tab-count" id="changes-count" hidden></span> <kbd>⌘2</kbd></button>
+        <button role="tab" class="tab" data-tab="terminal" aria-selected="false">Terminal <span class="tab-live" id="term-live" hidden></span> <kbd>⌘3</kbd></button>
+        <button role="tab" class="tab" data-tab="preview" aria-selected="false">Preview <span class="tab-live" id="preview-live" hidden></span> <kbd>⌘4</kbd></button>
+        <span class="spacer"></span>
+        <div class="session-actions">
+          <button id="view-pr-btn" class="btn btn-secondary" hidden>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4" cy="3.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="4" cy="12.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="12" cy="12.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M4 5.1v5.8M12 10.9V6.5a2 2 0 0 0-2-2H7.5m0 0L9 3m-1.5 1.5L9 6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            View pull request
+          </button>
+          <button id="create-pr-btn" class="btn btn-primary">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4" cy="3.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="4" cy="12.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="12" cy="12.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M4 5.1v5.8M12 10.9V6.5a2 2 0 0 0-2-2H7.5m0 0L9 3m-1.5 1.5L9 6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Create pull request
+          </button>
+          <div class="menu-wrap">
+            <button id="more-btn" class="btn btn-icon" aria-label="More actions" aria-haspopup="menu">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.2" fill="currentColor"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/><circle cx="12.5" cy="8" r="1.2" fill="currentColor"/></svg>
+            </button>
+            <div id="more-menu" class="menu" role="menu" hidden>
+              <button role="menuitem" data-action="copy-branch">Copy checkout command</button>
+              <button role="menuitem" data-action="rerun">New task on this repo</button>
+              <hr>
+              <button role="menuitem" data-action="stop">Shut down sandbox</button>
+              <button role="menuitem" data-action="delete" class="danger">Remove from list</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-conversation" class="tab-panel">
+        <div id="conversation" class="conversation"></div>
+        <div id="ended-banner" class="banner" hidden>
+          <div>
+            <strong>This sandbox has shut down.</strong>
+            <span>Sessions end after <span id="idle-mins">15</span> minutes idle. Pushed branches and PRs are safe; unpushed changes are gone.</span>
+          </div>
+          <button class="btn btn-secondary btn-sm" data-action="rerun">New task on this repo</button>
+        </div>
+        <form id="composer" class="composer">
+          <textarea id="composer-input" rows="1" placeholder="Ask for changes or give more direction…"></textarea>
+          <div class="composer-bar">
+            <span class="hint" id="composer-hint">⌘↩ to send</span>
+            <button id="send-btn" class="btn btn-primary btn-sm" type="submit">Send</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="tab-changes" class="tab-panel" hidden>
+        <div class="changes-toolbar">
+          <div id="changes-summary" class="changes-summary"></div>
+          <button id="refresh-diff" class="btn btn-ghost btn-sm">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.55M13 2.5V5h-2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Refresh
+          </button>
+        </div>
+        <div id="changes-body" class="changes-body"></div>
+      </div>
+
+      <div id="tab-terminal" class="tab-panel" hidden>
+        <div class="changes-toolbar term-toolbar">
+          <div class="changes-summary">
+            <span>Runs in the sandbox's checkout</span>
+            <span class="branch" id="term-branch"></span>
+          </div>
+          <button id="term-clear" class="btn btn-ghost btn-sm" type="button">Clear</button>
+        </div>
+        <div id="term-output" class="term" tabindex="-1"></div>
+        <form id="term-form" class="term-input" autocomplete="off">
+          <span class="term-prompt">$</span>
+          <input id="term-cmd" spellcheck="false" autocapitalize="off" placeholder="Run a command in the repo, e.g. python -m pytest">
+          <span class="hint" id="term-hint">↩ run · ↑ history</span>
+          <button id="term-run" class="btn btn-primary btn-sm" type="submit">Run</button>
+          <button id="term-stop" class="btn btn-danger btn-sm" type="button" hidden>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor"/></svg>
+            Stop <kbd>⌃C</kbd>
+          </button>
+        </form>
+      </div>
+
+      <div id="tab-preview" class="tab-panel" hidden>
+        <form id="pv-bar" class="pv-bar" autocomplete="off">
+          <span id="pv-server" class="pv-server"></span>
+          <label class="pv-url">
+            <span id="pv-host">localhost</span>
+            <input id="pv-path" value="/" spellcheck="false" aria-label="Page path">
+          </label>
+          <div class="seg" id="pv-viewport" role="radiogroup" aria-label="Viewport">
+            <button type="button" role="radio" data-vp="desktop" title="Desktop · 1280×800">
+              <svg viewBox="0 0 16 16"><rect x="1.75" y="2.75" width="12.5" height="8.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 14h5M8 11.5V14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+            <button type="button" role="radio" data-vp="tablet" title="Tablet · 820×1180">
+              <svg viewBox="0 0 16 16"><rect x="3" y="1.75" width="10" height="12.5" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M7 12h2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+            <button type="button" role="radio" data-vp="phone" title="Phone · 390×844">
+              <svg viewBox="0 0 16 16"><rect x="4.5" y="1.75" width="7" height="12.5" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M7 12h2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <label class="pv-check" title="Capture the whole scrollable page"><input type="checkbox" id="pv-full"> Full page</label>
+          <button id="pv-capture" class="btn btn-primary btn-sm" type="submit">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5.5A1.5 1.5 0 0 1 3.5 4h1.6l1-1.5h3.8l1 1.5h1.6A1.5 1.5 0 0 1 14 5.5v6A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><circle cx="8" cy="8.5" r="2.3" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
+            Capture <kbd>↩</kbd>
+          </button>
+          <div class="menu-wrap">
+            <button id="pv-more" class="btn btn-icon" type="button" aria-label="Server actions" aria-haspopup="menu">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.2" fill="currentColor"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/><circle cx="12.5" cy="8" r="1.2" fill="currentColor"/></svg>
+            </button>
+            <div id="pv-menu" class="menu" role="menu" hidden>
+              <button role="menuitem" data-pv="log">Show server log</button>
+              <button role="menuitem" data-pv="restart">Change command / restart</button>
+              <hr>
+              <button role="menuitem" data-pv="stop" class="danger">Stop the app</button>
+            </div>
+          </div>
+        </form>
+        <div id="pv-body" class="pv-body"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Settings -->
+<div id="settings-modal" class="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <h3 id="settings-title">Settings</h3>
+    <form id="settings-form">
+      <label class="field">
+        <span>Runtime ARN</span>
+        <input id="set-arn" spellcheck="false" placeholder="arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/cloudagent-xxxx">
+        <small>Printed by <code>deploy/deploy.sh</code>.</small>
+      </label>
+      <label class="field">
+        <span>Region</span>
+        <input id="set-region" spellcheck="false" placeholder="us-west-2">
+      </label>
+      <div class="field">
+        <span>Motion</span>
+        <div class="seg" id="motion-seg" role="radiogroup" aria-label="Motion">
+          <button type="button" role="radio" data-mode="full">Full</button>
+          <button type="button" role="radio" data-mode="calm">Calm</button>
+          <button type="button" role="radio" data-mode="off">Off</button>
+        </div>
+        <small>Scene animations, confetti, and the parallax. Calm keeps the scenes gently moving without confetti; Off holds them still.</small>
+      </div>
+      <div id="conn-result" class="conn-result"></div>
+      <div class="modal-actions">
+        <button type="button" id="test-conn" class="btn btn-secondary">Test connection</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Save</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Create PR -->
+<div id="pr-modal" class="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pr-title">
+    <h3 id="pr-title">Create pull request</h3>
+    <p class="muted">The agent pushes <span class="branch" id="pr-branch"></span> and opens a PR against <span class="branch" id="pr-base"></span>, writing the title and description from its work.</p>
+    <form id="pr-form">
+      <label class="field">
+        <span>Instructions <em>(optional)</em></span>
+        <input id="pr-note" placeholder="e.g. open it as a draft, mention issue #12">
+      </label>
+      <div class="modal-actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Create pull request</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Confirm -->
+<div id="confirm-modal" class="modal" hidden>
+  <div class="modal-card modal-sm" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+    <h3 id="confirm-title"></h3>
+    <p class="muted" id="confirm-body"></p>
+    <div class="modal-actions">
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+      <button type="button" class="btn btn-danger" id="confirm-ok"></button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<script src="scenes.js"></script>
+<script src="markdown.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

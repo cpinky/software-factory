@@ -1,0 +1,360 @@
+# The software factory
+
+The factory turns AWS Startup Factory from "one person steering one agent" into a
+team of agents working a shared backlog on their own. You label an issue in
+your tracker; an agent claims it, gathers the relevant code, writes the
+change, proves it against the repo's compiler, linter and tests, has it
+reviewed, and opens a pull request. Many agents do this at once without
+stepping on each other.
+
+![Architecture](factory-architecture.svg)
+
+Everything runs in your AWS account: sandboxes on Bedrock AgentCore Runtime,
+models on Bedrock, state in DynamoDB, orchestration on Lambda, EventBridge,
+SQS and API Gateway.
+
+## What happens to an issue
+
+1. **Intake.** Someone adds the `factory` label to an issue. The tracker's
+   webhook (or the one-minute poll) records it as a `READY` work item in
+   DynamoDB.
+2. **Claim.** The dispatcher takes a free agent slot for the project and
+   locks the item (see [the lock](#the-lock)). Only then does it start a
+   sandbox.
+3. **Context.** In the sandbox, the harness reads the issue and builds a
+   context pack before the model sees anything: the best-matching files with
+   their functions and classes, the import graph around them (what they
+   import, what imports them, their tests), HTTP routes and API schema
+   files, declared dependencies, and excerpts.
+4. **Code.** The agent works the issue. It can ask for more context
+   (`get_code_context`) and run the gate itself (`run_checks`).
+5. **Verify and self-correct.** The harness, not the model, runs the repo's
+   checks. For each failing check it captures stdout and stderr separately
+   and sends them straight back to the agent as its next message. This
+   repeats until everything passes or the fix rounds run out (5 by default).
+6. **Review.** A second agent with a fresh context reviews the diff against
+   the issue. Blocking findings go back to the coding agent, then step 5
+   runs again.
+7. **Publish.** Only now does anything leave the sandbox: the harness
+   re-checks the lock, pushes the branch and opens the pull request, with
+   the verification results in its description. The item becomes
+   `IN_REVIEW` and the lock is released.
+8. **After the PR.** A merge marks the item `DONE` and unblocks whatever
+   depended on it. A "changes requested" review, a failed CI run, or a
+   `/factory fix <instructions>` comment sends it back to an agent, which
+   continues on the same branch.
+
+If the checks never pass, nothing is pushed. The item becomes `FAILED`, the
+issue gets a comment with the failing output, and the work is kept as a
+patch in the artifacts bucket.
+
+## PRDs become sub-tasks
+
+Label an issue `factory` and `prd` (or run `cloudagent factory plan
+<project> <issue>`). A planning agent reads the PRD and the repo, then
+submits a task list: each task has a title, a description that stands on its
+own, acceptance criteria, likely files, and the tasks it depends on. The
+plan is rejected and sent back if it has cycles, unknown dependencies, or
+missing fields.
+
+Each task becomes an issue in your tracker with a `Depends on #…` line, and
+the dispatcher holds a task until everything it depends on has merged.
+Independent tasks run in parallel.
+
+By default the sub-tasks are created with the `factory:proposed` label and
+wait for a person: edit or close any you disagree with, then comment
+`/factory approve` on the PRD. Pass `--auto-approve-plans` when adding the
+project to skip that step.
+
+## The lock
+
+Two agents must never work the same item. The factory's lock is a lease on
+the item's DynamoDB record:
+
+- **Claiming is one conditional write.** `claim_item` sets the owner only if
+  the item is `READY` and holds no live lock. DynamoDB applies the write
+  atomically, so when two dispatchers race, exactly one succeeds and the
+  other is told the condition failed.
+- **The lease has to be renewed.** The working sandbox renews it every 60
+  seconds; it lasts 5 minutes. If the sandbox dies, the lease runs out and
+  the next tick hands the item to a fresh agent (up to 3 attempts, then
+  `FAILED`).
+- **Stale agents are fenced off.** Every claim increments a `fence` counter.
+  All of an agent's writes are conditional on it still being the owner with
+  the current fence, so an agent that stalled and lost its lease can't
+  overwrite its replacement, and it checks the lock before pushing.
+
+Agent slots (the per-project concurrency limit) are leases of the same kind,
+so a crashed agent's slot frees itself.
+
+Labels on the issue (`factory:in-progress`, `factory:in-review`,
+`factory:failed`) mirror the state for people watching the board. They are
+not the lock.
+
+## Setting it up
+
+The quickest way is the desktop app: `./install.sh`, then follow its setup
+wizard (AWS account, requirements, GitHub token, deploy) and connect a project
+from the Factory view. By hand:
+
+```bash
+./deploy/deploy.sh                       # image, runtime, and the factory stack
+pip install -e .
+
+cloudagent factory project add web \
+  --repo https://github.com/acme/web --webhook
+```
+
+`--webhook` creates the GitHub webhook for you (the token needs webhook
+admin rights on the repo). Without a webhook the factory still polls for
+labelled issues every two minutes, but it won't hear about reviews, CI
+failures or merges.
+
+Then label an issue `factory` and watch:
+
+```bash
+cloudagent factory status                # projects, agents at work
+cloudagent factory items web             # every item and what it's waiting on
+cloudagent factory show web 42 -v        # one item's history, check results, findings
+cloudagent factory artifacts web 42 --download ./run   # transcript, context pack, diff
+```
+
+### The desktop app
+
+Everything above is also in the desktop app (`cloudagent-desktop`, or
+`./desktop/make_app.sh` to install it): switch the sidebar to **Factory**.
+
+- **Connect a project** with the **+** beside the project list. It asks for
+  the repo and tracker and can create the GitHub webhook for you. Choose
+  **Create a new repo** to have the app create the repository on GitHub first
+  (private by default, with a first commit). The factory's GitHub token needs
+  permission to create repositories: the `repo` scope on a classic token, or
+  Administration write on a fine-grained one that covers all repositories.
+- **Board** shows the whole life of an issue, left to right: Backlog, Queued,
+  Working, In review, Needs attention and Done. Backlog holds the tracker's
+  open issues that haven't been handed to the agents (GitHub Issues
+  projects); **Hand to agents** on a card queues it. Cards under Working show
+  the pipeline step an agent is on, and queued cards say what they wait for.
+- Clicking a card opens it beside the board: every phase, the result of each
+  check, the reviewer's findings, the run's artifacts (transcript, context
+  pack, check output, patch), and a chat about that item. The item's number
+  at the top opens the issue in the tracker.
+- **New work starts in the box above the board** (⌘N), described below. The
+  tracker stays the source of truth: the app writes the issue there.
+- **Open PR**, **Request changes**, **Try it locally**, **Retry**
+  and **Approve plan** are buttons on the item; **Pause** and **Sync now** are
+  beside the tabs.
+- **Move to backlog** (beside the item's tabs) takes an item back from the
+  agents without closing anything: the issue stays open, its trigger label is
+  removed, and it returns to the Backlog column, where **Hand to agents**
+  queues it again. On Jira and Linear projects this button is **Cancel**.
+- **Close issue** drops the work for good: the issue is closed on GitHub as
+  not planned and leaves the board, and you can choose to close its open pull
+  request too (the branch is kept). GitHub Issues projects only.
+
+### Reviewing the diff before a pull request opens
+
+By default an agent opens the pull request itself once its checks pass. Turn
+on **Ask me before opening pull requests** in a project's Settings
+(`approve_before_pr`) to add a review gate: the agent still pushes its branch,
+so the work is safe on GitHub, but it stops there. The item waits under In
+review with a "review the diff" chip. Open it and:
+
+- **View diff** shows what the agent changed (also available on any item that
+  has run, gate or not).
+- **Try it locally** checks the branch out on your Mac through the item's chat.
+- **Open pull request** opens exactly the pull request the agent prepared,
+  with its description and check results.
+- **Request changes** sends it back to an agent on the same branch; the gate
+  holds again when that agent finishes.
+
+### Merge conflicts between agents
+
+Agents working in parallel each branch from the base branch as it was when
+they started, so the second pull request to touch the same lines stops merging
+cleanly when the first one merges. Each sync asks GitHub whether every open
+factory pull request still merges. When one doesn't, the item is flagged
+"merge conflict" and, with **Resolve merge conflicts automatically** on
+(`resolve_conflicts`, the default), sent back to an agent that merges the base
+branch into the pull request's branch, resolves the conflicts so both changes
+survive, and re-runs the checks before pushing. This counts as a rework round.
+An agent is asked once per state of the two branches; if the pull request
+still conflicts, or the rework limit is reached, the flag stays for a person
+to resolve (the item's chat can do it on your Mac). Work waiting at the review
+gate has no pull request yet, so it is checked once its pull request is open.
+
+To avoid conflicts in the first place, write "Depends on #N" in an issue: it
+waits until #N merges.
+
+### Projects that span several repositories
+
+A project has one repository that agents change. List the others it works
+with (the API a client calls, a shared schema, a design-token package) under
+**Related repositories** in the project's Settings, and agents get them as
+read-only context:
+
+- The picker offers the repositories the factory's GitHub token can read, and
+  **Suggested** shows the ones the project's own files refer to
+  (`.gitmodules`, `package.json`, `requirements.txt`, `pyproject.toml`,
+  `go.mod`, `Cargo.toml`, docker-compose files, the README). Nothing is added
+  until you add it. Up to eight.
+- Each one takes a short note ("the REST API this app calls"); it starts as
+  the repository's GitHub description. The note tells the agent when to look
+  there.
+- In the sandbox each is a shallow clone of its default branch at
+  `../related/<name>/`, with read-only files and no credentials. The agent is
+  told what each one is and shown its top level and the start of its README,
+  and reads further with its normal file tools. Nothing in a related
+  repository is ever pushed.
+- An issue that needs a change in a related repository still needs its own
+  issue in that repository's project; the agent does its side and says what
+  is needed on the other.
+
+### Describing work in your own words
+
+The box above a project's board takes a plain description ("let me pause the
+game with P"). The assistant model turns it into an issue draft, with a title,
+a description with acceptance criteria, and a choice of task or PRD, and
+shows it for you to check. Nothing is filed until you press **Hand to
+agents**; turn "Hand to agents now" off to save it to the Backlog column
+instead. If the model can't be reached the form opens with your words as the
+description, and **Write it myself** opens the same form without a draft. The Assistant chat can file issues the same way, and always asks
+before it does.
+
+### Asking about the code
+
+The **Assistant** tab in a project is a chat with a Bedrock model in your own
+AWS account. The model defaults to the one the agents use; change it in the
+box at the top of the chat (any inference profile or model id your account can
+call, saved as `assistant_model_id` in `~/.cloudagent/config.json`).
+
+It works through tools that run on your Mac, not in the agents' sandboxes:
+
+- it reads the project's board, so "the Tetris pull request" resolves to a branch and PR number;
+- it clones the repo into `~/.cloudagent/workspaces/<project>` with the project's GitHub token (used for the clone and fetch only, never written into the checkout) and switches to a branch or a pull request;
+- it lists, reads and searches the checked-out code;
+- it runs shell commands in the checkout, including long-running ones such as a dev server, and opens `localhost` URLs in your browser.
+
+Every work item also has its own chat: open the item and choose **Chat**. It
+is a separate conversation that already knows the issue, its branch and its
+pull request, so "run it", "what changed?" or "resolve the merge conflict and
+push" need no further explanation. In either chat the assistant can edit files
+in the checkout, commit and push a pull request's branch (never the base
+branch), or send the item back to its agent with instructions; pushing,
+sending back and filing issues each ask first, every time.
+
+Every command waits for you: **Run**, **Run everything in this chat**, or
+**Don't run**. File tools cannot leave the checkout. "Try it locally" on an
+item with a pull request opens the chat with that request filled in. **New
+chat** clears the conversation and stops anything left running; processes are
+also stopped when the app quits. Conversations are kept in
+`~/.cloudagent/assistant/<project>.json` (the project's) and
+`~/.cloudagent/assistant/<project>/items/` (one per item). All of a project's
+chats share one checkout, so let one finish before starting another that
+switches branches.
+
+### Other trackers
+
+The code always lives on GitHub (that's where agents push and open pull
+requests), but the issues can come from elsewhere:
+
+```bash
+# Jira Cloud - secret: {"email": "bot@acme.com", "token": "<API token>"}
+cloudagent factory project add web --repo https://github.com/acme/web \
+  --tracker jira --jira-url https://acme.atlassian.net --jira-project ENG \
+  --tracker-secret cloudagent/trackers/jira
+
+# Linear - secret: {"token": "lin_api_..."}
+cloudagent factory project add web --repo https://github.com/acme/web \
+  --tracker linear --linear-team ENG --tracker-secret cloudagent/trackers/linear
+```
+
+Name tracker secrets `cloudagent/trackers/...`; that prefix is what the
+factory's IAM roles are allowed to read. To add another tracker, implement
+the six methods of `factory/trackers/base.py:Tracker` and register the class
+in `factory/trackers/__init__.py`.
+
+The GitHub adapter is covered by tests against recorded API shapes. The Jira
+and Linear adapters follow the same interface and are tested for field
+mapping, but have not been run against a live Jira or Linear workspace yet.
+
+### Telling the factory how to check a repo
+
+The gate's checks come from the first of these that exists:
+
+1. the project's config: `--check lint="npm run lint" --check test="npm test" --setup "npm ci"`
+2. `.cloudagent/factory.json` in the repo:
+   `{"setup": ["npm ci"], "checks": [{"name": "test", "command": "npm test"}]}`
+3. detection from the repo's manifests: `package.json` scripts (lint,
+   typecheck, build, test), `pyproject.toml` (py_compile, ruff, mypy,
+   pytest), `go.mod`, `Cargo.toml`, or `Makefile` targets.
+
+Checks are run once before the agent starts. One that was already failing is
+reported but not held against the agent, so a broken main branch doesn't
+trap every task. A check whose tool isn't installed in the sandbox image
+(exit code 127) is skipped and called out in the pull request; add the
+toolchain to the `Dockerfile` to enforce it.
+
+## Steering it
+
+| From the tracker (comment) | From the CLI | Effect |
+| --- | --- | --- |
+| `/factory retry` | `factory retry <project> <item>` | Queue a failed or cancelled item again |
+| `/factory fix <instructions>` | | Rework an open pull request |
+| `/factory approve` (on a PRD) | `factory approve <project> <issue>` | Release planned sub-tasks |
+| `/factory cancel` | `factory cancel <project> <item>` | Take an item back from the agents: the issue stays open, loses the trigger label and returns to the backlog |
+| | `factory pause [project]` / `resume` | Stop starting new agents; running ones finish |
+| | `factory sync` | Run a scheduler tick now |
+
+Comment commands are only accepted from the repo's owner, members and
+collaborators.
+
+## Limits and safety
+
+Per project, all adjustable in its config (`factory/config.py:DEFAULTS`):
+
+| Setting | Default | What it bounds |
+| --- | --- | --- |
+| `max_agents` | 3 | sandboxes working the project at once |
+| `max_attempts` | 3 | fresh sandboxes tried before an item is `FAILED` |
+| `max_fix_iterations` | 5 | check-and-fix rounds inside one sandbox |
+| `max_review_rounds` | 2 | reviewer-and-fix rounds |
+| `max_rework_rounds` | 3 | times a PR is automatically reworked after review or CI |
+| `max_tokens` | 4,000,000 | model tokens per attempt |
+
+- **Who can start an agent.** Only issues carrying the trigger label are
+  picked up, and only people with triage rights can label. Treat the label
+  as "I've read this and it's safe to hand to an agent": the issue text goes
+  to the model, so don't label issues from strangers without reading them.
+- **What leaves the sandbox.** The checkout's git remote doesn't carry the
+  token in factory runs; the harness pushes after the gate. The sandbox's
+  IAM role can still read the token from Secrets Manager, so the microVM and
+  the token's scope remain the real boundaries, as in the interactive agent.
+- **Webhooks** are verified with HMAC-SHA256 against a generated secret
+  before anything is queued; unsigned requests get a 401.
+- **Monitoring.** The `cloudagent-factory` CloudWatch dashboard shows
+  throughput, fix rounds, reaped locks and token use. Alarms fire to the
+  `cloudagent-factory-alarms` SNS topic when an item fails, the scheduler
+  errors, or tracker events land in the dead-letter queue. Set
+  `FACTORY_ALARM_EMAIL` in `.env` to get them by email.
+
+## Where things live
+
+```
+factory/                shared by the Lambdas, the sandbox, and the CLI
+  store.py                DynamoDB: items, the lock, slots, audit trail
+  dispatch.py             the tick: reap, sync, dispatch
+  sync.py                 tracker and pull-request events -> item changes
+  handlers.py             Lambda entrypoints (webhook, events, tick)
+  planner.py              plan validation and sub-issue creation
+  trackers/               GitHub, Jira, Linear adapters
+agent/
+  factory_run.py          the in-sandbox pipeline for one item
+  context.py              code context: ranking, import graph, API routes
+  checks.py               check detection, runner, failure reports
+  review.py               the reviewer agent
+deploy/factory.yaml     the CloudFormation stack
+cli/factory.py          `cloudagent factory ...`
+desktop/factory_api.py  the desktop app's Factory view (UI in desktop/ui/factory.js)
+tests/                  pytest; `pip install -e '.[dev]' && pytest`
+```

@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Install CloudAgent.app into ~/Applications so it launches from Spotlight,
+# Install "AWS Startup Factory.app" into ~/Applications so it launches from Spotlight,
 # Launchpad, or the Dock. The bundle is a thin launcher that runs this
 # project's .venv, so re-run this script if you move the project folder.
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP="${1:-$HOME/Applications}/CloudAgent.app"
+APP="${1:-$HOME/Applications}/AWS Startup Factory.app"
+OLD_APP="${1:-$HOME/Applications}/CloudAgent.app"   # the launcher's name before the rename
 
 if [ ! -x "$PROJECT_ROOT/.venv/bin/python" ]; then
   echo "error: $PROJECT_ROOT/.venv not found - run: python3 -m venv .venv && .venv/bin/pip install -e '.[desktop]'" >&2
   exit 1
 fi
 
-rm -rf "$APP"
+rm -rf "$APP" "$OLD_APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -20,8 +21,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>CloudAgent</string>
-  <key>CFBundleDisplayName</key><string>CloudAgent</string>
+  <key>CFBundleName</key><string>AWS Startup Factory</string>
+  <key>CFBundleDisplayName</key><string>AWS Startup Factory</string>
   <key>CFBundleIdentifier</key><string>local.cloudagent.desktop</string>
   <key>CFBundleVersion</key><string>0.1.0</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
@@ -39,6 +40,7 @@ cat > "$APP/Contents/MacOS/CloudAgent" <<LAUNCH
 # Finder-launched apps don't inherit your shell env; AWS credentials still come
 # from ~/.aws, and the runtime ARN from ~/.cloudagent/config.json.
 cd "$PROJECT_ROOT"
+mkdir -p "\$HOME/.cloudagent"   # first launch: the log below lives here
 exec "$PROJECT_ROOT/.venv/bin/python" -m desktop.app >> "\$HOME/.cloudagent/desktop.log" 2>&1
 LAUNCH
 chmod +x "$APP/Contents/MacOS/CloudAgent"

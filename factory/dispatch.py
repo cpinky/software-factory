@@ -1,0 +1,205 @@
+"""The factory's heartbeat. Each tick:
+
+    1. reap    - items whose agent stopped renewing its lock go back in the
+                 queue (or to FAILED once they've used up their attempts)
+    2. cleanup - shut down sandboxes that reported they were finished
+    3. sync    - pull new and changed issues from each project's tracker
+    4. dispatch- give READY items to fresh sandboxes, up to each project's
+                 agent limit
+
+Ticks may overlap (the schedule, a webhook, and the CLI can all trigger one)
+because every decision that matters is a conditional write in store.py.
+"""
+
+import json
+import os
+import time
+import uuid
+
+import boto3
+from botocore.config import Config
+
+from . import board, metrics, store, sync, trackers
+from .config import REGION, project_setting
+
+# Never retry an invocation: a retry would start the same task twice.
+_RUNTIME_CONFIG = Config(connect_timeout=10, read_timeout=120, retries={"total_max_attempts": 1})
+
+
+def _runtime():
+    return boto3.client("bedrock-agentcore", region_name=REGION, config=_RUNTIME_CONFIG)
+
+
+def new_session_id() -> str:
+    # runtimeSessionId must be at least 33 characters.
+    return f"factory-{uuid.uuid4()}-{uuid.uuid4().hex[:8]}"
+
+
+def start_agent(session_id: str, payload: dict) -> None:
+    """Start a sandbox on the task and return once it has accepted it. The
+    agent then runs in the background of its session (see agent/factory_run.py)."""
+    response = _runtime().invoke_agent_runtime(
+        agentRuntimeArn=os.environ["AGENT_RUNTIME_ARN"], runtimeSessionId=session_id,
+        payload=json.dumps(payload).encode(), qualifier="DEFAULT",
+    )
+    for raw in response["response"].iter_lines():
+        line = raw.decode("utf-8", "replace").strip()
+        if line.startswith("data:"):
+            line = line[5:].strip()
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "accepted":
+            return
+        if isinstance(event, dict) and event.get("type") == "error":
+            raise RuntimeError(event.get("message", "the sandbox refused the task"))
+    raise RuntimeError("the sandbox closed the stream without accepting the task")
+
+
+def stop_session(session_id: str) -> None:
+    _runtime().stop_runtime_session(
+        agentRuntimeArn=os.environ["AGENT_RUNTIME_ARN"], runtimeSessionId=session_id, qualifier="DEFAULT")
+
+
+def reap(projects: dict) -> int:
+    """Recover items held by agents that died (their lock lease ran out)."""
+    now, reaped = int(time.time()), 0
+    for status in store.ACTIVE:
+        for item in store.query_status(status):
+            if item.get("lock_expires", 0) >= now:
+                continue
+            project = projects.get(item["project_id"], {})
+            exhausted = item.get("attempts", 0) >= project_setting(project, "max_attempts")
+            error = "the agent's sandbox stopped responding (lock expired)"
+            if not store.expire_lock(item, store.FAILED if exhausted else store.READY, error):
+                continue  # it renewed in time, or another tick got here first
+            reaped += 1
+            if item.get("session_id"):
+                store.session_finished(item["session_id"])
+            store.add_event(item["project_id"], item["item_id"], "reaped",
+                            error + ("; giving up" if exhausted else "; queued for another agent"))
+            metrics.emit("LocksReaped", project=item["project_id"])
+            if exhausted:
+                metrics.emit("ItemsFailed", project=item["project_id"])
+                if project:
+                    board.reflect(project, item["item_id"], board.FAILED, comment=(
+                        f"The factory gave up on this after {item.get('attempts')} attempts: {error}. "
+                        "Comment `/factory retry` to try again."))
+    return reaped
+
+
+def cleanup_sessions(stop=None) -> int:
+    stop = stop or stop_session
+    stopped = 0
+    for session_id in store.finished_sessions():
+        try:
+            stop(session_id)
+        except Exception as exc:  # noqa: BLE001 - already gone is fine
+            print(f"stop {session_id}: {exc}")
+        store.forget_session(session_id)
+        stopped += 1
+    return stopped
+
+
+def _deps_done(project: dict, item: dict, cache: dict) -> bool:
+    """True when every issue this item depends on is finished."""
+    for dep in item.get("deps") or []:
+        key = (project["id"], dep)
+        if key not in cache:
+            dep_item = store.get_item(project["id"], dep)
+            if dep_item:
+                cache[key] = dep_item["status"] == store.DONE
+            else:  # not a factory item: ask the tracker whether it's closed
+                try:
+                    issue = trackers.for_project(project).get_issue(dep)
+                    cache[key] = issue is None or not issue.open
+                except Exception as exc:  # noqa: BLE001
+                    print(f"could not check dependency {dep}: {exc}")
+                    cache[key] = False
+        if not cache[key]:
+            return False
+    return True
+
+
+def agent_payload(project: dict, item: dict, slot: int) -> dict:
+    return {
+        "action": "factory_run",
+        "project": {k: v for k, v in project.items() if k not in ("pk", "sk")},
+        "item": {k: item.get(k) for k in ("item_id", "kind", "title", "body", "url", "labels", "deps", "attempts",
+                                          "rework", "branch", "pr_number", "plan", "plan_issues")},
+        "lock": {"owner": item["lock_owner"], "fence": item["fence"], "slot": slot},
+    }
+
+
+def dispatch(projects: dict, start=None, deadline: float | None = None) -> int:
+    """Hand READY items to new sandboxes. Returns how many were started."""
+    start = start or start_agent
+    started, full, deps_cache = 0, set(), {}
+    for item in store.query_status(store.READY):
+        if deadline and time.time() > deadline:
+            break
+        pid, item_id = item["project_id"], item["item_id"]
+        project = projects.get(pid)
+        if not project or project_setting(project, "paused") or pid in full:
+            continue
+        if item.get("attempts", 0) >= project_setting(project, "max_attempts"):
+            if store.update_unlocked(pid, item_id, (store.READY,), status=store.FAILED):
+                metrics.emit("ItemsFailed", project=pid)
+                board.reflect(project, item_id, board.FAILED, comment=(
+                    f"The factory gave up on this after {item.get('attempts')} attempts"
+                    + (f": {item['error']}" if item.get("error") else "") + ". Comment `/factory retry` to try again."))
+            continue
+        if not _deps_done(project, item, deps_cache):
+            continue
+
+        session_id = new_session_id()
+        slot = store.acquire_slot(pid, project_setting(project, "max_agents"), session_id)
+        if slot is None:
+            full.add(pid)
+            continue
+        claimed = store.claim_item(pid, item_id, session_id)
+        if claimed is None:  # another dispatcher locked it between our query and now
+            store.release_slot(pid, slot, session_id)
+            continue
+
+        try:
+            start(session_id, agent_payload(project, claimed, slot))
+        except Exception as exc:  # noqa: BLE001 - put the item back for the next tick
+            store.update_locked(pid, item_id, session_id, claimed["fence"], status=store.READY, release=True,
+                                error=f"could not start a sandbox: {exc}"[:1000])
+            store.release_slot(pid, slot, session_id)
+            store.session_finished(session_id)
+            store.add_event(pid, item_id, "start_failed", str(exc))
+            continue
+
+        started += 1
+        what = "rework" if claimed.get("rework") else ("planning" if claimed.get("kind") == "prd" else "work")
+        store.add_event(pid, item_id, "claimed", f"agent {session_id[:16]} started {what} (attempt {claimed['attempts']})",
+                        session_id=session_id, fence=claimed["fence"], slot=slot)
+        metrics.emit("ItemsStarted", project=pid)
+        board.reflect(project, item_id, board.IN_PROGRESS)
+    return started
+
+
+def tick(do_sync: bool = True, deadline: float | None = None) -> dict:
+    projects = {p["id"]: p for p in store.list_projects()}
+    result = {"reaped": reap(projects), "stopped": cleanup_sessions(), "synced": 0, "started": 0}
+    if store.get_settings().get("paused"):
+        return {**result, "paused": True}
+
+    now = time.time()
+    for project in projects.values():
+        due = project.get("last_synced", 0) + project_setting(project, "poll_seconds") <= now
+        if not do_sync or not due or project_setting(project, "paused"):
+            continue
+        try:
+            sync.sync_project(project)
+            result["synced"] += 1
+            sync.check_conflicts(project)
+        except Exception as exc:  # noqa: BLE001 - one broken tracker must not stall the others
+            print(f"sync failed for {project['id']}: {exc}")
+            metrics.emit("SyncErrors", project=project["id"])
+
+    result["started"] = dispatch(projects, deadline=deadline)
+    return result

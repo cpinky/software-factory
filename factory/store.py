@@ -1,0 +1,396 @@
+"""Factory state in one DynamoDB table: projects, work items, locks, events.
+
+The important part is the lock. An agent may only work an item it has
+claimed, and claiming is a single conditional write, so DynamoDB itself
+decides which of two racing agents wins:
+
+    claim_item      READY and unlocked (or lock expired) -> CLAIMED, owned by us
+    renew_lock      extend the lease, only while we still own it
+    update_locked   any write by a worker, only while it still owns the lock
+    expire_lock     take an item away from a worker whose lease ran out
+
+Every claim also bumps `fence`, a counter that only goes up. A worker that
+stalls, loses its lease, and wakes up later still carries the old fence, so
+all of its writes fail from then on - it can't overwrite the agent that
+replaced it.
+
+Table layout (pk / sk):
+    PROJECT            / <project id>          project config
+    ITEMS#<project>    / <item id>             one work item per tracker issue
+    SLOTS#<project>    / <nnn>                 concurrency slots (leases too)
+    PRS#<project>      / <pr number>           pull request -> item id
+    EVENTS#<p>#<item>  / <time>#<random>       audit trail, expires by TTL
+    SESSIONS           / <session id>          sandboxes that finished, to shut down
+    FACTORY            / SETTINGS              global pause switch
+Index `status-index` (gsi1pk = STATUS#<status>, gsi1sk = priority#created#id)
+lists items by status in the order they should be worked.
+"""
+
+import datetime
+import time
+import uuid
+from decimal import Decimal
+
+import boto3
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+
+from . import config
+
+READY = "READY"            # waiting for an agent
+CLAIMED = "CLAIMED"        # locked by the dispatcher, sandbox starting
+RUNNING = "RUNNING"        # an agent is working on it
+IN_REVIEW = "IN_REVIEW"    # pull request open, waiting for humans / CI
+PLANNED = "PLANNED"        # a PRD whose sub-tasks have been created
+DONE = "DONE"              # merged / closed
+FAILED = "FAILED"          # gave up; needs a human
+CANCELLED = "CANCELLED"    # trigger label removed or PR closed unmerged
+
+ACTIVE = (CLAIMED, RUNNING)
+TERMINAL = (DONE, CANCELLED, PLANNED)
+ALL_STATUSES = (READY, CLAIMED, RUNNING, IN_REVIEW, PLANNED, DONE, FAILED, CANCELLED)
+
+_table = None
+
+
+def table():
+    global _table
+    if _table is None:
+        _table = boto3.resource("dynamodb", region_name=config.REGION).Table(config.TABLE_NAME)
+    return _table
+
+
+def reset() -> None:
+    """Forget the cached table handle (tests, or after changing config)."""
+    global _table
+    _table = None
+
+
+def _plain(value):
+    """DynamoDB hands numbers back as Decimal; turn them into int/float."""
+    if isinstance(value, Decimal):
+        return int(value) if value % 1 == 0 else float(value)
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_plain(v) for v in value]
+    return value
+
+
+def _stored(value):
+    """The reverse: DynamoDB rejects floats and empty sets."""
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, dict):
+        return {k: _stored(v) for k, v in value.items() if v is not None}
+    if isinstance(value, (list, tuple, set)):
+        return [_stored(v) for v in value]
+    return value
+
+
+def _iso(ts: float | None = None) -> str:
+    return datetime.datetime.fromtimestamp(ts or time.time(), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _lost(exc: ClientError) -> bool:
+    return exc.response["Error"]["Code"] == "ConditionalCheckFailedException"
+
+
+def _query_all(**kwargs) -> list[dict]:
+    items, start = [], None
+    while True:
+        if start:
+            kwargs["ExclusiveStartKey"] = start
+        page = table().query(**kwargs)
+        items.extend(page.get("Items", []))
+        start = page.get("LastEvaluatedKey")
+        if not start or ("Limit" in kwargs and len(items) >= kwargs["Limit"]):
+            return _plain(items)
+
+
+def _update(key: dict, sets: dict, removes: tuple = (), adds: dict | None = None,
+            condition: str | None = None, names: dict | None = None, values: dict | None = None) -> dict | None:
+    """One conditional UpdateItem. Returns the new item, or None when the
+    condition didn't hold (someone else owns the item, or it moved on)."""
+    names, values, parts = dict(names or {}), dict(values or {}), []
+    if sets:
+        clauses = []
+        for i, (attr, value) in enumerate(sets.items()):
+            names[f"#s{i}"], values[f":s{i}"] = attr, _stored(value)
+            clauses.append(f"#s{i} = :s{i}")
+        parts.append("SET " + ", ".join(clauses))
+    if adds:
+        clauses = []
+        for i, (attr, value) in enumerate(adds.items()):
+            names[f"#a{i}"], values[f":a{i}"] = attr, value
+            clauses.append(f"#a{i} :a{i}")
+        parts.append("ADD " + ", ".join(clauses))
+    if removes:
+        for i, attr in enumerate(removes):
+            names[f"#r{i}"] = attr
+        parts.append("REMOVE " + ", ".join(f"#r{i}" for i in range(len(removes))))
+    kwargs = {"Key": key, "UpdateExpression": " ".join(parts), "ReturnValues": "ALL_NEW"}
+    if names:
+        kwargs["ExpressionAttributeNames"] = names
+    if values:
+        kwargs["ExpressionAttributeValues"] = values
+    if condition:
+        kwargs["ConditionExpression"] = condition
+    try:
+        return _plain(table().update_item(**kwargs)["Attributes"])
+    except ClientError as exc:
+        if _lost(exc):
+            return None
+        raise
+
+
+# ---- settings and projects -------------------------------------------------
+
+def get_settings() -> dict:
+    return _plain(table().get_item(Key={"pk": "FACTORY", "sk": "SETTINGS"}).get("Item") or {})
+
+
+def set_paused(paused: bool) -> None:
+    _update({"pk": "FACTORY", "sk": "SETTINGS"}, {"paused": paused, "updated_at": _iso()})
+
+
+def put_project(project: dict) -> None:
+    item = _stored({**project, "pk": "PROJECT", "sk": project["id"], "updated_at": _iso()})
+    table().put_item(Item=item)
+
+
+def update_project(project_id: str, **attrs) -> None:
+    _update({"pk": "PROJECT", "sk": project_id}, attrs, condition="attribute_exists(pk)")
+
+
+def get_project(project_id: str) -> dict | None:
+    return _plain(table().get_item(Key={"pk": "PROJECT", "sk": project_id}).get("Item"))
+
+
+def list_projects() -> list[dict]:
+    return _query_all(KeyConditionExpression=Key("pk").eq("PROJECT"))
+
+
+def delete_project(project_id: str) -> None:
+    table().delete_item(Key={"pk": "PROJECT", "sk": project_id})
+
+
+# ---- work items ------------------------------------------------------------
+
+def _item_key(project_id: str, item_id: str) -> dict:
+    return {"pk": f"ITEMS#{project_id}", "sk": str(item_id)}
+
+
+def _sort_key(priority: int, created_at: str, item_id: str) -> str:
+    return f"{max(0, min(9, int(priority)))}#{created_at}#{item_id}"
+
+
+def get_item(project_id: str, item_id: str) -> dict | None:
+    return _plain(table().get_item(Key=_item_key(project_id, item_id), ConsistentRead=True).get("Item"))
+
+
+def list_items(project_id: str) -> list[dict]:
+    return _query_all(KeyConditionExpression=Key("pk").eq(f"ITEMS#{project_id}"))
+
+
+def query_status(status: str, limit: int | None = None) -> list[dict]:
+    """Items in `status`, highest priority first, oldest first within one."""
+    kwargs = {"IndexName": "status-index", "KeyConditionExpression": Key("gsi1pk").eq(f"STATUS#{status}")}
+    if limit:
+        kwargs["Limit"] = limit
+    return _query_all(**kwargs)
+
+
+def upsert_item(project_id: str, item_id: str, fields: dict) -> dict | None:
+    """Record a tracker issue. A new issue becomes a READY item; an existing
+    one only has its description refreshed - its status and lock are never
+    touched here, so a sync can't disturb an agent mid-task. Returns None when
+    the item is new, otherwise the item as it was before the refresh."""
+    key = _item_key(project_id, item_id)
+    priority = fields.get("priority", 5)
+    existing = get_item(project_id, item_id)
+    if existing is None:
+        now = _iso()
+        item = _stored({
+            **fields, **key, "project_id": project_id, "item_id": str(item_id), "kind": fields.get("kind", "task"),
+            "status": READY, "gsi1pk": f"STATUS#{READY}", "gsi1sk": _sort_key(priority, now, item_id),
+            "priority": priority, "attempts": 0, "fence": 0, "created_at": now, "updated_at": now,
+        })
+        try:
+            table().put_item(Item=item, ConditionExpression="attribute_not_exists(pk)")
+            return None
+        except ClientError as exc:
+            if not _lost(exc):
+                raise
+            existing = get_item(project_id, item_id) or {}
+
+    refreshed = {k: v for k, v in fields.items() if k != "kind" and v is not None}
+    refreshed["gsi1sk"] = _sort_key(priority, existing.get("created_at", _iso()), item_id)
+    _update(key, refreshed, condition="attribute_exists(pk)")
+    # Whether an issue is a PRD or a task can only change before work starts.
+    if fields.get("kind") and fields["kind"] != existing.get("kind"):
+        _update(key, {"kind": fields["kind"]}, condition="#st = :ready AND attribute_not_exists(lock_owner)",
+                names={"#st": "status"}, values={":ready": READY})
+    return existing
+
+
+def claim_item(project_id: str, item_id: str, owner: str, ttl: int | None = None) -> dict | None:
+    """Atomically lock a READY item for `owner`. Returns the locked item
+    (carrying the new `fence`), or None if another agent got there first."""
+    now = int(time.time())
+    return _update(
+        _item_key(project_id, item_id),
+        {"status": CLAIMED, "gsi1pk": f"STATUS#{CLAIMED}", "lock_owner": owner, "session_id": owner,
+         "lock_expires": now + (ttl or config.LOCK_TTL_SECONDS), "claimed_at": _iso(now), "updated_at": _iso(now),
+         "phase": "starting"},
+        adds={"fence": 1, "attempts": 1},
+        removes=("error",),
+        condition="#st = :ready AND (attribute_not_exists(lock_owner) OR lock_expires < :now)",
+        names={"#st": "status"}, values={":ready": READY, ":now": now},
+    )
+
+
+_OWNED = "lock_owner = :owner AND fence = :fence"
+
+
+def renew_lock(project_id: str, item_id: str, owner: str, fence: int, ttl: int | None = None) -> bool:
+    """Extend our lease. False means we no longer own the item and must stop."""
+    return _update(
+        _item_key(project_id, item_id), {"lock_expires": int(time.time()) + (ttl or config.LOCK_TTL_SECONDS)},
+        condition=_OWNED, values={":owner": owner, ":fence": fence},
+    ) is not None
+
+
+def update_locked(project_id: str, item_id: str, owner: str, fence: int, status: str | None = None,
+                  release: bool = False, **attrs) -> bool:
+    """Write to an item we hold. Fails (returns False) if we lost the lock,
+    which is the signal to stop working and publish nothing."""
+    sets = {**attrs, "updated_at": _iso()}
+    if status:
+        sets.update({"status": status, "gsi1pk": f"STATUS#{status}"})
+    return _update(
+        _item_key(project_id, item_id), sets, removes=("lock_owner", "lock_expires") if release else (),
+        condition=_OWNED, values={":owner": owner, ":fence": fence},
+    ) is not None
+
+
+def update_unlocked(project_id: str, item_id: str, expect: tuple, status: str | None = None,
+                    removes: tuple = (), **attrs) -> bool:
+    """Move an item nobody is working on (e.g. IN_REVIEW -> DONE on merge).
+    Only applies when the item is in one of `expect` and holds no live lock."""
+    now = int(time.time())
+    names = {"#st": "status"}
+    values = {f":e{i}": s for i, s in enumerate(expect)}
+    values[":now"] = now
+    sets = {**attrs, "updated_at": _iso(now)}
+    if status:
+        sets.update({"status": status, "gsi1pk": f"STATUS#{status}"})
+    return _update(
+        _item_key(project_id, item_id), sets, removes=removes,
+        condition=f"#st IN ({', '.join(f':e{i}' for i in range(len(expect)))}) "
+                  "AND (attribute_not_exists(lock_owner) OR lock_expires < :now)",
+        names=names, values=values,
+    ) is not None
+
+
+def expire_lock(item: dict, status: str, error: str) -> bool:
+    """Take an item away from a worker whose lease has run out. Conditional on
+    the lease still being the expired one we saw, so a worker that renewed in
+    the meantime keeps its item."""
+    now = int(time.time())
+    return _update(
+        _item_key(item["project_id"], item["item_id"]),
+        {"status": status, "gsi1pk": f"STATUS#{status}", "error": error, "updated_at": _iso(now)},
+        removes=("lock_owner", "lock_expires"),
+        condition="lock_owner = :owner AND fence = :fence AND lock_expires < :now",
+        values={":owner": item.get("lock_owner", ""), ":fence": item.get("fence", 0), ":now": now},
+    ) is not None
+
+
+# ---- finished sandboxes ------------------------------------------------------
+
+def session_finished(session_id: str) -> None:
+    """Note that a sandbox is done, so the next tick can shut it down instead
+    of leaving it to idle out."""
+    table().put_item(Item={"pk": "SESSIONS", "sk": session_id, "ttl": int(time.time()) + 86400})
+
+
+def finished_sessions() -> list[str]:
+    return [s["sk"] for s in _query_all(KeyConditionExpression=Key("pk").eq("SESSIONS"))]
+
+
+def forget_session(session_id: str) -> None:
+    table().delete_item(Key={"pk": "SESSIONS", "sk": session_id})
+
+
+# ---- concurrency slots -----------------------------------------------------
+
+def acquire_slot(project_id: str, limit: int, owner: str, ttl: int | None = None) -> int | None:
+    """Take one of the project's `limit` agent slots, or None if all are in
+    use. Slots are leases like item locks, so a crashed agent's slot frees
+    itself."""
+    now = int(time.time())
+    for n in range(limit):
+        try:
+            table().put_item(
+                Item={"pk": f"SLOTS#{project_id}", "sk": f"{n:03d}", "lock_owner": owner,
+                      "lock_expires": now + (ttl or config.LOCK_TTL_SECONDS)},
+                ConditionExpression="attribute_not_exists(pk) OR lock_expires < :now",
+                ExpressionAttributeValues={":now": now},
+            )
+            return n
+        except ClientError as exc:
+            if not _lost(exc):
+                raise
+    return None
+
+
+def renew_slot(project_id: str, slot: int, owner: str, ttl: int | None = None) -> bool:
+    return _update(
+        {"pk": f"SLOTS#{project_id}", "sk": f"{slot:03d}"},
+        {"lock_expires": int(time.time()) + (ttl or config.LOCK_TTL_SECONDS)},
+        condition="lock_owner = :owner", values={":owner": owner},
+    ) is not None
+
+
+def release_slot(project_id: str, slot: int, owner: str) -> None:
+    try:
+        table().delete_item(
+            Key={"pk": f"SLOTS#{project_id}", "sk": f"{slot:03d}"},
+            ConditionExpression="lock_owner = :owner", ExpressionAttributeValues={":owner": owner},
+        )
+    except ClientError as exc:
+        if not _lost(exc):
+            raise
+
+
+def busy_slots(project_id: str) -> int:
+    now = int(time.time())
+    return sum(1 for s in _query_all(KeyConditionExpression=Key("pk").eq(f"SLOTS#{project_id}"))
+               if s.get("lock_expires", 0) >= now)
+
+
+# ---- pull request lookup ---------------------------------------------------
+
+def link_pr(project_id: str, pr_number: int, item_id: str) -> None:
+    table().put_item(Item={"pk": f"PRS#{project_id}", "sk": str(pr_number), "item_id": str(item_id)})
+
+
+def item_for_pr(project_id: str, pr_number: int) -> dict | None:
+    link = table().get_item(Key={"pk": f"PRS#{project_id}", "sk": str(pr_number)}).get("Item")
+    return get_item(project_id, link["item_id"]) if link else None
+
+
+# ---- audit trail -----------------------------------------------------------
+
+def add_event(project_id: str, item_id: str, kind: str, message: str, **data) -> None:
+    now = time.time()
+    table().put_item(Item=_stored({
+        "pk": f"EVENTS#{project_id}#{item_id}", "sk": f"{_iso(now)}#{uuid.uuid4().hex[:8]}",
+        "kind": kind, "message": message[:2000], "data": data or None, "at": _iso(now),
+        "ttl": int(now) + config.EVENT_TTL_DAYS * 86400,
+    }))
+
+
+def list_events(project_id: str, item_id: str) -> list[dict]:
+    return _query_all(KeyConditionExpression=Key("pk").eq(f"EVENTS#{project_id}#{item_id}"))

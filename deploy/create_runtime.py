@@ -31,9 +31,12 @@ lifecycle = {
 }
 
 env_vars = {}
-for key in ("GITHUB_TOKEN_SECRET_ID", "BEDROCK_MODEL_ID", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"):
+for key in ("GITHUB_TOKEN_SECRET_ID", "BEDROCK_MODEL_ID", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+            "FACTORY_TABLE", "FACTORY_BUCKET"):
     if os.environ.get(key):
         env_vars[key] = os.environ[key]
+if env_vars.get("FACTORY_TABLE"):
+    env_vars["FACTORY_REGION"] = region
 
 
 def find_existing_id() -> str | None:

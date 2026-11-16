@@ -1,0 +1,657 @@
+"""The desktop app's window onto the software factory.
+
+`FactoryApi` is mixed into `desktop.app.Api`; every public method is callable
+from the UI as `pywebview.api.factory_*`. Like `cloudagent factory ...`, these
+talk to the factory's DynamoDB table directly with your AWS credentials; the
+table and bucket names come from the CloudFormation stack deploy/deploy.sh
+created.
+
+Nothing here imports pywebview, so it can be tested without a window.
+"""
+
+import base64
+import calendar
+import json
+import os
+import re
+import threading
+import time
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+from factory import board, config, http, secrets, store, sync, trackers
+from factory.config import DEFAULTS, project_setting
+from factory.trackers.github import API as GITHUB_API
+from factory.trackers.github import GitHub, repo_from_url
+
+WEBHOOK_EVENTS = ["issues", "issue_comment", "pull_request", "pull_request_review", "check_suite"]
+STACK_CACHE_SECONDS = 300
+MAX_ARTIFACT_BYTES = 600_000
+ACTIVITY_ITEMS = 12        # items whose history feeds a project's Activity tab
+DONE_ON_BOARD = 40         # finished items kept on the board, newest first
+BACKLOG_CACHE_SECONDS = 20 # the board polls every few seconds; the tracker's API shouldn't be
+
+MAX_RELATED_REPOS = 8
+# Where a repo names the other repos it belongs with.
+_REFERENCE_FILES = (".gitmodules", "package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml",
+                    "docker-compose.yml", "docker-compose.yaml", "README.md", ".github/workflows/ci.yml")
+_GITHUB_REF = re.compile(r"github\.com[/:]([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)")
+_PROJECT_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
+_REPO_URL = re.compile(r"^https://github\.com/[^/\s]+/[^/\s]+?(\.git)?/?$")
+_REPO_NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+# Limits a project can override, with the range the form accepts.
+_LIMITS = {
+    "max_agents": (1, 20), "max_attempts": (1, 10), "max_fix_iterations": (0, 20), "max_review_rounds": (0, 10),
+    "max_rework_rounds": (0, 10), "max_tokens": (100_000, 50_000_000),
+}
+
+
+def _ts(iso: str | None) -> float | None:
+    if not iso:
+        return None
+    try:
+        return calendar.timegm(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return None
+
+
+def _blocked_by(item: dict, by_id: dict) -> list[str]:
+    return [d for d in item.get("deps") or [] if by_id.get(d, {}).get("status") not in (store.DONE, None)]
+
+
+def _aws_message(exc: Exception) -> str:
+    if isinstance(exc, ClientError):
+        error = exc.response.get("Error", {})
+        return f"{error.get('Code', 'AWS error')}: {error.get('Message', '')}".strip(": ")
+    return str(exc) or type(exc).__name__
+
+
+def _locked(method):
+    """The store keeps one boto3 table handle; serialize the calls that use it."""
+    def wrapper(self, *args, **kwargs):
+        with self._factory_lock:
+            return method(self, *args, **kwargs)
+    wrapper.__name__, wrapper.__doc__ = method.__name__, method.__doc__
+    return wrapper
+
+
+class FactoryApi:
+    _factory_lock = threading.RLock()
+    _factory_stack: tuple[float, str, dict] | None = None   # (expires, cache key, outputs)
+    _factory_backlogs: dict[str, tuple[float, dict]] = {}   # project id -> (expires, backlog)
+
+    # ---- connection --------------------------------------------------------
+
+    def _factory_config(self) -> tuple[str, str]:
+        config_ = self._config() if hasattr(self, "_config") else {}
+        return (config_.get("region") or os.environ.get("AWS_REGION", "us-west-2"),
+                config_.get("factory_stack") or os.environ.get("FACTORY_STACK", "cloudagent-factory"))
+
+    def _factory(self) -> dict:
+        """Point the factory package at the deployed stack; returns its outputs."""
+        region, stack_name = self._factory_config()
+        key = f"{region}/{stack_name}"
+        cached = FactoryApi._factory_stack
+        if cached and cached[1] == key and cached[0] > time.time():
+            return cached[2]
+        try:
+            stack = boto3.client("cloudformation", region_name=region).describe_stacks(StackName=stack_name)["Stacks"][0]
+        except ClientError as exc:
+            if "does not exist" in str(exc):
+                raise RuntimeError(f"The factory isn't deployed in {region} yet (no '{stack_name}' stack). "
+                                   "Open setup to deploy it, or run ./deploy/deploy.sh.") from None
+            raise RuntimeError(f"Couldn't reach the factory stack: {_aws_message(exc)}") from None
+        except BotoCoreError as exc:
+            raise RuntimeError(f"Couldn't reach AWS: {exc}") from None
+        outputs = {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
+        if "TableName" not in outputs:
+            raise RuntimeError(f"The '{stack_name}' stack is still deploying ({stack.get('StackStatus')}).")
+        token_secret = next((p["ParameterValue"] for p in stack.get("Parameters", [])
+                             if p["ParameterKey"] == "GitHubTokenSecretId"), None)
+        os.environ.setdefault("GITHUB_TOKEN_SECRET_ID", token_secret or "cloudagent/github-token")
+        if (config.TABLE_NAME, config.REGION) != (outputs["TableName"], region):
+            store.reset()
+        config.REGION, config.TABLE_NAME, config.BUCKET_NAME = region, outputs["TableName"], outputs.get("BucketName", "")
+        FactoryApi._factory_stack = (time.time() + STACK_CACHE_SECONDS, key, outputs)
+        return outputs
+
+    def _factory_project(self, project_id: str) -> dict:
+        project = store.get_project(project_id)
+        if not project:
+            raise KeyError(f"There's no project named '{project_id}'.")
+        return project
+
+    # ---- reading -----------------------------------------------------------
+
+    @staticmethod
+    def _project_view(project: dict, items: list[dict] | None = None) -> dict:
+        tracker = project.get("tracker") or {}
+        view = {
+            "id": project["id"], "repo_url": project.get("repo_url", ""), "tracker": tracker,
+            "tracker_type": tracker.get("type", "github"), "last_synced": project.get("last_synced"),
+            "model_id": project.get("model_id") or "", "checks": project.get("checks") or [],
+            "setup": project.get("setup") or [], "related_repos": project.get("related_repos") or [],
+            **{key: project_setting(project, key) for key in (
+                "base_branch", "trigger_label", "prd_label", "auto_approve_plans", "review", "approve_before_pr",
+                "resolve_conflicts", "paused", *_LIMITS)},
+        }
+        if items is not None:
+            view["counts"] = {status: sum(1 for i in items if i["status"] == status) for status in store.ALL_STATUSES}
+            view["busy"] = store.busy_slots(project["id"])
+        return view
+
+    @staticmethod
+    def _item_view(item: dict, by_id: dict | None = None, full: bool = False) -> dict:
+        view = {key: item.get(key) for key in (
+            "item_id", "title", "kind", "status", "phase", "attempts", "url", "pr_url", "pr_number", "branch", "deps",
+            "priority", "labels", "rework_count", "rework_exhausted", "tokens", "fence", "lock_owner", "lock_expires")}
+        view["kind"] = view["kind"] or "task"
+        # Finished by an agent, branch pushed, waiting for a person to open the pull request.
+        view["awaiting_approval"] = bool(item.get("pending_pr")) and item["status"] == store.IN_REVIEW and not item.get("pr_number")
+        view["conflicted"] = bool(item.get("conflicted")) and item["status"] not in (store.DONE, store.CANCELLED)
+        view["attempts"] = view["attempts"] or 0
+        view["deps"] = view["deps"] or []
+        view["error"] = (item.get("error") or "")[: None if full else 240]
+        view["plan_issues"] = list((item.get("plan_issues") or {}).values())
+        view["blocked_by"] = _blocked_by(item, by_id) if by_id is not None and item["status"] == store.READY else []
+        for key in ("created_at", "updated_at", "claimed_at"):
+            view[key] = _ts(item.get(key))
+        if full:
+            view["body"] = item.get("body") or ""
+            rework = item.get("rework") or {}
+            view["rework"] = {"source": rework.get("source"), "feedback": rework.get("feedback")} if rework else None
+        return view
+
+    def factory_overview(self) -> dict:
+        """Everything the Factory home needs: is it deployed, is it paused,
+        and each project's queue at a glance."""
+        try:
+            with self._factory_lock:
+                outputs = self._factory()
+                paused = bool(store.get_settings().get("paused"))
+                projects, working = [], []
+                for project in store.list_projects():
+                    items = store.list_items(project["id"])
+                    projects.append(self._project_view(project, items))
+                    working += [{"project": project["id"], **self._item_view(i)} for i in items if i["status"] in store.ACTIVE]
+        except (RuntimeError, ClientError, BotoCoreError) as exc:
+            return {"connected": False, "error": _aws_message(exc), "projects": [], "working": []}
+        region, stack = self._factory_config()
+        return {
+            "connected": True, "paused": paused, "projects": sorted(projects, key=lambda p: p["id"]),
+            "working": sorted(working, key=lambda i: i.get("claimed_at") or 0),
+            "webhook_base": outputs.get("WebhookUrl", ""), "dashboard_url": outputs.get("DashboardUrl", ""),
+            "region": region, "stack": stack, "defaults": {k: DEFAULTS[k] for k in ("base_branch", "trigger_label", *_LIMITS)},
+        }
+
+    @_locked
+    def factory_board(self, project_id: str) -> dict:
+        self._factory()
+        project = self._factory_project(project_id)
+        items = store.list_items(project_id)
+        by_id = {i["item_id"]: i for i in items}
+        views = [self._item_view(i, by_id) for i in items]
+        finished = sorted((v for v in views if v["status"] == store.DONE), key=lambda v: v["updated_at"] or 0, reverse=True)
+        keep = {v["item_id"] for v in finished[:DONE_ON_BOARD]}
+        return {
+            "project": self._project_view(project, items),
+            "items": [v for v in views if v["status"] != store.DONE or v["item_id"] in keep],
+            "hidden_done": max(0, len(finished) - DONE_ON_BOARD),
+        }
+
+    @staticmethod
+    def _event_view(event: dict) -> dict:
+        return {"kind": event.get("kind", ""), "message": event.get("message", ""), "data": event.get("data") or None,
+                "at": _ts(event.get("at")), "key": event.get("sk", "")}
+
+    @_locked
+    def factory_item(self, project_id: str, item_id: str) -> dict:
+        """One item with its history and the artifacts its runs left behind."""
+        self._factory()
+        item = store.get_item(project_id, item_id)
+        if not item:
+            raise KeyError(f"There's no item '{item_id}' in '{project_id}'.")
+        by_id = {i["item_id"]: i for i in store.list_items(project_id)}
+        view = self._item_view(item, by_id, full=True)
+        view["deps_detail"] = [{"item_id": d, "title": by_id.get(d, {}).get("title"), "status": by_id.get(d, {}).get("status")}
+                               for d in view["deps"]]
+        view["plan_detail"] = [{"item_id": d, "title": by_id.get(d, {}).get("title"), "status": by_id.get(d, {}).get("status")}
+                               for d in view["plan_issues"]]
+        view["events"] = [self._event_view(e) for e in store.list_events(project_id, item_id)]
+        view["artifacts"] = self._artifacts(project_id, item_id)
+        return view
+
+    def _artifacts(self, project_id: str, item_id: str) -> list[dict]:
+        if not config.BUCKET_NAME:
+            return []
+        prefix = f"runs/{project_id}/{item_id}/"
+        try:
+            listing = boto3.client("s3", region_name=config.REGION).list_objects_v2(Bucket=config.BUCKET_NAME, Prefix=prefix)
+        except (ClientError, BotoCoreError):
+            return []
+        found = []
+        for obj in listing.get("Contents", []):
+            attempt, _, name = obj["Key"][len(prefix):].partition("/")
+            if name:
+                found.append({"key": obj["Key"], "name": name, "attempt": attempt.replace("attempt-", ""),
+                              "size": obj["Size"], "modified": obj["LastModified"].timestamp()})
+        return sorted(found, key=lambda a: (a["attempt"], a["name"]))
+
+    def factory_artifact(self, project_id: str, item_id: str, key: str) -> dict:
+        """The text of one artifact (transcript, context pack, check output, patch)."""
+        self._factory()
+        if not key.startswith(f"runs/{project_id}/{item_id}/") or ".." in key:
+            raise ValueError("That artifact doesn't belong to this item.")
+        response = boto3.client("s3", region_name=config.REGION).get_object(
+            Bucket=config.BUCKET_NAME, Key=key, Range=f"bytes=0-{MAX_ARTIFACT_BYTES - 1}")
+        text = response["Body"].read().decode("utf-8", "replace")
+        total = int(response.get("ContentRange", "/0").rsplit("/", 1)[-1] or 0) or len(text)
+        truncated = total > MAX_ARTIFACT_BYTES
+        if key.endswith(".json") and not truncated:
+            try:
+                text = json.dumps(json.loads(text), indent=2)
+            except ValueError:
+                pass
+        return {"name": key.rsplit("/", 1)[-1], "text": text, "truncated": truncated, "size": total}
+
+    @_locked
+    def factory_activity(self, project_id: str) -> list[dict]:
+        """The latest history across a project's most recently touched items."""
+        self._factory()
+        items = sorted(store.list_items(project_id), key=lambda i: i.get("updated_at", ""), reverse=True)[:ACTIVITY_ITEMS]
+        feed = []
+        for item in items:
+            for event in store.list_events(project_id, item["item_id"])[-25:]:
+                feed.append({**self._event_view(event), "item_id": item["item_id"], "title": item.get("title") or ""})
+        return sorted(feed, key=lambda e: (e["at"] or 0, e["key"]), reverse=True)[:120]
+
+    # ---- projects ----------------------------------------------------------
+
+    @_locked
+    def factory_save_project(self, form: dict) -> dict:
+        """Add a project, or update one (same id). Returns what happened so the
+        UI can say whether the tracker answered and the webhook exists."""
+        outputs = self._factory()
+        text = lambda key: str(form.get(key) or "").strip()  # noqa: E731
+        project_id, repo = text("id").lower(), text("repo_url").rstrip("/")
+        if not _PROJECT_ID.match(project_id):
+            raise ValueError("Give the project a short name: lowercase letters, digits and dashes (e.g. web).")
+        new_repo = bool(form.get("new")) and form.get("repo_mode") == "new"
+        if new_repo:
+            if not text("repo_owner") or not _REPO_NAME.match(text("repo_name")):
+                raise ValueError("Give the new repository an owner and a name (letters, digits, dots, dashes).")
+        elif not _REPO_URL.match(repo):
+            raise ValueError("The repository must be a GitHub URL like https://github.com/owner/repo")
+        kind = text("tracker_type") or "github"
+        if kind not in trackers.TRACKERS:
+            raise ValueError(f"Unknown tracker '{kind}'.")
+        tracker = {"type": kind}
+        if kind == "github" and text("tracker_repo"):
+            tracker["repo"] = text("tracker_repo")
+        if kind == "jira":
+            if not (text("jira_url") and text("jira_project") and text("tracker_secret")):
+                raise ValueError("A Jira tracker needs the site URL, the project key and a credentials secret.")
+            tracker.update(base_url=text("jira_url").rstrip("/"), project_key=text("jira_project"))
+        if kind == "linear":
+            if not (text("linear_team") and text("tracker_secret")):
+                raise ValueError("A Linear tracker needs the team key and a credentials secret.")
+            tracker["team_key"] = text("linear_team")
+        if text("tracker_secret"):
+            tracker["secret_id"] = text("tracker_secret")
+
+        existing = store.get_project(project_id) or {}
+        if existing and form.get("new"):
+            raise ValueError(f"A project named '{project_id}' already exists. Pick another name, or edit it in Settings.")
+        project = {**existing, "id": project_id, "repo_url": repo, "tracker": tracker,
+                   "base_branch": text("base_branch") or DEFAULTS["base_branch"],
+                   "trigger_label": text("trigger_label") or DEFAULTS["trigger_label"],
+                   "auto_approve_plans": bool(form.get("auto_approve_plans")),
+                   "review": form.get("review") is not False,
+                   "approve_before_pr": bool(form.get("approve_before_pr")),
+                   "resolve_conflicts": form.get("resolve_conflicts") is not False}
+        if "related_repos" in form:
+            project["related_repos"] = self._related_repos(form.get("related_repos"), repo, existing.get("related_repos") or [])
+        for key, (low, high) in _LIMITS.items():
+            raw = form.get(key)
+            if raw in (None, ""):
+                continue
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"{key.replace('_', ' ')} must be a number.") from None
+            if not low <= value <= high:
+                raise ValueError(f"{key.replace('_', ' ')} must be between {low:,} and {high:,}.")
+            project[key] = value
+        project["model_id"] = text("model_id") or None
+        checks = []
+        for line in text("checks").splitlines():
+            name, sep, command = line.partition("=")
+            if line.strip() and not (sep and name.strip() and command.strip()):
+                raise ValueError(f"Write each check as name=command (got '{line.strip()}').")
+            if line.strip():
+                checks.append({"name": name.strip(), "command": command.strip()})
+        project["checks"] = checks or None
+        project["setup"] = [line.strip() for line in text("setup").splitlines() if line.strip()] or None
+        created_repo = None
+        if new_repo:   # last, so a form that doesn't validate never leaves a repo behind
+            created_repo = self._create_repo(text("repo_owner"), text("repo_name"), text("repo_description"),
+                                             form.get("repo_private") is not False)
+            project.update(repo_url=created_repo["url"], base_branch=created_repo["default_branch"])
+        store.put_project({k: v for k, v in project.items() if k not in ("pk", "sk") and v is not None})
+        project = store.get_project(project_id)
+
+        result = {"project": self._project_view(project), "created": not existing, "waiting": None, "tracker_error": None,
+                  "repo_created": created_repo}
+        try:
+            result["waiting"] = len(trackers.for_project(project).list_issues(project_setting(project, "trigger_label")))
+        except Exception as exc:  # noqa: BLE001 - saved anyway; the factory keeps trying
+            result["tracker_error"] = str(exc)[:300]
+        result["webhook"] = self._create_webhook(project, outputs) if form.get("webhook") else None
+        return result
+
+    # ---- GitHub repositories -----------------------------------------------
+
+    @staticmethod
+    def _related_repos(raw, main_repo: str, before: list) -> list[dict]:
+        """Validate the related-repositories list from the form. Each newly added repo is
+        checked with the factory's token, since agents can only read what the token can."""
+        if isinstance(raw, str):
+            raw = json.loads(raw or "[]")
+        known, out = {r.get("url") for r in before}, []
+        main = main_repo.lower().removesuffix(".git")
+        for entry in raw or []:
+            text = str((entry or {}).get("url") or "").strip().rstrip("/").removesuffix(".git")
+            if not text:
+                continue
+            url = text if text.startswith("https://") else f"https://github.com/{text}"
+            if not _REPO_URL.match(url):
+                raise ValueError(f"'{text}' isn't a GitHub repository. Use owner/name or https://github.com/owner/name.")
+            if url.lower() == main or any(r["url"].lower() == url.lower() for r in out):
+                continue
+            if url not in known:
+                try:
+                    GitHub(repo_from_url(url), secrets.github_token()).call("GET", "")
+                except http.HttpError as exc:
+                    raise ValueError(f"The factory's GitHub token can't read {repo_from_url(url)} (HTTP {exc.status}). "
+                                     "Give the token access to it, or leave it out.") from None
+            out.append({"url": url, "note": " ".join(str(entry.get("note") or "").split())[:300]})
+        if len(out) > MAX_RELATED_REPOS:
+            raise ValueError(f"A project can have at most {MAX_RELATED_REPOS} related repositories.")
+        return out
+
+    def factory_related_repos(self, project_id: str) -> dict:
+        """For the Related repositories picker: the repos the factory's token can read
+        (`candidates`), and the ones this project's code refers to (`suggested`)."""
+        self._factory()
+        project = self._factory_project(project_id)
+        token = secrets.github_token(project)
+        main = repo_from_url(project["repo_url"])
+        raw = GitHub("", token).pages(f"{GITHUB_API}/user/repos?per_page=100&sort=pushed", limit=400, absolute=True)
+        owner = main.split("/")[0].lower()
+        candidates = [{"url": r["html_url"], "name": r["full_name"], "description": (r.get("description") or "")[:200],
+                       "private": bool(r.get("private"))}
+                      for r in raw if r["full_name"].lower() != main.lower() and not r.get("archived")]
+        candidates.sort(key=lambda c: (c["name"].split("/")[0].lower() != owner, c["name"].lower()))   # same owner first
+        by_name = {c["name"].lower(): c for c in candidates}
+
+        host, found = GitHub(main, token), {}
+        for path in _REFERENCE_FILES:
+            try:
+                blob, _ = host.call("GET", f"/contents/{path}")
+                text = base64.b64decode(blob.get("content") or "").decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001 - most of these files won't exist in a given repo
+                continue
+            for match in _GITHUB_REF.finditer(text):
+                name = f"{match.group(1)}/{match.group(2).removesuffix('.git')}".lower()
+                if name in by_name:
+                    found.setdefault(name, path)
+        suggested = [{**by_name[name], "reason": f"referenced in {path}"} for name, path in found.items()]
+        return {"candidates": candidates, "suggested": suggested}
+
+    def factory_github_owners(self) -> dict:
+        """Where the factory's GitHub token can create a repository: the
+        account it belongs to, and that account's organizations."""
+        self._factory()
+        client = GitHub("", secrets.github_token())
+        user, _ = client.call("GET", f"{GITHUB_API}/user", absolute=True)
+        try:
+            orgs = client.pages(f"{GITHUB_API}/user/orgs?per_page=100", limit=100, absolute=True)
+        except http.HttpError:
+            orgs = []
+        return {"user": user["login"], "orgs": sorted(o["login"] for o in orgs)}
+
+    def _create_repo(self, owner: str, name: str, description: str, private: bool) -> dict:
+        client = GitHub("", secrets.github_token())
+        user, _ = client.call("GET", f"{GITHUB_API}/user", absolute=True)
+        path = "/user/repos" if owner.lower() == user["login"].lower() else f"/orgs/{owner}/repos"
+        try:
+            # auto_init gives the repo a first commit, so agents have a branch to start from.
+            repo, _ = client.call("POST", GITHUB_API + path, {
+                "name": name, "description": description, "private": bool(private), "auto_init": True,
+                "has_issues": True}, absolute=True)
+        except http.HttpError as exc:
+            if exc.status == 422 and "already exists" in exc.body:
+                raise ValueError(f"{owner}/{name} already exists on GitHub. Pick another name, or connect it as an "
+                                 "existing repo.") from None
+            if exc.status in (401, 403, 404):
+                raise RuntimeError(f"The factory's GitHub token isn't allowed to create repositories under {owner}. "
+                                   "A classic token needs the 'repo' scope; a fine-grained one needs Administration "
+                                   "write access.") from None
+            raise
+        return {"url": repo["html_url"], "full_name": repo["full_name"], "default_branch": repo.get("default_branch") or "main",
+                "private": repo.get("private", private)}
+
+    # ---- backlog -----------------------------------------------------------
+
+    @_locked
+    def factory_backlog(self, project_id: str, refresh: bool = False) -> dict:
+        """Open issues in the project's tracker that haven't been handed to
+        the agents: no trigger label, and not already an item in play."""
+        self._factory()
+        cached = FactoryApi._factory_backlogs.get(project_id)
+        if cached and cached[0] > time.time() and not refresh:
+            return cached[1]
+        project = self._factory_project(project_id)
+        try:
+            issues = trackers.for_project(project).list_backlog(project_setting(project, "trigger_label"))
+        except Exception as exc:  # noqa: BLE001 - the tab says why instead of the app erroring
+            return {"supported": True, "error": str(exc)[:300], "issues": []}
+        if issues is None:
+            return {"supported": False, "issues": []}
+        in_play = {i["item_id"] for i in store.list_items(project_id) if i["status"] not in (store.CANCELLED, store.DONE)}
+        prd_label = project_setting(project, "prd_label")
+        backlog = {"supported": True, "issues": [
+            {"id": i.id, "title": i.title, "url": i.url, "labels": i.labels, "prd": prd_label in i.labels,
+             "excerpt": " ".join((i.body or "").split())[:220]}
+            for i in issues if i.id not in in_play and not any(label.startswith("factory:") for label in i.labels)]}
+        FactoryApi._factory_backlogs[project_id] = (time.time() + BACKLOG_CACHE_SECONDS, backlog)
+        return backlog
+
+    @staticmethod
+    def _queue_now(project: dict, issue) -> None:
+        """Put an issue we just labelled straight on the board. Asking the tracker to
+        list labelled issues right away often misses it (GitHub's lists lag behind
+        writes), which left new issues invisible until a later sync."""
+        if issue is None:
+            return
+        before = store.upsert_item(project["id"], issue.id, sync.issue_fields(project, issue))
+        if before is None:
+            store.add_event(project["id"], issue.id, "queued", f"picked up from the tracker: {issue.title}")
+        elif before.get("status") == store.CANCELLED:    # cancelled earlier, handed over again
+            sync.requeue(project, issue.id, "handed to the agents again")
+        store.update_project(project["id"], last_synced=int(time.time()))
+
+    @_locked
+    def factory_hand_off(self, project_id: str, issue_id: str, prd: bool = False) -> None:
+        """Give a backlog issue to the agents: label it and queue it now."""
+        self._factory()
+        project = self._factory_project(project_id)
+        tracker = trackers.for_project(project)
+        if not tracker.get_issue(issue_id):
+            raise KeyError(f"The tracker has no issue '{issue_id}'.")
+        if prd:
+            tracker.add_label(issue_id, project_setting(project, "prd_label"))
+        tracker.add_label(issue_id, project_setting(project, "trigger_label"))
+        self._queue_now(project, tracker.get_issue(issue_id))
+        FactoryApi._factory_backlogs.pop(project_id, None)
+
+    def _create_webhook(self, project: dict, outputs: dict) -> dict:
+        url = outputs.get("WebhookUrl", "") + project["id"]
+        try:
+            GitHub(repo_from_url(project["repo_url"]), secrets.github_token(project)).call("POST", "/hooks", {
+                "name": "web", "active": True, "events": WEBHOOK_EVENTS,
+                "config": {"url": url, "content_type": "json", "secret": secrets.get(outputs["WebhookSecretId"])}})
+            return {"ok": True, "url": url}
+        except http.HttpError as exc:
+            if exc.status == 422 and "already exists" in exc.body:
+                return {"ok": True, "url": url, "existing": True}
+            hint = "the GitHub token needs webhook admin rights on the repo" if exc.status in (403, 404) else str(exc)[:200]
+            return {"ok": False, "url": url, "error": hint}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "url": url, "error": _aws_message(exc)[:200]}
+
+    def factory_create_webhook(self, project_id: str) -> dict:
+        with self._factory_lock:
+            outputs = self._factory()
+            project = self._factory_project(project_id)
+        return self._create_webhook(project, outputs)
+
+    def factory_webhook_info(self, project_id: str) -> dict:
+        outputs = self._factory()
+        return {"url": outputs.get("WebhookUrl", "") + project_id, "events": WEBHOOK_EVENTS,
+                "secret_id": outputs.get("WebhookSecretId", "")}
+
+    def factory_copy_webhook_secret(self) -> str:
+        """The shared webhook secret, for pasting into a tracker's webhook form."""
+        return secrets.get(self._factory()["WebhookSecretId"])
+
+    @_locked
+    def factory_remove_project(self, project_id: str, force: bool = False) -> None:
+        self._factory()
+        self._factory_project(project_id)
+        active = [i for i in store.list_items(project_id) if i["status"] in store.ACTIVE]
+        if active and not force:
+            raise RuntimeError(f"{len(active)} agent(s) are working on this project. Pause it and let them finish first.")
+        store.delete_project(project_id)
+
+    # ---- steering ----------------------------------------------------------
+
+    @_locked
+    def factory_create_issue(self, project_id: str, title: str, body: str = "", prd: bool = False,
+                             queue: bool = True) -> dict:
+        """File an issue in the project's tracker. With `queue` it is labelled
+        for the factory and queued without waiting for the next poll;
+        otherwise it only lands in the tracker's backlog."""
+        self._factory()
+        project = self._factory_project(project_id)
+        title = (title or "").strip()
+        if not title:
+            raise ValueError("Give the issue a title.")
+        labels = ([project_setting(project, "trigger_label")] if queue else []) + (
+            [project_setting(project, "prd_label")] if prd else [])
+        tracker = trackers.for_project(project)
+        issue = tracker.create_issue(title, (body or "").strip(), labels)
+        if queue:
+            self._queue_now(project, issue)
+        FactoryApi._factory_backlogs.pop(project_id, None)
+        return {"item_id": issue.id, "url": issue.url, "queued": bool(queue)}
+
+    @_locked
+    def factory_retry(self, project_id: str, item_id: str) -> None:
+        self._factory()
+        if not sync.requeue(self._factory_project(project_id), item_id, "retry requested from the desktop app"):
+            raise RuntimeError("Only failed or cancelled items can be retried.")
+
+    @_locked
+    def factory_cancel(self, project_id: str, item_id: str) -> None:
+        self._factory()
+        project = self._factory_project(project_id)
+        if not sync.cancel(project, item_id, "cancelled from the desktop app"):
+            raise RuntimeError("An agent is working on that item right now. Pause the project, then cancel once it stops.")
+        FactoryApi._factory_backlogs.pop(project_id, None)    # it is a backlog issue again
+
+    @_locked
+    def factory_open_pr(self, project_id: str, item_id: str) -> dict:
+        """Approve an item's changes: open the pull request the agent prepared."""
+        self._factory()
+        project = self._factory_project(project_id)
+        item = store.get_item(project_id, item_id)
+        if not item:
+            raise KeyError(f"No item '{item_id}' in {project_id}.")
+        pr = sync.open_pending_pr(project, item, "approved in the desktop app")
+        return {"pr_number": pr["number"], "pr_url": pr["html_url"]}
+
+    @_locked
+    def factory_close_issue(self, project_id: str, issue_id: str, close_pr: bool = False) -> dict:
+        """Drop an issue for good: take it back from the agents if they have it, close
+        it in the tracker as not planned, and optionally close its pull request."""
+        self._factory()
+        project = self._factory_project(project_id)
+        tracker = trackers.for_project(project)
+        if not tracker.can_close:
+            raise RuntimeError("Closing issues from here works for GitHub Issues projects. Close this one in its tracker.")
+        item = store.get_item(project_id, issue_id)
+        if item and item["status"] in store.ACTIVE:
+            raise RuntimeError("An agent is working on that item right now. Pause the project, then close it once it stops.")
+        if item and item["status"] in (store.READY, store.FAILED, store.IN_REVIEW):
+            if not sync.cancel(project, issue_id, "issue closed from the desktop app"):
+                raise RuntimeError("An agent just picked that item up. Pause the project, then close it once it stops.")
+        elif item and item["status"] == store.CANCELLED:
+            store.add_event(project_id, issue_id, "cancelled", "issue closed from the desktop app")
+        tracker.close_issue(issue_id)
+        FactoryApi._factory_backlogs.pop(project_id, None)
+        result = {"closed": True, "pr_closed": False, "pr_error": ""}
+        if close_pr and item and item.get("pr_number"):
+            try:   # the issue is already closed; a pull request that won't close is reported, not fatal
+                GitHub(repo_from_url(project["repo_url"]), secrets.github_token(project)).call(
+                    "PATCH", f"/pulls/{int(item['pr_number'])}", {"state": "closed"})
+                result["pr_closed"] = True
+            except Exception as exc:  # noqa: BLE001
+                result["pr_error"] = str(exc)[:200]
+        return result
+
+    @_locked
+    def factory_fix(self, project_id: str, item_id: str, feedback: str) -> None:
+        """Send an item with an open pull request back to an agent with instructions."""
+        self._factory()
+        project = self._factory_project(project_id)
+        feedback = (feedback or "").strip()
+        if not feedback:
+            raise ValueError("Say what the agent should change.")
+        item = store.get_item(project_id, item_id)
+        if not item or item.get("status") not in (store.IN_REVIEW, store.FAILED):
+            raise RuntimeError("Only items in review (or failed) can be sent back for changes.")
+        if not sync.rework(project, item, "desktop app", feedback):
+            raise RuntimeError(f"This pull request has already been reworked {item.get('rework_count', 0)} times, "
+                               "the project's limit. Raise 'rework rounds' in Settings to allow more.")
+
+    @_locked
+    def factory_approve(self, project_id: str, item_id: str) -> int:
+        self._factory()
+        project = self._factory_project(project_id)
+        item = store.get_item(project_id, item_id)
+        if not item or item.get("status") != store.PLANNED:
+            raise RuntimeError("That isn't a planned PRD waiting for approval.")
+        return sync.approve_plan(project, item)
+
+    @_locked
+    def factory_pause(self, project_id: str | None, paused: bool) -> None:
+        """Pause or resume one project, or (project_id None) the whole factory.
+        Agents already working finish; no new ones start."""
+        self._factory()
+        if project_id:
+            self._factory_project(project_id)
+            store.update_project(project_id, paused=bool(paused))
+        else:
+            store.set_paused(bool(paused))
+
+    def factory_sync(self) -> dict:
+        """Run a scheduler tick now instead of waiting for the next minute."""
+        outputs = self._factory()
+        region, _ = self._factory_config()
+        response = boto3.client("lambda", region_name=region).invoke(FunctionName=outputs["TickFunctionName"])
+        result = json.loads(response["Payload"].read() or "{}")
+        if response.get("FunctionError"):
+            raise RuntimeError(f"The scheduler tick failed: {result.get('errorMessage', result)}")
+        return result

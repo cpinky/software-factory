@@ -33,7 +33,14 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 RUN playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 
+# ruff is the linter the factory's quality gate runs for Python repos that
+# configure it; repos bring their other dev tools via their own manifests.
+RUN pip install --no-cache-dir ruff
+
 COPY agent ./agent
+# Shared with the orchestration Lambdas: the work-item store (locks), tracker
+# adapters and planner that unattended factory runs use from inside the sandbox.
+COPY factory ./factory
 
 # Each AgentCore Runtime session gets its own dedicated, isolated microVM,
 # so a single fixed workspace path is safe - it's never shared across

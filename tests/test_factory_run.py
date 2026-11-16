@@ -1,0 +1,313 @@
+"""The in-sandbox pipeline end to end, against a real git repo, with a
+scripted stand-in for the model."""
+
+import asyncio
+import subprocess
+import sys
+
+import pytest
+
+from agent import factory_run, review, workspace
+from agent.tools import factory as factory_tools
+from factory import board, store, sync
+from factory.trackers import github
+
+BROKEN = "def add(a, b)\n    return a + b\n"            # missing colon: fails the compile check
+WRONG = "def add(a, b):\n    return a - b\n"            # compiles, fails the test
+RIGHT = "def add(a, b):\n    return a + b\n"
+
+
+def _git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+class ScriptedAgent:
+    """Plays the model: each turn runs the next scripted step (which edits
+    and commits like the real agent would), then 'says' something."""
+
+    def __init__(self, steps):
+        self.steps, self.prompts = list(steps), []
+
+    async def stream_async(self, prompt):
+        self.prompts.append(prompt)
+        step = self.steps.pop(0) if self.steps else None
+        reply = (step() if step else None) or "done"
+        yield {"event": {"contentBlockDelta": {"delta": {"text": reply}}}}
+        yield {"event": {"metadata": {"usage": {"inputTokens": 1000, "outputTokens": 200}}}}
+
+
+@pytest.fixture
+def sandbox(tmp_path, project, tracker, monkeypatch):
+    """A remote repo with a gate (compile + test), an empty workspace, and a claimed item."""
+    remote, seed, work = tmp_path / "remote.git", tmp_path / "seed", tmp_path / "workspace"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(seed))
+    (seed / "calc.py").write_text("def add(a, b):\n    return b + a\n")   # the gate passes before the agent starts
+    (seed / "test_calc.py").write_text("from calc import add\nassert add(2, 3) == 5, 'add(2, 3) should be 5'\n")
+    (seed / ".cloudagent").mkdir()
+    (seed / ".cloudagent" / "factory.json").write_text(
+        '{"checks": [{"name": "compile", "command": "%s -m py_compile calc.py"},'
+        ' {"name": "test", "command": "%s test_calc.py"}]}' % (sys.executable, sys.executable))
+    (seed / ".gitignore").write_text("__pycache__/\n")
+    for args in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+                 ["push", "-q", str(remote), "main"]):
+        _git(seed, *args)
+
+    monkeypatch.setattr(workspace, "WORKSPACE_ROOT", work)
+    monkeypatch.setattr(factory_run, "repo_ready", False)
+    opened = []
+    monkeypatch.setattr(github.GitHub, "open_pull_request",
+                        lambda self, title, body, head, base, draft=False:
+                        opened.append({"title": title, "body": body, "head": head, "base": base})
+                        or {"number": 7, "html_url": "https://github.com/acme/demo/pull/7"})
+
+    async def approve(*_args):
+        return {"verdict": "approve", "summary": "looks right", "findings": []}, {"input_tokens": 50, "output_tokens": 5}
+
+    monkeypatch.setattr(review, "review", approve)
+    store.update_project("demo", repo_url=str(remote))
+    tracker.add(1, "add() returns the wrong result", "It should return the sum.")
+
+    class Sandbox:
+        pass
+
+    box = Sandbox()
+    box.remote, box.work, box.opened, box.tracker = remote, work, opened, tracker
+
+    def write(text, message="fix add"):
+        (work / "calc.py").write_text(text)
+        _git(work, "commit", "-qam", message)
+
+    def start(steps, item_id="1", **item_fields):
+        store.upsert_item("demo", item_id, {"title": tracker.issues[item_id].title, "body": tracker.issues[item_id].body,
+                                             "url": "https://t/1", **item_fields})
+        claimed = store.claim_item("demo", item_id, "session-1")
+        slot = store.acquire_slot("demo", 2, "session-1")
+        box.agent = ScriptedAgent(steps)
+        monkeypatch.setattr(factory_run, "build_agent", lambda *a, **k: box.agent)
+        payload = {"project": store.get_project("demo"), "item": claimed,
+                   "lock": {"owner": "session-1", "fence": claimed["fence"], "slot": slot}}
+        asyncio.run(factory_run.run(payload))
+        return store.get_item("demo", item_id)
+
+    box.write, box.start = write, start
+    box.branches = lambda: _git(remote, "branch", "--format=%(refname:short)").split()
+    return box
+
+
+def test_failures_go_back_to_the_agent_until_the_gate_passes_then_a_pr_opens(sandbox):
+    item = sandbox.start([
+        lambda: sandbox.write(BROKEN),                  # turn 1: doesn't even compile
+        lambda: sandbox.write(WRONG),                   # turn 2: compiles, test fails
+        lambda: sandbox.write(RIGHT),                   # turn 3: correct
+        lambda: "Fixed add() to return the sum.",       # turn 4: the PR description
+    ])
+    task, fix1, fix2, _describe = sandbox.agent.prompts
+
+    # The first prompt carries the issue, the gate, and the code context.
+    assert "add() returns the wrong result" in task and "calc.py" in task and "py_compile" in task
+    # Each failure came straight back with the tool's own stderr.
+    assert "fix round 1 of 5" in fix1 and "## compile failed (exit code 1)" in fix1 and "SyntaxError" in fix1
+    assert "fix round 2 of 5" in fix2 and "## test failed" in fix2 and "add(2, 3) should be 5" in fix2
+    assert "compile failed" not in fix2
+
+    # Only then did anything leave the sandbox.
+    assert item["status"] == store.IN_REVIEW and item["pr_number"] == 7 and "lock_owner" not in item
+    assert item["tokens"]["input_tokens"] == 4050
+    branch = item["branch"]
+    assert branch.startswith("factory/1-add-returns-the-wrong-result") and sandbox.branches() == [branch, "main"]
+    assert _git(sandbox.remote, "show", f"{branch}:calc.py") == RIGHT
+    pr = sandbox.opened[0]
+    assert pr["head"] == branch and pr["base"] == "main" and pr["title"] == "add() returns the wrong result (#1)"
+    assert "Fixed add() to return the sum." in pr["body"] and "Resolves #1" in pr["body"]
+    assert "needed 2 fix round(s)" in pr["body"] and "| passed |" in pr["body"] and "approve - looks right" in pr["body"]
+    assert store.item_for_pr("demo", 7)["item_id"] == "1"
+
+    # The token never sits in the checkout's remote, so the agent's own shell can't push.
+    assert _git(sandbox.work, "remote", "get-url", "origin") == str(sandbox.remote) + "\n"
+    assert board.IN_REVIEW in sandbox.tracker.issues["1"].labels
+    assert any("opened a pull request" in text for _, text in sandbox.tracker.comments)
+    assert store.busy_slots("demo") == 0 and store.finished_sessions() == ["session-1"]
+    kinds = [e["kind"] for e in store.list_events("demo", "1")]
+    assert kinds.count("checks") == 3 and "review" in kinds and "published" in kinds
+
+
+def test_nothing_is_pushed_when_the_checks_never_pass(sandbox):
+    store.update_project("demo", max_fix_iterations=2)
+    item = sandbox.start([lambda: sandbox.write(WRONG)] + [lambda: "I think it's fine"] * 5)
+    assert item["status"] == store.FAILED and "still failing after 2 fix rounds: test" in item["error"]
+    assert sandbox.branches() == ["main"] and sandbox.opened == []
+    assert len(sandbox.agent.prompts) == 3                         # the task + exactly 2 fix rounds
+    issue, comment = sandbox.tracker.comments[-1]
+    assert "Nothing was pushed" in comment and "add(2, 3) should be 5" in comment
+    assert board.FAILED in sandbox.tracker.issues["1"].labels and "lock_owner" not in item
+
+
+def test_an_agent_that_loses_its_lock_publishes_nothing(sandbox):
+    def stolen():
+        sandbox.write(RIGHT)
+        # The lease runs out mid-task (e.g. the sandbox stalled) and another agent takes the item.
+        held = store.get_item("demo", "1")
+        store.table().update_item(Key={"pk": "ITEMS#demo", "sk": "1"}, UpdateExpression="SET lock_expires = :t",
+                                  ExpressionAttributeValues={":t": 1})
+        assert store.expire_lock({**held, "lock_expires": 1}, store.READY, "stalled")
+        assert store.claim_item("demo", "1", "session-2")
+
+    item = sandbox.start([stolen])
+    assert sandbox.branches() == ["main"] and sandbox.opened == []
+    assert item["lock_owner"] == "session-2" and item["status"] == store.CLAIMED and item["fence"] == 2
+
+
+def test_uncommitted_work_and_review_findings_are_also_sent_back(sandbox, monkeypatch):
+    verdicts = [
+        {"verdict": "request_changes", "summary": "misses negatives",
+         "findings": [{"severity": "blocking", "file": "calc.py", "line": 2, "comment": "add a test for negative numbers"}]},
+        {"verdict": "approve", "summary": "good", "findings": []},
+    ]
+
+    async def reviewer(*_args):
+        return verdicts.pop(0), {}
+
+    monkeypatch.setattr(review, "review", reviewer)
+
+    def forgot_to_commit():
+        (sandbox.work / "calc.py").write_text(RIGHT)
+
+    item = sandbox.start([
+        forgot_to_commit,
+        lambda: _git(sandbox.work, "commit", "-qam", "fix add"),
+        lambda: sandbox.write(RIGHT + "# negatives covered\n", "cover negatives"),
+        lambda: "Description.",
+    ])
+    _task, commit_prompt, review_prompt, _ = sandbox.agent.prompts
+    assert "## uncommitted changes" in commit_prompt and "calc.py" in commit_prompt
+    assert "[blocking] calc.py:2: add a test for negative numbers" in review_prompt
+    assert item["status"] == store.IN_REVIEW and verdicts == []
+
+
+def test_a_prd_is_planned_into_dependent_sub_issues(sandbox):
+    sandbox.tracker.add(9, "PRD: subtraction support", "Users need subtract() and docs.", labels=["factory", "prd"])
+    plan = [
+        {"key": "impl", "title": "Add subtract()", "description": "In calc.py.", "acceptance_criteria": ["subtract(5, 3) == 2"]},
+        {"key": "docs", "title": "Document subtract()", "description": "README.", "acceptance_criteria": ["README mentions it"],
+         "depends_on": ["impl"]},
+    ]
+
+    def submit():
+        factory_tools.submitted_plan = plan
+        return "Two tasks."
+
+    item = sandbox.start([submit], item_id="9", kind="prd")
+    assert item["status"] == store.PLANNED and item["plan"] == plan and "lock_owner" not in item
+    created = item["plan_issues"]
+    docs = sandbox.tracker.issues[created["docs"]]
+    assert docs.title == "Document subtract()" and f"Depends on #{created['impl']}" in docs.body and "Part of #9" in docs.body
+    assert docs.labels == [board.PROPOSED]
+    assert "calc.py" in sandbox.agent.prompts[0]                    # the planner saw the repo's code context
+    assert "/factory approve" in sandbox.tracker.comments[-1][1] and sandbox.branches() == ["main"]
+
+
+def test_the_review_gate_holds_the_pull_request_until_a_person_approves(sandbox, monkeypatch):
+    store.update_project("demo", approve_before_pr=True)
+    item = sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Fixed add() to return the sum."])
+
+    # The work is safe on GitHub as a branch, but no pull request exists yet.
+    assert item["status"] == store.IN_REVIEW and not item.get("pr_number") and "lock_owner" not in item
+    assert sandbox.opened == [] and item["branch"] in sandbox.branches()
+    assert item["pending_pr"]["title"] == "add() returns the wrong result (#1)" and item["pending_pr"]["base"] == "main"
+    assert "Fixed add() to return the sum." in item["pending_pr"]["body"]
+    assert any("waiting" in text and "review the diff" in text for _, text in sandbox.tracker.comments)
+    assert "ready" in [e["kind"] for e in store.list_events("demo", "1")]
+
+    # Asking for changes before approving sends it back to an agent on the same branch, and the gate holds again.
+    assert sync.rework(store.get_project("demo"), item, "desktop app", "Name the arguments x and y.")
+    again = sandbox.start([lambda: sandbox.write("def add(x, y):\n    return x + y\n", "rename"), lambda: "Renamed."])
+    assert "not yet a pull request" in sandbox.agent.prompts[0] and "Name the arguments x and y." in sandbox.agent.prompts[0]
+    assert again["status"] == store.IN_REVIEW and not again.get("pr_number") and sandbox.opened == []
+    assert "Renamed." in again["pending_pr"]["body"]
+
+    # Approving opens exactly the pull request the agent prepared.
+    class Host:
+        def open_pull_request(self, title, body, head, base):
+            sandbox.opened.append({"title": title, "body": body, "head": head, "base": base})
+            return {"number": 7, "html_url": "https://github.com/acme/demo/pull/7"}
+
+    monkeypatch.setattr(sync, "code_host", lambda p: Host())
+    sync.open_pending_pr(store.get_project("demo"), again, "approved in the desktop app")
+    done = store.get_item("demo", "1")
+    assert done["pr_number"] == 7 and "pending_pr" not in done and done["status"] == store.IN_REVIEW
+    assert sandbox.opened[0]["head"] == again["branch"] and "Renamed." in sandbox.opened[0]["body"]
+    assert store.item_for_pr("demo", 7)["item_id"] == "1"
+    with pytest.raises(ValueError):
+        sync.open_pending_pr(store.get_project("demo"), done, "again")
+
+
+def test_a_conflicted_pull_request_is_sent_back_and_the_agent_merges_the_base_branch(sandbox, tmp_path, monkeypatch):
+    item = sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Fixed add()."])
+    assert item["pr_number"] == 7
+
+    # Someone else's change to the same lines lands on main first.
+    other = tmp_path / "other"
+    _git(tmp_path, "clone", "-q", str(sandbox.remote), str(other))
+    (other / "calc.py").write_text("def add(a, b):\n    # adds two numbers\n    return b + a\n\n\ndef sub(a, b):\n    return a - b\n")
+    _git(other, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "add sub")
+    _git(other, "push", "-q", "origin", "main")
+    main_tip = _git(other, "rev-parse", "HEAD").strip()
+
+    class Host:
+        def call(self, method, path):
+            return {"state": "open", "mergeable": False, "head": {"sha": "h1"}, "base": {"sha": main_tip, "ref": "main"}}, {}
+
+    monkeypatch.setattr(sync, "code_host", lambda p: Host())
+    assert sync.check_conflicts(store.get_project("demo")) == 1
+    queued = store.get_item("demo", "1")
+    assert queued["status"] == store.READY and queued["conflicted"] and queued["rework"]["source"] == "merge conflict"
+    assert "git merge origin/main" in queued["rework"]["feedback"]
+
+    merged = RIGHT + "\n\ndef sub(a, b):\n    return a - b\n"
+
+    def resolve():
+        _git(sandbox.work, "fetch", "-q", "origin")
+        clash = subprocess.run(["git", "merge", "origin/main"], cwd=sandbox.work, capture_output=True, text=True)
+        assert clash.returncode != 0 and "<<<<<<<" in (sandbox.work / "calc.py").read_text()
+        (sandbox.work / "calc.py").write_text(merged)
+        _git(sandbox.work, "commit", "-qam", "Merge main")
+
+    again = sandbox.start([resolve, lambda: "Merged main and kept both changes."])
+    assert again["status"] == store.IN_REVIEW and again["pr_number"] == 7
+    branch = again["branch"]
+    assert _git(sandbox.remote, "show", f"{branch}:calc.py") == merged
+    assert _git(sandbox.remote, "merge-base", branch, "main").strip() == main_tip      # main is fully merged in
+
+
+def test_related_repositories_are_cloned_read_only_and_the_agent_is_told(sandbox, tmp_path):
+    api = tmp_path / "api-src"
+    _git(tmp_path, "init", "-q", "-b", "main", str(api))
+    (api / "README.md").write_text("# Calc API\nServes POST /add.\n")
+    (api / "routes.py").write_text("ADD_ROUTE = '/add'\n")
+    for args in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]):
+        _git(api, *args)
+    store.update_project("demo", related_repos=[{"url": str(api), "note": "The API this library is served by"},
+                                                 {"url": str(tmp_path / "missing"), "note": ""}])
+    from agent.tools import files
+
+    def work():
+        # The agent can read the sibling through its file tools, but not write there.
+        assert "ADD_ROUTE" in files.read_file("../related/api-src/routes.py")
+        assert "routes.py" in files.list_dir("../related/api-src")
+        with pytest.raises(ValueError, match="read-only"):
+            files._resolve("../related/api-src/routes.py")
+        with pytest.raises(ValueError):
+            files._resolve("../../etc/passwd", reading=True)
+        sandbox.write(RIGHT)
+
+    item = sandbox.start([work, lambda: "Fixed add()."])
+    assert item["status"] == store.IN_REVIEW
+    prompt = sandbox.agent.prompts[0]
+    assert "## Related repositories" in prompt and "`../related/api-src/`" in prompt
+    assert "The API this library is served by" in prompt and "Serves POST /add." in prompt and "routes.py" in prompt
+    assert "missing" not in prompt.split("## Related repositories")[1].split("Here is the code context")[0]
+    # Nothing from the sibling leaves the sandbox, and the one that couldn't be cloned is on record.
+    assert "api-src" not in sandbox.opened[0]["body"] and sorted(sandbox.branches()) == sorted([item["branch"], "main"])
+    note = next(e for e in store.list_events("demo", "1") if e["kind"] == "related")
+    assert "api-src" in note["message"] and "couldn't clone missing" in note["message"]

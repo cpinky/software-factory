@@ -1,0 +1,404 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  AWS Startup Factory: the orchestration around the AgentCore Runtime
+  sandboxes. Work-item state and locks (DynamoDB), tracker webhooks (API
+  Gateway -> Lambda -> SQS), the scheduler that syncs trackers and dispatches
+  agents (EventBridge -> Lambda), run artifacts (S3), and monitoring.
+  Deployed by deploy/deploy.sh, which packages the Lambda code first.
+
+Parameters:
+  TableName:
+    Type: String
+    Default: cloudagent-factory
+  BucketName:
+    Type: String
+    Description: Bucket for run artifacts (transcripts, check output, context packs).
+  RuntimeArn:
+    Type: String
+    Description: ARN of the AgentCore Runtime that runs the agent sandboxes.
+  GitHubTokenSecretId:
+    Type: String
+    Default: cloudagent/github-token
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional address to notify when items fail or the factory itself breaks.
+  ArtifactRetentionDays:
+    Type: Number
+    Default: 30
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+  # ---- state -----------------------------------------------------------------
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1pk, AttributeType: S }
+        - { AttributeName: gsi1sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: status-index
+          KeySchema:
+            - { AttributeName: gsi1pk, KeyType: HASH }
+            - { AttributeName: gsi1sk, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true }
+
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-run-artifacts
+            Status: Enabled
+            ExpirationInDays: !Ref ArtifactRetentionDays
+
+  ArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt ArtifactsBucket.Arn, !Sub "${ArtifactsBucket.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  # ---- tracker webhooks ------------------------------------------------------
+  WebhookSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: cloudagent/factory/webhook-secret
+      Description: Shared secret trackers sign their webhook deliveries with.
+      GenerateSecretString: { PasswordLength: 48, ExcludePunctuation: true }
+
+  EventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  EventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 1800
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt EventsDeadLetterQueue.Arn
+        maxReceiveCount: 4
+
+  WebhookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: webhook
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref WebhookSecret }
+              - { Effect: Allow, Action: dynamodb:GetItem, Resource: !GetAtt Table.Arn }
+              - { Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt EventsQueue.Arn }
+
+  WebhookFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Verifies a tracker webhook's signature and queues the event.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: factory.handlers.webhook
+      Code: ../build/lambda
+      Role: !GetAtt WebhookRole.Arn
+      Timeout: 10
+      MemorySize: 256
+      Environment:
+        Variables:
+          FACTORY_TABLE: !Ref Table
+          WEBHOOK_SECRET_ID: !Ref WebhookSecret
+          EVENTS_QUEUE_URL: !Ref EventsQueue
+
+  WebhookLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${WebhookFunction}
+      RetentionInDays: 30
+
+  WebhookApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: cloudagent-factory-webhooks
+      ProtocolType: HTTP
+
+  WebhookIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref WebhookApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt WebhookFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  WebhookRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebhookApi
+      RouteKey: POST /webhook/{project}
+      Target: !Sub integrations/${WebhookIntegration}
+
+  WebhookStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref WebhookApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 20
+
+  WebhookInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WebhookFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebhookApi}/*/POST/webhook/*
+
+  # ---- orchestration ---------------------------------------------------------
+  OrchestratorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: orchestrator
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: State
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
+                Resource: [!GetAtt Table.Arn, !Sub "${Table.Arn}/index/*"]
+              - Sid: StartAndStopSandboxes
+                Effect: Allow
+                Action: [bedrock-agentcore:InvokeAgentRuntime, bedrock-agentcore:StopRuntimeSession]
+                Resource: [!Ref RuntimeArn, !Sub "${RuntimeArn}/*"]
+              - Sid: TrackerAndCodeHostCredentials
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${GitHubTokenSecretId}*
+                  - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:cloudagent/trackers/*
+              - Sid: TrackerEvents
+                Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt EventsQueue.Arn
+              - Sid: Metrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition: { StringEquals: { "cloudwatch:namespace": CloudAgent/Factory } }
+
+  TickFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Every minute - reap dead agents, sync trackers, dispatch ready items.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: factory.handlers.tick
+      Code: ../build/lambda
+      Role: !GetAtt OrchestratorRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      Environment:
+        Variables:
+          FACTORY_TABLE: !Ref Table
+          FACTORY_BUCKET: !Ref ArtifactsBucket
+          AGENT_RUNTIME_ARN: !Ref RuntimeArn
+          GITHUB_TOKEN_SECRET_ID: !Ref GitHubTokenSecretId
+
+  TickLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${TickFunction}
+      RetentionInDays: 30
+
+  TickSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Drives the factory's reap / sync / dispatch loop.
+      ScheduleExpression: rate(1 minute)
+      Targets:
+        - { Id: tick, Arn: !GetAtt TickFunction.Arn }
+
+  TickSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref TickFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt TickSchedule.Arn
+
+  EventsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Acts on queued tracker events (issues, reviews, CI results), then dispatches.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: factory.handlers.events
+      Code: ../build/lambda
+      Role: !GetAtt OrchestratorRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      Environment:
+        Variables:
+          FACTORY_TABLE: !Ref Table
+          FACTORY_BUCKET: !Ref ArtifactsBucket
+          AGENT_RUNTIME_ARN: !Ref RuntimeArn
+          GITHUB_TOKEN_SECRET_ID: !Ref GitHubTokenSecretId
+
+  EventsLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${EventsFunction}
+      RetentionInDays: 30
+
+  EventsSource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt EventsQueue.Arn
+      FunctionName: !Ref EventsFunction
+      BatchSize: 10
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
+  # ---- monitoring ------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: cloudagent-factory-alarms
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  ItemsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A work item was given up on and needs a person.
+      Namespace: CloudAgent/Factory
+      MetricName: ItemsFailed
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  TickErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The scheduler is failing, so no agents are being dispatched or recovered.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref TickFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Tracker events could not be processed after several tries.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt EventsDeadLetterQueue.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: cloudagent-factory
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type": "metric", "x": 0, "y": 0, "width": 12, "height": 6, "properties": {
+            "title": "Work items", "region": "${AWS::Region}", "stat": "Sum", "period": 3600, "view": "timeSeries",
+            "metrics": [["CloudAgent/Factory", "ItemsQueued"], [".", "ItemsStarted"], [".", "PullRequestsOpened"],
+                        [".", "ItemsDone"], [".", "ItemsFailed"], [".", "ItemsReworked"]]}},
+          {"type": "metric", "x": 12, "y": 0, "width": 12, "height": 6, "properties": {
+            "title": "Self-correction and recovery", "region": "${AWS::Region}", "stat": "Sum", "period": 3600,
+            "metrics": [["CloudAgent/Factory", "FixRounds"], [".", "LocksReaped"], [".", "SyncErrors"], [".", "PlansCreated"]]}},
+          {"type": "metric", "x": 0, "y": 6, "width": 12, "height": 6, "properties": {
+            "title": "Tokens used", "region": "${AWS::Region}", "stat": "Sum", "period": 3600,
+            "metrics": [["CloudAgent/Factory", "TokensUsed"]]}},
+          {"type": "metric", "x": 12, "y": 6, "width": 12, "height": 6, "properties": {
+            "title": "Orchestration health", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+            "metrics": [["AWS/Lambda", "Errors", "FunctionName", "${TickFunction}"],
+                        ["AWS/Lambda", "Errors", "FunctionName", "${EventsFunction}"],
+                        ["AWS/Lambda", "Errors", "FunctionName", "${WebhookFunction}"],
+                        ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${EventsDeadLetterQueue.QueueName}",
+                         {"stat": "Maximum"}]]}}
+        ]}
+
+Outputs:
+  WebhookUrl:
+    Description: Base URL for tracker webhooks; append the project id.
+    Value: !Sub https://${WebhookApi}.execute-api.${AWS::Region}.amazonaws.com/webhook/
+  WebhookSecretId:
+    Value: !Ref WebhookSecret
+  TableName:
+    Value: !Ref Table
+  BucketName:
+    Value: !Ref ArtifactsBucket
+  TickFunctionName:
+    Value: !Ref TickFunction
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+  DashboardUrl:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=cloudagent-factory

@@ -1,4 +1,4 @@
-"""CloudAgent desktop app: a native window (pywebview) over the same runtime
+"""AWS Startup Factory desktop app: a native window (pywebview) over the same runtime
 calls the CLI makes.
 
 The UI lives in desktop/ui/. JavaScript calls the methods on `Api` (each call
@@ -7,10 +7,13 @@ pushed back with `window.cloudagent.onEvent(...)`.
 
 Local state, shared with the CLI:
     ~/.cloudagent/sessions.json          session records (cli/sessions.py)
-    ~/.cloudagent/config.json            runtime ARN + region
+    ~/.cloudagent/config.json            AWS profile + region, runtime ARN (written by the setup wizard)
     ~/.cloudagent/transcripts/<id>.json  conversation history per session
     ~/.cloudagent/runs/<id>.json         terminal command history per session
     ~/.cloudagent/previews/<id>/         web app screenshots per session (+ index.json)
+
+The Factory side of the app (desktop/factory_api.py) keeps nothing locally:
+it reads and steers the deployed factory's DynamoDB table.
 """
 
 import base64
@@ -29,6 +32,9 @@ import boto3
 import webview
 
 from cli import runtime, sessions
+from desktop.assistant_api import AssistantApi
+from desktop.factory_api import FactoryApi
+from desktop.setup_api import SetupApi, apply_aws
 
 UI_DIR = Path(__file__).parent / "ui"
 CONFIG_FILE = sessions.STATE_DIR / "config.json"
@@ -97,8 +103,11 @@ class Transcript:
         _write_json(self.path, self.events)
 
 
-class Api:
+class Api(FactoryApi, SetupApi, AssistantApi):
     def __init__(self):
+        saved = _read_json(CONFIG_FILE, {})
+        if "profile" in saved:   # the account chosen in the setup wizard; otherwise leave the environment alone
+            apply_aws(saved.get("profile", ""), saved.get("region") or os.environ.get("AWS_REGION", "us-west-2"))
         self._window = None
         self._busy: set[str] = set()
         self._live: dict[str, Transcript] = {}  # transcripts of turns currently streaming
@@ -561,7 +570,7 @@ class Api:
 def main() -> None:
     api = Api()
     window = webview.create_window(
-        "CloudAgent",
+        "AWS Startup Factory",
         url=str(UI_DIR / "index.html"),
         js_api=api,
         width=1280,

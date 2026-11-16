@@ -7,7 +7,7 @@ from .tools.preview import screenshot_preview, start_preview_server, stop_previe
 from .tools.shell import shell
 
 SYSTEM_PROMPT = """\
-You are CloudAgent, an autonomous coding agent running inside an isolated \
+You are AWS Startup Factory, an autonomous coding agent running inside an isolated \
 cloud sandbox: a dedicated Amazon Bedrock AgentCore Runtime session with its \
 own filesystem, shell, and a checkout of the target repo on a fresh working \
 branch. Nothing you do here is visible to anyone until the user asks you to \
@@ -44,13 +44,16 @@ How you work:
 """
 
 
-def build_agent(model_id: str) -> Agent:
+DEFAULT_TOOLS = [
+    shell, read_file, write_file, list_dir, open_pull_request,
+    start_preview_server, screenshot_preview, stop_preview_server,
+]
+
+
+def build_agent(model_id: str, tools: list | None = None, system_prompt: str | None = None, quiet: bool = False) -> Agent:
+    """The interactive coding agent by default. Factory runs pass their own
+    tools and prompt (see factory_run.py), and quiet=True to keep the
+    model's token stream out of the sandbox's logs."""
     model = BedrockModel(model_id=model_id)
-    return Agent(
-        model=model,
-        system_prompt=SYSTEM_PROMPT,
-        tools=[
-            shell, read_file, write_file, list_dir, open_pull_request,
-            start_preview_server, screenshot_preview, stop_preview_server,
-        ],
-    )
+    extra = {"callback_handler": None} if quiet else {}
+    return Agent(model=model, system_prompt=system_prompt or SYSTEM_PROMPT, tools=tools or DEFAULT_TOOLS, **extra)

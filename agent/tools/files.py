@@ -2,15 +2,21 @@ from pathlib import Path
 
 from strands import tool
 
-from ..workspace import WORKSPACE_ROOT
+from .. import workspace
 
 
-def _resolve(path: str) -> Path:
-    root = WORKSPACE_ROOT.resolve()
+def _resolve(path: str, reading: bool = False) -> Path:
+    """A path inside the checkout. Reads may also reach the project's related
+    repositories (../related/<name>/...), which are read-only context."""
+    root = workspace.WORKSPACE_ROOT.resolve()
     resolved = (root / path).resolve()
-    if resolved != root and root not in resolved.parents:
-        raise ValueError(f"path escapes the repo root: {path}")
-    return resolved
+    if resolved == root or root in resolved.parents:
+        return resolved
+    related = workspace.related_root().resolve()
+    if reading and (resolved == related or related in resolved.parents):
+        return resolved
+    raise ValueError(f"path escapes the repo root: {path}" + (
+        " (related repositories are read-only)" if related in resolved.parents else ""))
 
 
 @tool
@@ -18,9 +24,10 @@ def read_file(path: str) -> str:
     """Read a text file's contents. Path is relative to the repo root.
 
     Args:
-        path: File path relative to the repo root, e.g. "src/main.py".
+        path: File path relative to the repo root, e.g. "src/main.py". A related
+            repository is read as "../related/<name>/<path>".
     """
-    p = _resolve(path)
+    p = _resolve(path, reading=True)
     if not p.exists():
         return f"error: {path} does not exist"
     if p.is_dir():
@@ -49,9 +56,9 @@ def list_dir(path: str = ".") -> str:
 
     Args:
         path: Directory to list, relative to the repo root. Defaults to the
-            repo root itself.
+            repo root itself. "../related" lists the project's related repositories.
     """
-    p = _resolve(path)
+    p = _resolve(path, reading=True)
     if not p.exists():
         return f"error: {path} does not exist"
     if not p.is_dir():

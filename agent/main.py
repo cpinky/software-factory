@@ -54,17 +54,23 @@ Expected payload shapes:
     {"action": "preview", "path": "/", "viewport": "desktop"|"tablet"|"phone", "full_page": false}
         Run the repo's web app in the background and screenshot it (see preview.py).
         No model call; the agent has its own tools for the same thing.
+    {"action": "factory_run", "project": {...}, "item": {...}, "lock": {"owner", "fence", "slot"}}
+        Sent by the factory dispatcher to a fresh session. Replies with
+        {"type": "accepted", ...} and then works the item unattended in the
+        background (see factory_run.py); progress goes to the factory's
+        DynamoDB table, not to this stream.
 """
 
 import asyncio
-import base64
 import os
 import threading
 
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 
-from . import preview, terminal, workspace
+from . import factory_run, preview, terminal, workspace
 from .coding_agent import build_agent
+from .events import client_events as _client_events
+from .events import preview_event as _preview_event
 from .tools import github
 from .workspace import ensure_repo
 
@@ -73,10 +79,6 @@ agent = build_agent(os.environ.get("BEDROCK_MODEL_ID", "us.anthropic.claude-sonn
 
 _repo_ready = False
 _agent_busy = False  # a model turn is in progress; user commands wait for it
-
-# Tool inputs/outputs can be whole files or long command output; cap what goes
-# over the wire. The full content stays in the agent's context and in logs.
-_MAX_FIELD_CHARS = 2000
 
 # A tool can run for minutes without producing an event (the first Chromium
 # launch, npm install, a slow test suite). Without traffic the client can't
@@ -116,48 +118,6 @@ async def _with_heartbeat(events):
         task.cancel()
 
 
-def _cap(value):
-    if isinstance(value, str) and len(value) > _MAX_FIELD_CHARS:
-        return value[:_MAX_FIELD_CHARS] + f"... [{len(value) - _MAX_FIELD_CHARS} more chars]"
-    if isinstance(value, dict):
-        return {k: _cap(v) for k, v in value.items()}
-    return value
-
-
-def _client_events(event: dict, usage: dict):
-    """Translate one Strands stream event into zero or more client events."""
-    model_event = event.get("event")
-    if isinstance(model_event, dict):
-        text = model_event.get("contentBlockDelta", {}).get("delta", {}).get("text")
-        if text:
-            yield {"type": "text", "text": text}
-        tokens = model_event.get("metadata", {}).get("usage")
-        if tokens:
-            usage["input_tokens"] += tokens.get("inputTokens", 0)
-            usage["output_tokens"] += tokens.get("outputTokens", 0)
-        return
-
-    message = event.get("message")
-    if isinstance(message, dict):
-        for block in message.get("content", []):
-            if "toolUse" in block:
-                tool = block["toolUse"]
-                yield {"type": "tool_call", "name": tool.get("name"), "input": _cap(tool.get("input", {}))}
-            elif "toolResult" in block:
-                result = block["toolResult"]
-                content = [c for c in result.get("content", []) if isinstance(c, dict)]
-                output = "\n".join(c["text"] for c in content if "text" in c)
-                yield {"type": "tool_result", "status": result.get("status", "success"), "output": _cap(output)}
-                for c in content:
-                    image = c.get("image", {}).get("source", {}).get("bytes")
-                    if image:  # a screenshot the agent took: show it to the user too
-                        yield _preview_event(image, preview.last_shot or {}, "agent")
-
-
-def _preview_event(image: bytes, info: dict, source: str) -> dict:
-    return {"type": "preview", "source": source, "format": "jpeg", **info, "image": base64.b64encode(image).decode()}
-
-
 async def _preview_action(action: str, payload: dict):
     if not _repo_ready:
         yield {"type": "error", "message": "this session has no repo checked out yet"}
@@ -188,6 +148,35 @@ async def _preview_action(action: str, payload: dict):
         yield {"type": "error", "message": str(exc)}
 
 
+def _start_factory_run(payload: dict):
+    """Accept an unattended factory task and work it in the background.
+
+    The dispatcher only waits for "accepted". Registering an async task makes
+    /ping report HealthyBusy, which keeps AgentCore from idling the session
+    out while the agent works with no client connected.
+    """
+    project, item, lock = payload.get("project") or {}, payload.get("item") or {}, payload.get("lock") or {}
+    if not project.get("id") or not project.get("repo_url") or not item.get("item_id") \
+            or not lock.get("owner") or lock.get("fence") is None:
+        yield {"type": "error", "message": "factory_run needs project (id, repo_url), item (item_id) and lock (owner, fence)"}
+        return
+    if factory_run.busy or _agent_busy or _repo_ready:
+        yield {"type": "error", "message": "this sandbox is already in use; factory tasks need a fresh session"}
+        return
+    factory_run.busy = True  # before the thread starts, so a second request can't slip in
+    task_id = app.add_async_task("factory_run", {"project": project["id"], "item": item["item_id"]})
+
+    def work():
+        try:
+            asyncio.run(factory_run.run(payload))
+        finally:
+            factory_run.busy = False
+            app.complete_async_task(task_id)
+
+    threading.Thread(target=work, name="factory-run", daemon=True).start()
+    yield {"type": "accepted", "project": project["id"], "item": item["item_id"]}
+
+
 @app.entrypoint
 async def invoke(payload: dict):
     async for event in _with_heartbeat(_invoke(payload)):
@@ -198,6 +187,14 @@ async def _invoke(payload: dict):
     global _repo_ready, _agent_busy
 
     action = payload.get("action", "prompt")
+    if action == "factory_run":
+        for event in _start_factory_run(payload):
+            yield event
+        return
+    if factory_run.busy and action not in ("diff", "preview", "preview_status"):
+        yield {"type": "error", "message": "this sandbox is working a factory task; only diff and preview are available"}
+        return
+    _repo_ready = _repo_ready or factory_run.repo_ready
     if action == "exec":
         command = payload.get("command")
         if not _repo_ready:

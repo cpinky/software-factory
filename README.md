@@ -1,10 +1,17 @@
-# CloudAgent
+# AWS Startup Factory
 
 A sandboxed cloud coding agent, in the shape of Cursor's background/cloud
 agents: give it a repo and a task, it works unattended inside an isolated
 cloud sandbox (clone, edit, run tests, commit), you can watch it and send
 follow-up messages while it's running, and it finishes by opening a pull
 request.
+
+It also runs as a **software factory**: many agents working a shared backlog
+unattended. Label an issue in GitHub Issues, Jira or Linear and an agent
+claims it under an atomic lock, pulls in the relevant code context, writes
+the change, fixes whatever the compiler, linter and tests reject, and opens
+a pull request. PRDs are broken into dependent sub-tasks automatically. See
+[docs/factory.md](docs/factory.md).
 
 It's built on:
 
@@ -56,13 +63,47 @@ agent/                 the code that runs inside the sandbox
   terminal.py               streams user commands (the desktop Terminal tab)
   preview.py                background dev server + Playwright screenshots
   tools/{shell,files,github,preview}.py
+  factory_run.py            one unattended factory task (context, code, verify, review, PR)
+  context.py / checks.py / review.py
 cli/                    the client you run locally
   main.py                  start / followup / sessions / stop
+factory/                the software factory, shared by Lambdas, sandbox and CLI
+  store.py                 DynamoDB work items and the atomic lock
+  dispatch.py / sync.py / handlers.py / planner.py
+  trackers/                GitHub Issues, Jira, Linear
 deploy/
-  deploy.sh                ECR + IAM + build/push + create/update runtime
+  deploy.sh                ECR + IAM + build/push + create/update runtime + factory stack
   create_runtime.py        boto3 create_agent_runtime/update_agent_runtime
+  factory.yaml             CloudFormation: DynamoDB, SQS, Lambdas, API Gateway, alarms
+tests/                  pytest suite for the factory
 Dockerfile              ARM64 image (required by AgentCore Runtime)
 ```
+
+## Quick start (desktop app)
+
+On a Mac with an AWS account, the app sets everything up for you:
+
+```bash
+git clone <this repo> && cd CloudAgent
+./install.sh
+```
+
+That installs `~/Applications/AWS Startup Factory.app` and opens it. On first launch a
+setup wizard walks through four steps:
+
+1. **AWS account** - pick a credentials profile from `~/.aws` and a region;
+   the app confirms which account that is.
+2. **Requirements** - checks the AWS CLI, Docker (running, with `buildx`) and
+   Bedrock model access, and says how to fix whatever is missing.
+3. **GitHub** - paste a token; it is checked with GitHub and stored in
+   Secrets Manager in your account (`cloudagent/github-token`).
+4. **Deploy** - runs `deploy/deploy.sh` against that account and shows its
+   progress. About 5 to 10 minutes.
+
+Everything is created in your own account, and the wizard finds an existing
+deployment if the account already has one. Reopen it any time from
+Settings → **Run setup…**. The rest of this README covers the same steps by
+hand and the CLI.
 
 ## Prerequisites
 
@@ -150,6 +191,22 @@ python -m cli.main stop fix-login
 If you installed the project (`pip install -e .`), `cloudagent` is
 available directly in place of `python -m cli.main`.
 
+## Software factory
+
+`./deploy/deploy.sh` also deploys the factory (set `FACTORY=0` to skip it).
+Connect a repo's backlog and let agents work it:
+
+```bash
+cloudagent factory project add web --repo https://github.com/your-org/your-repo --webhook
+# label an issue "factory" in the tracker, then:
+cloudagent factory status
+cloudagent factory items web
+cloudagent factory show web 42
+```
+
+How it works, the lock, PRD planning, other trackers, limits and
+monitoring: [docs/factory.md](docs/factory.md).
+
 ## Customizing the sandbox
 
 The Dockerfile is the sandbox's OS image - it only has `git` and
@@ -193,30 +250,43 @@ the agent work live, review the diff, and open the PR when you're happy.
 ```bash
 .venv/bin/pip install -e '.[desktop]'
 .venv/bin/cloudagent-desktop          # run it directly, or:
-./desktop/make_app.sh                 # install ~/Applications/CloudAgent.app
+./desktop/make_app.sh                 # install ~/Applications/AWS Startup Factory.app
 ```
 
-Set the runtime ARN in Settings on first launch (stored in
-`~/.cloudagent/config.json`). Sessions are shared with the CLI
-(`~/.cloudagent/sessions.json`); conversations are saved per session in
-`~/.cloudagent/transcripts/`. Shortcuts: ⌘N new task, ⌘1–⌘4 conversation/changes/terminal/preview,
-⌘, settings. Logs from the installed app go to `~/.cloudagent/desktop.log`.
+The app is the factory: connect a project, describe what you want built in the
+box above its board (⌘N; a Bedrock model in your account drafts the issue for
+you to check and file), and watch the board of queued,
+working, in-review and failed items, open any item for its pipeline progress,
+check results, history and run artifacts, file issues and PRDs, request
+changes on a pull request, approve a plan, and pause or sync the factory. It
+reads the deployed factory directly, so it needs the same AWS credentials as
+`cloudagent factory ...`.
 
-The **Terminal** tab (⌘3) runs commands in the task's sandbox checkout and
-streams stdout/stderr live, with ANSI colors, exit codes, a Stop button (⌃C),
-and per-session history. From the CLI: `cloudagent run <session> -- <command>`
+Each project also has an **Assistant** tab (⌘3): a chat answered by a Bedrock
+model in your own account (pick the model at the top of the chat). Ask it
+about the code, or to check a pull request out on your Mac and run it so you
+can try what the agents built. It works in `~/.cloudagent/workspaces/<project>`
+and asks before running any command.
+
+The setup wizard opens on first launch and saves the AWS profile, region and
+runtime ARN to `~/.cloudagent/config.json` (Settings still lets you point at a
+different deployment by hand). Shortcuts: ⌘N describe a task,
+⌘1–⌘4 board/activity/assistant/settings, ⌘B collapse the sidebar, ⌘, app settings. Logs from
+the installed app go to `~/.cloudagent/desktop.log`.
+
+The single-agent flow (one sandbox you steer by hand, with a sandbox terminal
+and web previews) is no longer a view in the app; it remains in the CLI, as
+described under [Usage](#usage) and below.
+
+**Sandbox terminal.** `cloudagent run <session> -- <command>` runs a command in
+a task's sandbox checkout
 (exits with the command's exit code; Ctrl-C stops it remotely). Commands run
 with the runtime's IAM role, the same as the agent's own shell tool, and can't
-start while the agent is mid-turn (or vice versa). Don't start long-lived
-servers here; use the Preview tab.
+start while the agent is mid-turn (or vice versa).
 
-The **Preview** tab (⌘4) shows the repo's web app (for a plain-language walkthrough of how it works, see [docs/how-previews-work.md](docs/how-previews-work.md)). The sandbox runs the dev
-server in the background (it suggests a command from `package.json`,
-`manage.py`, etc.) and takes screenshots of it with headless Chromium at
-desktop, tablet, or phone size, optionally full page, along with console
-errors and failed requests. When the agent works on UI it starts the server and
-screenshots its own work, and those screenshots appear in the conversation
-and in the tab's history. Screenshots are saved in `~/.cloudagent/previews/`.
-There's no port forwarding: the app is only reachable from inside the sandbox,
-and only images leave it. The server stops when the sandbox idles out; a running
-server doesn't keep the session alive.
+**Web previews.** When an agent works on UI in its sandbox it can start the
+app's dev server there and screenshot it with headless Chromium (see
+[docs/how-previews-work.md](docs/how-previews-work.md)). There's no port
+forwarding: the app is only reachable from inside the sandbox, and only images
+leave it. To use the app yourself, ask the Assistant to run the pull request
+on your Mac.

@@ -15,6 +15,7 @@
     lab:      { num: "05", name: "the lab",      mood: "A shell straight into the sandbox.",        dot: "#6a47e8" },
     studio:   { num: "06", name: "the studio",   mood: "See the app the agent built.",              dot: "#cc3a6d" },
     night:    { num: "07", name: "the night",    mood: "The sandbox is asleep. Pushed work is safe.", dot: "#2e3262" },
+    factory:  { num: "08", name: "the factory",  mood: "Agents working the backlog on their own.",  dot: "#12908a" },
   };
   const ORDER = Object.keys(SCENES);
   const FONT = 'font-family="ui-rounded, -apple-system, system-ui, sans-serif"';
@@ -101,7 +102,7 @@
       ${layer(1, pop(1, lamp("#e8892f", "#ffd98a")))}
       ${pop(0, desk("#e4b98a", "#c99a6a"))}
       ${layer(2, pop(2, monitor("#fffdf8", `
-        ${chrome("CloudAgent")}
+        ${chrome("AWS Startup Factory")}
         ${appSidebar("#f6f1e9", ["#f4b560", "#7fa7f0", "#e79ac0"])}
         <text x="188" y="123" font-size="9" font-weight="800" fill="#4a2c17" ${FONT}>New task</text>
         <rect x="186" y="129" width="158" height="62" rx="5" fill="#fff" stroke="#eadfce"/>
@@ -154,6 +155,47 @@
         <rect x="370" y="268" width="68" height="4" fill="#a82e24"/><rect x="398" y="265" width="12" height="9" rx="2" fill="#ffd76a"/>
         <g transform="translate(412 238) rotate(28)"><rect x="-4" y="-2" width="8" height="34" rx="4" fill="#8a94a6"/><path d="M-11-2a11 11 0 1 1 22 0h-6v-8h-10v8z" fill="#8a94a6"/></g>`)))}
       ${layer(4, pop(5, `${sparkle(236, 70, 0.9, "#ffb070", 0)}${sparkle(300, 58, 0.6, "#f06a2c", 0.5)}${sparkle(268, 40, 0.5, "#ffb070", 1)}`))}`,
+
+    factory: () => `
+      ${backdrop(`${sparkle(132, 60, 0.7, "#ffd166", 0.4)}${sparkle(318, 44, 0.6, "#12908a", 1.2)}`)}
+      ${layer(1, pop(0, `
+        <rect x="64" y="128" width="30" height="160" rx="3" fill="#8fd0c9"/>
+        <rect x="59" y="120" width="40" height="12" rx="4" fill="#5fb3ab"/>
+        <rect x="64" y="160" width="30" height="8" fill="#5fb3ab" opacity=".6"/>
+        ${steam(72, 112, "#b9dedb")}
+        <g class="spin">${gear(398, 96, 32, 10, "#ffd166", "#e0b040")}</g>
+        <g class="spin-rev">${gear(438, 146, 19, 8, "#7ccfc6", "#4fa9a0")}</g>`))}
+      ${pop(0, desk("#7fbfb8", "#5a9a93"))}
+      ${layer(2, pop(1, monitor("#f7fdfc", `
+        ${chrome("Factory", "#e3f3f1", "#6b9794")}
+        ${["Queue", "Working", "Review"].map((t, c) => {
+          const x = 156 + c * 66;
+          const cards = [[18, 14, 0], [16, 0, 0], [14, 16, 0]][c].map((h, i, all) => {
+            if (!h) return "";
+            const y = 130 + all.slice(0, i).reduce((sum, v) => sum + (v ? v + 5 : 0), 0);
+            const mark = c === 1
+              ? `<circle class="spin" cx="${x + 9}" cy="${y + h / 2}" r="3.2" stroke="#12908a" stroke-width="1.6" fill="none" stroke-dasharray="11 5"/>`
+              : c === 2 ? `<circle cx="${x + 9}" cy="${y + h / 2}" r="3.4" fill="#3fae6a"/><path d="m${x + 7.4} ${y + h / 2} 1.2 1.2 2.3-2.5" stroke="#fff" stroke-width="1.2" fill="none" stroke-linecap="round"/>`
+              : `<circle cx="${x + 9}" cy="${y + h / 2}" r="3" stroke="#b5d6d2" stroke-width="1.4" fill="none"/>`;
+            return `<rect x="${x + 3}" y="${y}" width="52" height="${h}" rx="3.5" fill="#fff" stroke="#d3e9e6"/>${mark}<rect x="${x + 16}" y="${y + h / 2 - 2}" width="${[30, 24, 33][i]}" height="4" rx="2" fill="${c === 1 ? "#bfe6e1" : "#dcebe9"}"/>`;
+          }).join("");
+          return `<rect x="${x}" y="112" width="58" height="104" rx="5" fill="#e9f5f3"/>
+            <text x="${x + 6}" y="124" font-size="6.5" font-weight="800" fill="#0f3b3d" ${FONT}>${t}</text>${cards}`;
+        }).join("")}`)))}
+      ${layer(3, pop(2, `
+        <rect x="26" y="268" width="428" height="17" rx="8.5" fill="#2d2a32"/>
+        <rect x="34" y="271" width="412" height="3" rx="1.5" fill="#4a4652"/>
+        ${[48, 106, 164, 222, 280, 338, 396, 432].map((x) => `<g class="spin"><circle cx="${x}" cy="279" r="4.5" fill="#6b6572"/><rect x="${x - 0.8}" y="275" width="1.6" height="8" fill="#2d2a32"/></g>`).join("")}
+        ${[["#ffd166", "#fff1c2"], ["#f4a261", "#fbd3ae"], ["#8fd0c9", "#d2efeb"]].map(([fill, tape], i) =>
+          `<g class="convey" style="animation-delay:${-i * 2.4}s">${box(34, 240, 34, 28, fill, tape)}</g>`).join("")}`))}
+      ${layer(3, pop(3, prop(`
+        <rect x="358" y="168" width="54" height="10" rx="3" fill="#3b3742"/>
+        <rect x="366" y="178" width="8" height="90" fill="#57525f"/><rect x="396" y="178" width="8" height="90" fill="#57525f"/>
+        <g class="bob"><rect x="381" y="176" width="8" height="34" fill="#8a94a6"/><rect x="372" y="208" width="26" height="12" rx="3" fill="#12908a"/>
+          <path d="m379 214 3.5 3.5 6.5-7" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>`)))}
+      ${layer(4, pop(4, prop(`
+        ${box(96, 222, 40, 30, "#efc38d", "#f9dfb8")}
+        <g class="bob" style="animation-delay:.8s">${box(102, 194, 30, 26, "#e9b477", "#f6d5a4")}</g>`)))}`,
 
     garden: () => `
       ${backdrop()}

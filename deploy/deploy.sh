@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # End-to-end deploy: ECR repo -> IAM execution role -> build/push ARM64 image
-# -> create or update the AgentCore Runtime.
+# -> create or update the AgentCore Runtime -> the software factory stack
+# (deploy/factory.yaml: DynamoDB, SQS, Lambdas, API Gateway, alarms).
 #
 # Requires: aws cli (configured), docker with buildx, python3 + boto3.
+# Set FACTORY=0 to deploy only the interactive agent, without the factory.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
-if [ -f "$PROJECT_ROOT/.env" ]; then
+# The desktop app's setup wizard passes everything in the environment and sets
+# CLOUDAGENT_SKIP_DOTENV so a developer's .env can't override the chosen account.
+if [ -f "$PROJECT_ROOT/.env" ] && [ -z "${CLOUDAGENT_SKIP_DOTENV:-}" ]; then
   set -a
   # shellcheck disable=SC1091
   source "$PROJECT_ROOT/.env"
@@ -24,7 +28,14 @@ AGENT_RUNTIME_NAME="${AGENT_RUNTIME_NAME:-cloudagent}"
 IAM_ROLE_NAME="${IAM_ROLE_NAME:-CloudAgentRuntimeRole}"
 GITHUB_TOKEN_SECRET_ID="${GITHUB_TOKEN_SECRET_ID:-cloudagent/github-token}"
 
+FACTORY="${FACTORY:-1}"
+FACTORY_STACK="${FACTORY_STACK:-cloudagent-factory}"
+FACTORY_TABLE="${FACTORY_TABLE:-cloudagent-factory}"
+
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+# Bucket names are global, so the account and region make these unique.
+FACTORY_BUCKET="${FACTORY_BUCKET:-cloudagent-factory-${ACCOUNT_ID}-${AWS_REGION}}"
+DEPLOY_BUCKET="${DEPLOY_BUCKET:-cloudagent-deploy-${ACCOUNT_ID}-${AWS_REGION}}"
 ECR_URI="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}"
 
 echo "==> Account: $ACCOUNT_ID   Region: $AWS_REGION"
@@ -89,7 +100,25 @@ PERMISSION_POLICY=$(cat <<JSON
       "Sid": "GitHubSecret",
       "Effect": "Allow",
       "Action": "secretsmanager:GetSecretValue",
-      "Resource": "arn:aws:secretsmanager:${AWS_REGION}:${ACCOUNT_ID}:secret:${GITHUB_TOKEN_SECRET_ID}*"
+      "Resource": [
+        "arn:aws:secretsmanager:${AWS_REGION}:${ACCOUNT_ID}:secret:${GITHUB_TOKEN_SECRET_ID}*",
+        "arn:aws:secretsmanager:${AWS_REGION}:${ACCOUNT_ID}:secret:cloudagent/trackers/*"
+      ]
+    },
+    {
+      "Sid": "FactoryState",
+      "Effect": "Allow",
+      "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:Query"],
+      "Resource": [
+        "arn:aws:dynamodb:${AWS_REGION}:${ACCOUNT_ID}:table/${FACTORY_TABLE}",
+        "arn:aws:dynamodb:${AWS_REGION}:${ACCOUNT_ID}:table/${FACTORY_TABLE}/index/*"
+      ]
+    },
+    {
+      "Sid": "FactoryArtifacts",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::${FACTORY_BUCKET}/runs/*"
     }
   ]
 }
@@ -113,7 +142,11 @@ docker buildx build --builder cloudagent-builder --platform linux/arm64 \
   -t "${ECR_URI}:latest" -f "$PROJECT_ROOT/Dockerfile" "$PROJECT_ROOT" --push
 
 echo "==> Creating/updating AgentCore Runtime"
+RUNTIME_OUTPUT="$(mktemp)"
+trap 'rm -f "$RUNTIME_OUTPUT"' EXIT
 AWS_REGION="$AWS_REGION" \
+FACTORY_TABLE="$FACTORY_TABLE" \
+FACTORY_BUCKET="$FACTORY_BUCKET" \
 AGENT_RUNTIME_NAME="$AGENT_RUNTIME_NAME" \
 CONTAINER_URI="${ECR_URI}:latest" \
 ROLE_ARN="$ROLE_ARN" \
@@ -124,4 +157,47 @@ GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-}" \
 IDLE_TIMEOUT_SECONDS="${IDLE_TIMEOUT_SECONDS:-900}" \
 MAX_LIFETIME_SECONDS="${MAX_LIFETIME_SECONDS:-28800}" \
 PLATFORM_VERSION="${PLATFORM_VERSION:-V2}" \
-  "$PYTHON" "$SCRIPT_DIR/create_runtime.py"
+  "$PYTHON" "$SCRIPT_DIR/create_runtime.py" | tee "$RUNTIME_OUTPUT"
+RUNTIME_ARN="$(sed -n 's/^agentRuntimeArn: //p' "$RUNTIME_OUTPUT")"
+
+if [ "$FACTORY" = "0" ]; then
+  echo "==> FACTORY=0: skipping the software factory stack"
+  exit 0
+fi
+: "${RUNTIME_ARN:?could not read the runtime ARN from create_runtime.py}"
+
+echo "==> Packaging the factory Lambdas"
+BUILD_DIR="$PROJECT_ROOT/build"
+rm -rf "$BUILD_DIR/lambda"
+mkdir -p "$BUILD_DIR/lambda"
+# The Lambdas run factory/ on the stock Python runtime: it needs only boto3.
+tar -C "$PROJECT_ROOT" --exclude='__pycache__' -cf - factory | tar -C "$BUILD_DIR/lambda" -xf -
+
+if ! aws s3api head-bucket --bucket "$DEPLOY_BUCKET" 2>/dev/null; then
+  echo "==> Creating deployment bucket '$DEPLOY_BUCKET'"
+  if [ "$AWS_REGION" = "us-east-1" ]; then
+    aws s3api create-bucket --bucket "$DEPLOY_BUCKET" --region "$AWS_REGION" >/dev/null
+  else
+    aws s3api create-bucket --bucket "$DEPLOY_BUCKET" --region "$AWS_REGION" \
+      --create-bucket-configuration "LocationConstraint=$AWS_REGION" >/dev/null
+  fi
+  aws s3api put-public-access-block --bucket "$DEPLOY_BUCKET" --public-access-block-configuration \
+    BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+fi
+
+echo "==> Deploying the factory stack '$FACTORY_STACK'"
+aws cloudformation package --region "$AWS_REGION" \
+  --template-file "$SCRIPT_DIR/factory.yaml" --s3-bucket "$DEPLOY_BUCKET" --s3-prefix factory \
+  --output-template-file "$BUILD_DIR/factory.packaged.yaml" >/dev/null
+aws cloudformation deploy --region "$AWS_REGION" --stack-name "$FACTORY_STACK" \
+  --template-file "$BUILD_DIR/factory.packaged.yaml" --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
+  --parameter-overrides \
+    "TableName=$FACTORY_TABLE" "BucketName=$FACTORY_BUCKET" "RuntimeArn=$RUNTIME_ARN" \
+    "GitHubTokenSecretId=$GITHUB_TOKEN_SECRET_ID" "AlarmEmail=${FACTORY_ALARM_EMAIL:-}"
+
+echo "==> Factory ready"
+aws cloudformation describe-stacks --region "$AWS_REGION" --stack-name "$FACTORY_STACK" \
+  --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output text
+echo
+echo "Next: connect a repo's backlog with"
+echo "  cloudagent factory project add <name> --repo https://github.com/<org>/<repo>"

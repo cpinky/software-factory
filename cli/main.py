@@ -1,4 +1,4 @@
-"""CLI client for the CloudAgent sandbox.
+"""CLI client for the AWS Startup Factory sandbox.
 
     cloudagent start mytask --repo https://github.com/org/repo --task "..." --arn <agentRuntimeArn>
     cloudagent followup mytask "also add a test for the edge case"
@@ -7,6 +7,7 @@
     cloudagent run mytask -- python -m pytest -q
     cloudagent sessions
     cloudagent stop mytask
+    cloudagent factory ...          the software factory (see cli/factory.py)
 
 `--arn` is the agentRuntimeArn printed by `deploy/create_runtime.py`. Set
 CLOUDAGENT_ARN in your environment to avoid passing it every time.
@@ -18,6 +19,7 @@ import os
 import sys
 import time
 
+from . import factory as factory_cli
 from . import runtime, sessions
 
 
@@ -300,6 +302,8 @@ def main() -> None:
     p = sub.add_parser("stop", help="stop a session's sandbox")
     p.add_argument("name")
     p.set_defaults(func=cmd_stop)
+
+    factory_cli.register(sub)
 
     args = parser.parse_args()
     args.func(args)

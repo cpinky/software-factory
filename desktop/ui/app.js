@@ -4,6 +4,7 @@
   // ---------------------------------------------------------------- state
   const S = {
     sessions: [],          // session views from the backend, newest first
+    mode: "tasks",         // "tasks" (one agent you steer) or "factory" (agents working a backlog)
     current: null,         // selected session name, or null for "New task"
     detail: {},            // name -> { events, run, seq, diff, diffError, diffLoading, diffStale, runs }
     tab: "conversation",
@@ -133,6 +134,7 @@
 
   function syncWorld() {
     if (!world) return;
+    if (S.mode === "factory") { world.set("factory"); return; }
     const s = session();
     if (!S.current || !s) world.set("desk");
     else if (S.tab === "terminal") world.set("lab");
@@ -154,7 +156,34 @@
   }
 
   // ---------------------------------------------------------------- views
+  // The sidebar switch: Tasks (this file) or Factory (factory.js).
+  function showMode(mode) {
+    S.mode = mode;
+    $$("#mode-seg [data-view]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.view === mode)));
+    $("#side-tasks").hidden = mode !== "tasks";
+    $("#side-factory").hidden = mode !== "factory";
+    $("#view-factory").hidden = mode !== "factory";
+  }
+
+  function setMode(mode) {
+    if (mode === "factory") {
+      showMode("factory");
+      $("#view-new").hidden = true;
+      $("#view-session").hidden = true;
+      syncWorld();
+      window.Factory?.enter();
+    } else if (S.current && session()) selectSession(S.current, { tab: S.tab });
+    else showNewTask();
+  }
+
+  function leaveFactory() {
+    if (S.mode !== "factory") return;
+    showMode("tasks");
+    window.Factory?.leave();
+  }
+
   function showNewTask(prefillRepo) {
+    leaveFactory();
     S.current = null;
     $("#greeting").textContent = greeting();
     $("#view-session").hidden = true;
@@ -167,6 +196,7 @@
   }
 
   async function selectSession(name, { tab } = {}) {
+    leaveFactory();
     S.current = name;
     $("#view-new").hidden = true;
     $("#view-session").hidden = false;
@@ -1092,11 +1122,17 @@
   }
   function closeModals() { $$(".modal").forEach((m) => (m.hidden = true)); }
 
-  function confirmDialog({ title, body, ok }) {
+  /** Ask before something that can't be taken back. `option` adds a checkbox; read it from
+   *  #confirm-option after this resolves true. `no` names the way out (default "Cancel"). */
+  function confirmDialog({ title, body, ok, no = "Cancel", option = null }) {
     return new Promise((resolve) => {
       $("#confirm-title").textContent = title;
       $("#confirm-body").textContent = body;
       $("#confirm-ok").textContent = ok;
+      $("#confirm-no").textContent = no;
+      $("#confirm-option-row").hidden = !option;
+      $("#confirm-option-label").textContent = option?.label || "";
+      $("#confirm-option").checked = !!option?.checked;
       $("#confirm-modal").hidden = false;
       const done = (v) => { $("#confirm-modal").hidden = true; $("#confirm-ok").onclick = null; resolve(v); };
       $("#confirm-ok").onclick = () => done(true);
@@ -1241,7 +1277,7 @@
     $("#motion-seg").onclick = (e) => { const b = e.target.closest("[data-mode]"); if (b) setMotion(b.dataset.mode); };
     // Clicking empty space sends a ripple.
     document.addEventListener("mousedown", (e) => {
-      if (world && e.target.closest(".view-new, .main") && !e.target.closest("button, input, textarea, a, form, .chip, .view-session, .scene")) {
+      if (world && e.target.closest(".view-new, .main") && !e.target.closest("button, input, textarea, a, form, .chip, .view-session, .view-factory, .scene")) {
         world.shockwave(e.clientX, e.clientY);
       }
     });
@@ -1344,6 +1380,7 @@
     $("#s-repo").onclick = () => { const s = session(); if (s?.repo) api().open_url(s.repo); };
     $("#pr-form").onsubmit = createPr;
     $("#settings-form").onsubmit = saveSettings;
+    $("#open-setup").onclick = () => { closeModals(); window.Setup?.open(); };
     $("#test-conn").onclick = async () => {
       try { await call("save_settings", $("#set-arn").value, $("#set-region").value); } catch { return; }
       checkConnection({ show: true });
@@ -1358,9 +1395,18 @@
 
     document.addEventListener("keydown", (e) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (e.key === "Escape") { closeModals(); $("#more-menu").hidden = true; $("#pv-menu").hidden = true; return; }
+      if (window.Setup?.isOpen()) return;   // the wizard covers the app; its shortcuts stay off
+      if (e.key === "Escape") {
+        const modalOpen = $$(".modal").some((m) => !m.hidden);
+        closeModals(); $("#more-menu").hidden = true; $("#pv-menu").hidden = true;
+        if (!modalOpen && S.mode === "factory") window.Factory?.escape();
+        return;
+      }
+      if (S.mode === "factory" && window.Factory?.key(e, mod)) return;
+      if (mod && e.key === ",") { e.preventDefault(); openSettings(); return; }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "b") { e.preventDefault(); setSidebar(!document.body.classList.contains("side-collapsed")); return; }
+      if (S.mode === "factory") return;   // the app is the Factory; the single-agent view's shortcuts stay off
       if (mod && e.key.toLowerCase() === "n") { e.preventDefault(); showNewTask(); }
-      else if (mod && e.key === ",") { e.preventDefault(); openSettings(); }
       else if (mod && e.key === "1" && S.current) { e.preventDefault(); setTab("conversation"); }
       else if (mod && e.key === "2" && S.current) { e.preventDefault(); setTab("changes"); }
       else if (mod && e.key === "3" && S.current) { e.preventDefault(); setTab("terminal"); }
@@ -1370,21 +1416,43 @@
     });
   }
 
+  /** Collapse the sidebar to a narrow rail (project initials, settings) or bring it back. */
+  function setSidebar(collapsed, remember = true) {
+    document.body.classList.toggle("side-collapsed", collapsed);
+    const toggle = $("#side-toggle");
+    const label = collapsed ? "Expand sidebar" : "Collapse sidebar";
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    toggle.setAttribute("aria-label", label);
+    toggle.title = `${label} (⌘B)`;
+    $("#settings-btn").title = collapsed ? "App settings (⌘,)" : "";
+    if (remember) api().save_ui_pref("sidebar", collapsed ? "collapsed" : "open").catch(() => { /* not critical */ });
+  }
+
   async function boot() {
     wire();
+    $("#side-toggle").onclick = () => setSidebar(!document.body.classList.contains("side-collapsed"));
     S.settings = await api().get_settings();
+    if (S.settings.ui?.sidebar === "collapsed") setSidebar(true, false);
     if (world && S.settings.ui?.motion) world.setMode(S.settings.ui.motion);
     await refreshSessions();
-    showNewTask();
-    if (!S.settings.arn) openSettings();
+    // The whole app is the Factory: projects, their boards, and the agents working them. factory.js loads after this file.
+    if (window.Factory) setMode("factory"); else window.addEventListener("load", () => setMode("factory"));
+    // First run: walk through AWS account, GitHub token, deploy. setup.js loads after this file.
+    if (!S.settings.arn) { if (window.Setup) window.Setup.open(); else window.addEventListener("load", () => window.Setup?.open()); }
     else checkConnection();
     // Keep relative times and idle/ended states fresh.
     setInterval(async () => {
+      if (S.mode === "tasks") window.Factory?.peek();
       const before = session()?.status;
       await refreshSessions();
       if (S.current && session()?.status !== before) { updateComposer(); renderConversation(); }
     }, 30000);
   }
+
+  // Shared with factory.js.
+  window.CA = { S, $, $$, esc, api, call, toast, errMsg, copyText, timeAgo, repoShort, fmtNum, ICONS, world,
+                confirmDialog, openModal, closeModals, setMode, autosize, parseDiff,
+                reloadSettings: async () => { S.settings = await api().get_settings(); await checkConnection(); } };
 
   if (window.pywebview?.api) boot();
   else window.addEventListener("pywebviewready", boot, { once: true });

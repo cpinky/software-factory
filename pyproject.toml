@@ -12,6 +12,7 @@ dependencies = [
 
 [project.optional-dependencies]
 desktop = ["pywebview>=5.0"]
+dev = ["pytest>=8", "moto[dynamodb,s3]>=5"]
 
 [project.scripts]
 cloudagent = "cli.main:main"
@@ -22,7 +23,10 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["agent*", "cli*", "desktop*"]
+include = ["agent*", "cli*", "desktop*", "factory*"]
 
 [tool.setuptools.package-data]
 desktop = ["ui/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

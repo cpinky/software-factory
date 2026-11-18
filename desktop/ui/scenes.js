@@ -18,7 +18,7 @@
     factory:  { num: "08", name: "the factory",  mood: "Agents working the backlog on their own.",  dot: "#12908a" },
   };
   const ORDER = Object.keys(SCENES);
-  const FONT = 'font-family="ui-rounded, -apple-system, system-ui, sans-serif"';
+  const FONT = 'font-family="-apple-system, system-ui, sans-serif"';
   const MONO = 'font-family="ui-monospace, Menlo, monospace"';
 
   // ---------------------------------------------------------------- pieces
@@ -102,7 +102,7 @@
       ${layer(1, pop(1, lamp("#e8892f", "#ffd98a")))}
       ${pop(0, desk("#e4b98a", "#c99a6a"))}
       ${layer(2, pop(2, monitor("#fffdf8", `
-        ${chrome("AWS Startup Factory")}
+        ${chrome("AWS Software Factory")}
         ${appSidebar("#f6f1e9", ["#f4b560", "#7fa7f0", "#e79ac0"])}
         <text x="188" y="123" font-size="9" font-weight="800" fill="#4a2c17" ${FONT}>New task</text>
         <rect x="186" y="129" width="158" height="62" rx="5" fill="#fff" stroke="#eadfce"/>

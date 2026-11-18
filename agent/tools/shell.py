@@ -2,6 +2,7 @@ import subprocess
 
 from strands import tool
 
+from .. import steer
 from ..workspace import WORKSPACE_ROOT
 
 MAX_OUTPUT_CHARS = 12000
@@ -33,4 +34,4 @@ def shell(command: str, timeout: int = 300) -> str:
     output = (result.stdout or "") + (result.stderr or "")
     if len(output) > MAX_OUTPUT_CHARS:
         output = output[:MAX_OUTPUT_CHARS] + "\n...[truncated]"
-    return f"exit_code={result.returncode}\n{output}"
+    return steer.attach(f"exit_code={result.returncode}\n{output}")

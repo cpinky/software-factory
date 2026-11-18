@@ -39,6 +39,7 @@ DEFAULTS = {
     "review": True,
     "approve_before_pr": False,      # a person reads the diff and opens the pull request
     "resolve_conflicts": True,       # send a conflicted pull request back to an agent
+    "monthly_token_budget": 0,       # tokens per calendar month (UTC); 0 = no cap. New work waits once it is spent
     "paused": False,
 }
 

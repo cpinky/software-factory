@@ -1,4 +1,4 @@
-"""The software factory: many AWS Startup Factory sandboxes working a shared backlog.
+"""AWS Software Factory: many agent sandboxes working a shared backlog.
 
 This package is shared by three things, so it only depends on boto3 and the
 standard library:

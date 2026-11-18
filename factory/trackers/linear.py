@@ -82,6 +82,33 @@ class LinearTracker(Tracker):
                 return issues
             after = page["pageInfo"]["endCursor"]
 
+    def list_backlog(self, label: str, limit: int = 100) -> list[Issue] | None:
+        query = ("query($team: String!, $after: String) { issues(first: 100, after: $after, orderBy: createdAt, filter: {"
+                 'team: {key: {eq: $team}}, state: {type: {nin: ["completed", "canceled"]}}}) '
+                 f"{{ nodes {{ {_ISSUE} }} pageInfo {{ hasNextPage endCursor }} }} }}")
+        issues, after, seen = [], None, 0
+        while True:
+            page = self._gql(query, {"team": self.team_key, "after": after})["issues"]
+            seen += len(page["nodes"])
+            issues.extend(i for i in (self._issue(raw) for raw in page["nodes"]) if label not in i.labels)
+            if not page["pageInfo"]["hasNextPage"] or len(issues) >= limit or seen >= limit * 3:
+                return issues[:limit]
+            after = page["pageInfo"]["endCursor"]
+
+    can_close = True
+
+    def close_issue(self, issue_id: str, completed: bool = False) -> None:
+        """Move the issue to the team's Done state, or its Canceled state when
+        it is being dropped."""
+        kind = "completed" if completed else "canceled"
+        states = self._gql("query($team: String!, $type: String!) { workflowStates(filter: {team: {key: {eq: $team}}, "
+                           "type: {eq: $type}}) { nodes { id position } } }", {"team": self.team_key, "type": kind})["workflowStates"]["nodes"]
+        if not states:
+            raise RuntimeError(f"The Linear team {self.team_key} has no {kind} state to move {issue_id} to.")
+        state = min(states, key=lambda s: s.get("position") or 0)
+        self._gql("mutation($id: String!, $i: IssueUpdateInput!) { issueUpdate(id: $id, input: $i) { success } }",
+                  {"id": self._issue_uuid(issue_id), "i": {"stateId": state["id"]}})
+
     def get_issue(self, issue_id: str) -> Issue | None:
         try:
             raw = self._gql(f"query($id: String!) {{ issue(id: $id) {{ {_ISSUE} }} }}", {"id": issue_id})["issue"]

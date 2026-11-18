@@ -15,6 +15,7 @@
     project: null,         // selected project id, or null for the overview
     tab: "board",
     board: null,           // factory_board(project)
+    queueAt: 0,            // when the merge queue was last given a pass from here
     activity: null,
     backlog: null,         // factory_backlog(project): open issues not yet handed to agents
     repoMode: "existing",  // connect form: use an existing GitHub repo, or create one
@@ -29,10 +30,16 @@
     describe: {},          // project -> text in the board's "describe a task" box
     timer: null,
     sig: {},               // region -> last rendered JSON, to skip identical re-renders
-    related: { for: null, list: [], candidates: null, suggested: [], error: "" },   // Settings: the project's related repos
+    related: { for: null, list: [], candidates: null, suggested: [], error: "" },   // Configuration tab: the project's related repos
     issueKind: "task",
     trackerType: "github",
+    live: null,            // { key, steps, at }: what the agent on the open item is doing right now
+    planPick: null,        // { key, ids:Set }: proposed sub-tasks ticked for release
+    needSeen: null,        // keys of "needs you" entries already announced
+    shots: {},             // screenshot key -> data URL
   };
+  // The review screen: one item's diff, your comments on its lines, and what to do with it.
+  const R = { pid: null, id: null, item: null, data: null, files: [], comments: [], draft: null, confirmMerge: false, busy: false };
 
   const IC = {
     play: '<svg viewBox="0 0 16 16"><path d="M5 3.5v9l7.5-4.5z" fill="currentColor"/></svg>',
@@ -50,10 +57,11 @@
   // Columns of the board, left to right.
   const COLUMNS = [
     { key: "plans", title: "Plans", statuses: ["PLANNED"], empty: "", optional: true },
-    { key: "queued", title: "Queued", statuses: ["READY"], empty: "Nothing queued. Agents start on what lands here." },
+    // Usually empty (agents start within a minute), so it only shows while something is actually waiting.
+    { key: "queued", title: "Queued", statuses: ["READY"], empty: "", optional: true },
     { key: "working", title: "Working", statuses: ["CLAIMED", "RUNNING"], empty: "No agents at work." },
     { key: "review", title: "In review", statuses: ["IN_REVIEW"], empty: "Finished work waiting for you shows up here." },
-    { key: "attention", title: "Needs attention", statuses: ["FAILED"], empty: "Nothing has failed." },
+    { key: "attention", title: "Needs attention", statuses: ["FAILED"], empty: "", optional: true },   // shows only when something failed
     { key: "done", title: "Done", statuses: ["DONE", "CANCELLED"], empty: "Merged work lands here." },
   ];
   const STATUS_LABEL = {
@@ -74,6 +82,13 @@
   const firstLine = (t) => (t || "").split("\n").find((l) => l.trim())?.trim() || "";
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const fmtTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n || 0));
+  const tokenCount = (t) => (t && typeof t === "object" ? (t.input_tokens || 0) + (t.output_tokens || 0) : t || 0);
+  /** Dollars for a token count, when the project has prices set; otherwise "". */
+  function costOf(t, p) {
+    if (!p || !(p.price_in || p.price_out) || !t || typeof t !== "object") return "";
+    const usd = ((t.input_tokens || 0) * p.price_in + (t.output_tokens || 0) * p.price_out) / 1e6;
+    return usd >= 100 ? `$${Math.round(usd)}` : usd >= 0.995 ? `$${usd.toFixed(2)}` : `$${usd.toFixed(usd < 0.1 ? 3 : 2)}`;
+  }
   const fmtBytes = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : n >= 1e3 ? `${Math.round(n / 1e3)} KB` : `${n} B`);
 
   /** Set innerHTML only when it changed, so polling doesn't reset scroll or hover. */
@@ -107,6 +122,7 @@
     let overview;
     try { overview = await api().factory_overview(); } catch (e) { overview = { connected: false, error: errMsg(e), projects: [], working: [] }; }
     F.overview = overview;
+    announceNeeds(overview);
     if (F.project && !project()) { F.project = null; F.board = null; closeDrawer(); }
     renderSidebar();
     renderShell();
@@ -133,10 +149,37 @@
   async function loadBacklog(force = false) {
     if (!F.project) return;
     const id = F.project;
-    try { F.backlog = await api().factory_backlog(id, force); } catch { return; }
+    let failed = false;
+    try { F.backlog = await api().factory_backlog(id, force); } catch { failed = true; }
     if (F.project !== id) return;
+    F.backlogSettled = true;
+    if (failed && F.backlog) return;   // keep showing what we had
     if (F.tab === "board") renderBoard();
     if (F.backlogItem) renderBacklogDrawer();
+  }
+
+  /** A macOS notification when something new starts waiting for the person. */
+  function announceNeeds(o) {
+    if (!o?.connected) return;
+    const keys = new Set((o.needs || []).map((n) => `${n.project}#${n.item_id}#${n.kind}`));
+    if (F.needSeen) {
+      for (const n of o.needs) {
+        if (F.needSeen.has(`${n.project}#${n.item_id}#${n.kind}`)) continue;
+        try { api().notify(`${n.project} ${ref(n.item_id)} needs you`, `${n.title ? `${n.title}: ` : ""}${n.text}`); } catch { /* optional */ }
+      }
+    }
+    F.needSeen = keys;
+  }
+
+  async function loadLive() {
+    const i = F.detail;
+    if (!F.item || !i || !["CLAIMED", "RUNNING"].includes(i.status)) { F.live = null; return; }
+    const key = `${F.itemProject}#${F.item}`;
+    let live;
+    try { live = await api().factory_live(F.itemProject, F.item); } catch { return; }
+    if (key !== `${F.itemProject}#${F.item}`) return;
+    F.live = { key, ...live };
+    renderDrawer();
   }
 
   async function loadItem() {
@@ -150,6 +193,7 @@
     if (F.item !== id || F.itemProject !== pid) return;
     F.detail = detail;
     renderDrawer();
+    loadLive();
   }
 
   /** Say so when a pull request opens or an item fails while you're watching. */
@@ -172,11 +216,58 @@
   async function refresh() {
     await loadOverview();
     if (!F.overview?.connected) return;
+    await runMergeQueue();
     const jobs = [];
     if (F.project && F.tab === "board") jobs.push(loadBoard(), loadBacklog());
     if (F.project && F.tab === "activity") jobs.push(loadActivity());
     if (F.item) jobs.push(loadItem());
     await Promise.all(jobs);
+  }
+
+  // ---------------------------------------------------------------- merge all
+  const QUEUE_MS = 15000;
+  const mergeable = (i) => i.status === "IN_REVIEW" && i.pr_number && !i.automerge;
+
+  /** While "Merge all" has pull requests queued, give the queue a pass every so often: it merges
+   *  the ones an agent has finished resolving. The scheduler does the same when the app is closed. */
+  async function runMergeQueue() {
+    const pid = F.project;
+    if (!pid || !F.board?.items.some((i) => i.automerge) || Date.now() - F.queueAt < QUEUE_MS) return;
+    F.queueAt = Date.now();
+    let r;
+    try { r = await api().factory_merge_queue(pid); } catch { return; }
+    for (const id of r.stopped) toast(`${ref(id)} couldn't be merged automatically and needs you`, "error");
+  }
+
+  async function mergeAll() {
+    const pid = F.project;
+    const n = (F.board?.items || []).filter(mergeable).length;
+    if (!pid || !n) return;
+    const ok = await confirmDialog({
+      title: `Merge ${plural(n, "pull request")}?`,
+      body: "They are squash-merged one after another, oldest first. One that conflicts with what merged before it goes back to an agent to resolve, then merges on its own once the fix is ready.",
+      ok: "Merge all", no: "Not now" });
+    if (!ok) return;
+    let r;
+    const repaint = () => { if (F.project === pid && F.tab === "board") renderBoard(); };
+    F.mergingAll = true;
+    repaint();
+    try { r = await call("factory_merge_all", pid, "squash"); } catch { return; } finally { F.mergingAll = false; repaint(); }
+    F.queueAt = Date.now();
+    const bits = [];
+    if (r.merged.length) bits.push(`${r.merged.length} merged`);
+    if (r.fixing.length) bits.push(`${r.fixing.length} sent to an agent to resolve conflicts`);
+    if (r.waiting.length) bits.push(`${r.waiting.length} waiting on GitHub`);
+    if (r.stopped.length) bits.push(`${r.stopped.length} need${r.stopped.length === 1 ? "s" : ""} you`);
+    toast(bits.join(", ") || "Nothing to merge", r.stopped.length ? "error" : "success");
+    await refresh();
+  }
+
+  async function stopMergeAll() {
+    const pid = F.project;
+    try { await call("factory_stop_merge_all", pid); } catch { return; }
+    toast("Stopped. Nothing else will merge on its own.");
+    await refresh();
   }
 
   function startPolling() {
@@ -207,13 +298,14 @@
         <span class="sub">${sub(p)}</span>
       </button>`;
     const total = o.working.length;
+    // Home sits above the projects, like an inbox: what needs you across all of them.
     paint(el, `
-      <button class="session-item${F.project ? "" : " active"}" data-project="" title="All projects">
-        <span class="initial" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M2.5 2.5h4.5v4.5H2.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5H2.5zM9 9h4.5v4.5H9z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg></span>
+      <button class="session-item${F.project ? "" : " active"}" data-project="" title="Home: what needs you, across all projects">
+        <span class="initial" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M2.5 7.2 8 2.6l5.5 4.6v5.3a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg></span>
         <span class="dot ${o.paused ? "paused" : total ? "running" : "idle"}"></span>
-        <span class="title">All projects</span>
-        <span class="time"></span>
-        <span class="sub">${o.paused ? "Factory paused" : total ? `${plural(total, "agent")} working` : "Idle"}</span>
+        <span class="title">Home</span>
+        <span class="time">${o.needs.length ? `<b class="need-count" title="${plural(o.needs.length, "item")} waiting for you">${o.needs.length}</b>` : ""}</span>
+        <span class="sub">${o.needs.length ? `${o.needs.length} need${o.needs.length === 1 ? "s" : ""} you` : o.paused ? "Factory paused" : total ? `${plural(total, "agent")} working` : "Nothing needs you"}</span>
       </button>
       <div class="group-label side-group"><span>Projects</span><button class="side-add" data-connect title="Connect a project" aria-label="Connect a project">${IC.plus}</button></div>${o.projects.map(row).join("")}`, "side");
   }
@@ -233,12 +325,23 @@
     if (!F.project) renderOverview();
   }
 
+  /** This month's spend for the header: tokens, dollars when prices are set, and the cap. */
+  function usageHtml(p) {
+    const u = p.usage;
+    if (!u) return "";
+    const spent = u.input_tokens + u.output_tokens;
+    if (!spent && !p.monthly_token_budget) return "";
+    const cost = costOf(u, p);
+    const cap = p.monthly_token_budget ? ` of ${fmtTokens(p.monthly_token_budget)}` : "";
+    return `<span class="meta-sep">·</span><span class="${p.over_budget ? "tag-chip over" : ""}" title="${p.over_budget ? "The monthly token budget is spent, so queued work is waiting. Raise it in the Configuration tab, or wait for next month." : `Tokens used by this project's agents in ${u.month} (UTC)`}">${p.over_budget ? "Budget reached: " : ""}${fmtTokens(spent)}${cap} tokens this month${cost ? ` · ≈ ${cost}` : ""}</span>`;
+  }
+
   function renderHeader() {
     const o = F.overview;
     const p = project();
     const sync = `<button class="btn btn-secondary btn-sm" data-f="sync" title="Check the tracker and start agents now instead of waiting for the next minute">${IC.sync}Sync now</button>`;
     if (!p) {
-      $("#f-title").textContent = "All projects";
+      $("#f-title").textContent = o.needs.length ? `${o.needs.length} ${o.needs.length === 1 ? "thing needs" : "things need"} you` : "Nothing needs you";
       paint($("#f-meta"), `
         <span class="status-pill ${o.paused ? "paused" : o.working.length ? "running" : "idle"}"><span class="dot"></span>${o.paused ? "Paused" : o.working.length ? "Working" : "Idle"}</span>
         <span>${plural(o.projects.length, "project")}</span><span class="meta-sep">·</span>
@@ -259,10 +362,10 @@
       <button class="meta-link" data-f="open-repo">${esc(repoShort(p.repo_url))}</button>
       <span class="meta-sep">·</span>
       <span class="tag-chip">${esc(TRACKER_LABEL[p.tracker_type] || p.tracker_type)} · label “${esc(p.trigger_label)}”</span>
-      <span class="meta-sep">·</span>${slotsHtml(p)}`, "meta");
+      <span class="meta-sep">·</span>${slotsHtml(p)}${usageHtml(p)}`, "meta");
     const tab = (key, label, n) => `<button role="tab" class="tab" data-ftab="${key}" aria-selected="${F.tab === key}">${label} <kbd>⌘${n}</kbd></button>`;
     paint($("#f-tabs"), `
-      ${tab("board", "Board", 1)}${tab("activity", "Activity", 2)}${tab("assistant", "Assistant", 3)}${tab("settings", "Settings", 4)}
+      ${tab("board", "Board", 1)}${tab("activity", "Activity", 2)}${tab("assistant", "Assistant", 3)}${tab("settings", "Configuration", 4)}
       <span class="spacer"></span>
       <div class="f-actions">
         ${sync}
@@ -296,8 +399,23 @@
         <span class="p">${esc(PHASE_LABEL[i.phase] || (i.status === "CLAIMED" ? "Starting sandbox" : i.phase || ""))}</span>
         <span class="a">${timeAgo(i.claimed_at)}</span>
       </button>`;
+    const NEED = { approve: ["todo", IC.eye, "Review"], review: ["todo", ICONS.pr, "Review"], plan: ["todo", ICONS.check, "Approve"], failed: ["bad", IC.close, "Look"], conflict: ["warn", ICONS.pr, "Look"] };
+    const need = (n) => `
+      <button class="f-need-row" data-item="${esc(n.item_id)}" data-project="${esc(n.project)}" data-need="${n.kind}">
+        <span class="ev-icon ${NEED[n.kind][0]}">${NEED[n.kind][1]}</span>
+        <span class="tag-chip">${esc(n.project)}</span>
+        <span class="f-id">${esc(ref(n.item_id))}</span>
+        <span class="t"><b>${esc(n.title || "(untitled)")}</b><small>${esc(firstLine(n.text))}</small></span>
+        <span class="a">${timeAgo(n.at)}</span>
+        <span class="go">${NEED[n.kind][2]}</span>
+      </button>`;
     paint($("#f-body"), `
       <div class="f-overview">
+        <section>
+          <h3 class="f-section-title">Needs you</h3>
+          ${o.needs.length ? `<div class="f-work">${o.needs.map(need).join("")}</div>`
+            : '<div class="f-quiet">Nothing is waiting for you. Finished work, plans to approve and failures show up here, across every project.</div>'}
+        </section>
         <section>
           <h3 class="f-section-title">Projects</h3>
           <div class="f-projects">${o.projects.map(card).join("")}</div>
@@ -326,6 +444,7 @@
     if (i.pr_number && i.status !== "READY") chips.push(`<span class="f-chip pr">${ICONS.pr}PR #${i.pr_number}</span>`);
     if (i.awaiting_approval) chips.push(`<span class="f-chip todo" title="Read the diff, then open the pull request">${IC.eye}review the diff</span>`);
     if (i.conflicted) chips.push(`<span class="f-chip warn" title="Its pull request no longer merges cleanly">${working || i.status === "READY" ? "resolving conflict" : "merge conflict"}</span>`);
+    if (i.automerge) chips.push(`<span class="f-chip live" title="Merge all: this merges on its own as soon as it can">${ICONS.pr}${i.status === "IN_REVIEW" ? "merging" : "merges when resolved"}</span>`);
     if (i.status === "IN_REVIEW" && i.rework_exhausted) chips.push(`<span class="f-chip warn">rework limit reached</span>`);
     if (i.status === "PLANNED") chips.push(`<span class="f-chip">${plural(i.plan_issues.length, "sub-task")}</span>`);
     if (i.status === "CANCELLED") chips.push(`<span class="f-chip">cancelled</span>`);
@@ -345,6 +464,15 @@
         ${chips.length ? `<div class="f-card-foot">${chips.join("")}</div>` : ""}
         ${pipe}
       </button>`;
+  }
+
+  /** The In review column's action: merge everything, or (once that is under way) stop. */
+  function mergeAllHtml(items) {
+    if (F.mergingAll) return `<button class="btn btn-secondary btn-sm col-act" disabled><span class="spinner"></span>Merging…</button>`;
+    const queued = items.filter((i) => i.automerge).length;
+    if (queued) return `<button class="btn btn-ghost btn-sm col-act" data-stop-merge-all title="${plural(queued, "pull request")} will merge as soon as ${queued === 1 ? "it" : "they"} can">Stop merging</button>`;
+    const n = items.filter(mergeable).length;
+    return n > 1 ? `<button class="btn btn-secondary btn-sm col-act" data-merge-all title="Merge all ${n} pull requests; conflicts are resolved by an agent">Merge all</button>` : "";
   }
 
   function renderBoard() {
@@ -376,7 +504,7 @@
     // A cancelled item whose issue is back in the Backlog column is shown there, not twice.
     const inBacklog = new Set(F.backlog?.supported ? F.backlog.issues.map((i) => i.id) : []);
     const cols = backlogColumnHtml() + COLUMNS.map((c) => {
-      let items = b.items.filter((i) => c.statuses.includes(i.status) && !(i.status === "CANCELLED" && (inBacklog.has(i.item_id) || p.tracker_type === "github")));
+      let items = b.items.filter((i) => c.statuses.includes(i.status) && !(i.status === "CANCELLED" && (inBacklog.has(i.item_id) || p.has_backlog)));
       if (c.optional && !items.length) return "";
       if (c.key === "queued") items.sort((x, y) => (x.blocked_by.length - y.blocked_by.length) || (x.priority ?? 5) - (y.priority ?? 5) || (x.created_at || 0) - (y.created_at || 0));
       else if (c.key === "working") items.sort((x, y) => (order[x.status] - order[y.status]) || (x.claimed_at || 0) - (y.claimed_at || 0));
@@ -384,7 +512,7 @@
       const more = c.key === "done" && b.hidden_done ? `<div class="col-empty">+ ${b.hidden_done} older</div>` : "";
       return `
         <section class="col c-${c.key}">
-          <div class="col-head"><span class="mark"></span>${c.title}<span class="n">${items.length}</span></div>
+          <div class="col-head"><span class="mark"></span>${c.title}<span class="n">${items.length}</span>${c.key === "review" ? mergeAllHtml(b.items) : ""}</div>
           <div class="col-body">${items.map((i) => cardHtml(i, !first && !known.has(`${i.item_id}:${c.key}`))).join("") || `<div class="col-empty">${c.empty}</div>`}${more}</div>
         </section>`;
     }).join("");
@@ -404,7 +532,14 @@
   function backlogColumnHtml() {
     const b = F.backlog;
     const p = project();
-    if (!b || !b.supported || !p) return "";   // Jira and Linear keep their backlog in the tracker
+    // The tracker answers a moment after the board does. Hold the column's place meanwhile,
+    // so the other columns don't jump sideways when it arrives.
+    if (!b && p?.has_backlog && !F.backlogSettled) return `
+      <section class="col c-backlog">
+        <div class="col-head"><span class="mark"></span>Backlog</div>
+        <div class="col-body"><div class="col-empty"><span class="spinner"></span></div></div>
+      </section>`;
+    if (!b || !b.supported || !p) return "";
     const card = (i) => `
       <button class="f-card f-card-backlog${i.id === F.backlogItem ? " active" : ""}" data-backlog-card="${esc(i.id)}">
         <div class="f-card-top"><span class="f-id">${esc(ref(i.id))}</span>${i.prd ? '<span class="f-kind">PRD</span>' : ""}</div>
@@ -446,7 +581,7 @@
         <div class="dr-actions">
           ${btn("hand", i.prd ? "Plan it" : "Hand to agents", "btn-primary", i.prd ? "A planning agent breaks it into sub-tasks" : "One agent takes it from here to a pull request")}
           ${i.prd ? "" : btn("prd", "Plan as PRD", "btn-secondary", "Have a planning agent break this into sub-tasks instead")}
-          <span class="spacer"></span><button class="dr-quiet" data-backlog="close" data-id="${esc(i.id)}" title="Close the issue on GitHub as not planned">Close issue</button>
+          <span class="spacer"></span><button class="dr-quiet" data-backlog="close" data-id="${esc(i.id)}" title="Close the issue in the tracker as not planned">Close issue</button>
         </div>
       </div>
       <div class="dr-main"><div class="dr-body">
@@ -483,7 +618,8 @@
     return {
       queued: ["", IC.clock], claimed: ["live", IC.play], phase: ["live", IC.dot], context: ["", ICONS.file],
       review: [/^request_changes/.test(e.message) ? "bad" : "ok", IC.eye], published: ["ok", ICONS.pr], planned: ["ok", ICONS.check],
-related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.alert], approved: ["ok", ICONS.check], done: ["ok", ICONS.check], failed: ["bad", ICONS.alert], reaped: ["bad", ICONS.alert],
+      related: ["", ICONS.folder], ready: ["ok", IC.eye], steer: ["", ICONS.pencil], steered: ["live", ICONS.pencil], merged: ["ok", ICONS.pr], automerge: ["", ICONS.pr],
+      conflict: ["bad", ICONS.alert], approved: ["ok", ICONS.check], done: ["ok", ICONS.check], failed: ["bad", ICONS.alert], reaped: ["bad", ICONS.alert],
       start_failed: ["bad", ICONS.alert], cancelled: ["", ICONS.x], rework: ["", ICONS.pencil], artifacts: ["", ICONS.folder],
     }[e.kind] || ["", IC.dot];
   }
@@ -552,7 +688,10 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
           <small>Only issues with this label go to agents.</small></label>
         ${num("max_agents", "Agents at once", "Sandboxes working this project in parallel.")}
       </div>
-      ${isNew ? "" : `<div class="field wide f-related-field"><span>Related repositories <em>(agents read these for context; they can't change them)</em></span><div id="f-related"></div></div>`}
+      ${isNew ? "" : `<div class="field wide f-related-field"><span>Related repositories <em>(agents read these for context; tick one to let them change it too)</em></span><div id="f-related"></div></div>`}
+      ${isNew ? "" : `<label class="field wide"><span>Project instructions <em>(every agent, planner and reviewer on this project reads these)</em></span>
+        <textarea name="instructions" rows="4" placeholder="e.g. Use pnpm, not npm.&#10;Every new endpoint needs an integration test.&#10;Never change files under vendor/.">${esc(p?.instructions || "")}</textarea>
+        <small>Conventions and standing rules. “Remember this” on a change request adds a line here.</small></label>`}
       <div class="f-toggles">
         ${toggle("review", p ? p.review : true, "Reviewer agent", "A second agent reviews each diff before the pull request opens.")}
         ${toggle("approve_before_pr", p?.approve_before_pr, "Ask me before opening pull requests", "Finished work waits in In review. You read the diff and open the pull request, or send it back.")}
@@ -574,6 +713,9 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
           ${num("max_review_rounds", "Review rounds", "Reviewer-and-fix loops.")}
           ${num("max_rework_rounds", "Rework rounds", "Times a PR is reworked after review or CI.")}
           ${num("max_tokens", "Token budget", "Model tokens per attempt.")}
+          ${num("monthly_token_budget", "Monthly token budget", "Across all agents, per calendar month (UTC). 0 means no cap. When it is spent, queued work waits.")}
+          ${isNew ? "" : `<label class="field"><span>Input price <em>($ per million tokens)</em></span><input name="price_in" type="number" step="any" min="0" value="${p?.price_in || ""}" placeholder="not set"><small>Optional. With both prices set, token counts also show an estimated cost.</small></label>
+          <label class="field"><span>Output price <em>($ per million tokens)</em></span><input name="price_out" type="number" step="any" min="0" value="${p?.price_out || ""}" placeholder="not set"><small>Use your model's Bedrock on-demand rates.</small></label>`}
         </div>
       </details>
       <input type="hidden" name="tracker_type" value="${type}">
@@ -640,7 +782,7 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
   async function submitProject(form) {
     const isNew = form.dataset.new === "1";
     const data = { ...readForm(form), new: isNew };
-    if (!isNew) { data.id = F.project; data.related_repos = F.related.list.map((r) => ({ url: r.url, note: r.note || "" })); }
+    if (!isNew) { data.id = F.project; data.related_repos = F.related.list.map((r) => ({ url: r.url, note: r.note || "", writable: !!r.writable })); }
     const button = $('button[type="submit"]', form);
     button.disabled = true;
     try {
@@ -652,7 +794,7 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
         toast(result.tracker_error ? `Connected ${id}, but the tracker didn't answer: ${result.tracker_error}`
           : `Connected ${id}. ${plural(result.waiting, "labelled issue")} waiting.`, result.tracker_error ? "error" : "success");
         if (result.webhook?.ok) toast(result.webhook.existing ? "The GitHub webhook was already there." : "GitHub webhook created.", "success");
-        else if (result.webhook) toast(`Couldn't create the webhook: ${result.webhook.error}. Set it up from Settings.`, "error");
+        else if (result.webhook) toast(`Couldn't create the webhook: ${result.webhook.error}. Set it up from the Configuration tab.`, "error");
         world?.celebrate();
         await loadOverview();
         selectProject(id);
@@ -733,6 +875,7 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
       <div class="rel-row">
         <span class="rel-name" title="${esc(r.url)}">${ICONS.folder}${esc(repoName(r.url))}</span>
         <input class="rel-note" data-related-note="${n}" value="${esc(r.note || "")}" placeholder="What is it? e.g. the REST API this app calls" maxlength="300">
+        <label class="rel-write" title="Agents may commit to this repository when an issue needs it. The factory opens a pull request there, linked to the main one."><input type="checkbox" data-related-write="${n}" ${r.writable ? "checked" : ""}>Agents may change it</label>
         <button type="button" class="btn btn-icon" data-related="remove" data-n="${n}" aria-label="Remove ${esc(repoName(r.url))}" title="Remove">${IC.close}</button>
       </div>`).join("");
     const suggested = R.suggested.filter((s) => !have.has(s.url.toLowerCase()));
@@ -840,21 +983,24 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
     const btn = (action, label, cls = "btn-secondary", icon = "") => `<button class="btn ${cls} btn-sm" data-item-action="${action}">${icon}${label}</button>`;
     const actions = [];
     const diff = i.artifacts.filter((a) => a.name === "diff.patch").sort((x, y) => Number(y.attempt) - Number(x.attempt))[0];   // the latest run's
-    if (i.awaiting_approval) actions.push(btn("approve-pr", "Open pull request", "btn-primary", ICONS.pr));
-    if (i.pr_url) actions.push(btn("open-pr", `Open PR #${i.pr_number}`, i.status === "IN_REVIEW" ? "btn-primary" : "btn-secondary", ICONS.pr));
-    if (diff) actions.push(`<button class="btn ${i.awaiting_approval ? "btn-secondary" : "btn-ghost"} btn-sm" data-artifact="${esc(diff.key)}" title="What the agent changed, as of its last run">${ICONS.file}View diff</button>`);
+    // Reviewing happens in the app: the diff, comments on its lines, and the pull request's open/merge button.
+    if (i.status === "IN_REVIEW" && (i.pr_number || i.awaiting_approval)) actions.push(btn("review", i.awaiting_approval ? "Review changes" : "Review and merge", "btn-primary", IC.eye));
+    else if (diff || i.pr_number) actions.push(btn("review", "View changes", "btn-ghost", ICONS.file));
     if (i.status === "IN_REVIEW" && !i.rework_exhausted) actions.push(btn("fix", "Request changes", "btn-secondary", ICONS.pencil));
+    if ((working || i.status === "READY") && i.kind !== "prd") actions.push(btn("fix", "Send a note to the agent", "btn-secondary", ICONS.pencil));
     if (i.status === "FAILED" || i.status === "CANCELLED") actions.push(btn("retry", "Retry", "btn-primary", IC.sync));
+    if (i.status === "FAILED" && i.kind !== "prd") actions.push(btn("fix", "Retry with instructions", "btn-secondary", ICONS.pencil));
+    if (i.pr_url) actions.push(btn("open-pr", `PR #${i.pr_number} on GitHub`, "btn-ghost", IC.link));
     const unreleased = i.plan_detail.filter((s) => !s.status).length;
     if (i.status === "PLANNED" && unreleased) actions.push(btn("approve", `Approve plan (${unreleased})`, "btn-primary", ICONS.check));
     if (i.pr_number || i.awaiting_approval) actions.push(btn("ask", "Try it locally", "btn-secondary", ICONS.terminal));
-    const github = project(pid)?.tracker_type === "github";
+    const github = !!project(pid)?.has_backlog;   // every tracker that lists a backlog can also close issues
     const quiet = [];   // ways to drop the item sit beside the tabs, out of the way of the main actions
     if (["READY", "FAILED", "IN_REVIEW"].includes(i.status)) {
       quiet.push(`<button class="dr-quiet" data-item-action="cancel" title="Take it back from the agents. The issue stays open${github ? " and returns to the Backlog column" : ""}.">${github ? "Move to backlog" : "Cancel"}</button>`);
     }
     if (github && ["READY", "FAILED", "IN_REVIEW", "CANCELLED"].includes(i.status)) {
-      quiet.push(`<button class="dr-quiet" data-item-action="close-issue" title="Close the issue on GitHub as not planned">Close issue</button>`);
+      quiet.push(`<button class="dr-quiet" data-item-action="close-issue" title="Close the issue in the tracker as not planned">Close issue</button>`);
     }
 
     const facts = [];
@@ -862,8 +1008,9 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
     if (i.attempts) facts.push(["Attempt", `${i.attempts}${working && i.claimed_at ? ` · started ${timeAgo(i.claimed_at)} ago`.replace("now ago", "just now") : ""}`]);
     if (i.branch) facts.push(["Branch", `<span class="branch">${esc(i.branch)}</span>`]);
     if (i.rework_count) facts.push(["Reworked", `${plural(i.rework_count, "time")}${i.rework_exhausted ? " (limit reached)" : ""}`]);
-    const tokens = i.tokens && typeof i.tokens === "object" ? (i.tokens.input_tokens || 0) + (i.tokens.output_tokens || 0) : i.tokens;
-    if (tokens) facts.push(["Tokens", fmtTokens(tokens)]);
+    const tokens = tokenCount(i.tokens);
+    const cost = costOf(i.tokens, project(pid));
+    if (tokens) facts.push(["Tokens", `${fmtTokens(tokens)}${cost ? ` · ≈ ${cost}` : ""} <span class="muted">(latest run)</span>`]);
     if (working && i.lock_expires) {
       const left = Math.round(i.lock_expires - Date.now() / 1000);
       facts.push(["Lock", `held by ${esc((i.lock_owner || "").slice(0, 18))}… · ${left > 0 ? `renews within ${left}s` : "expired, will be reassigned"}`]);
@@ -890,10 +1037,11 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
         </div>`;
     }).join("");
 
+    const shotCount = latestShots(i).length;
     const attempts = [...new Set(i.artifacts.map((a) => a.attempt))];
     const artifacts = attempts.map((n) => `
       <div class="art-group"><span>Attempt ${esc(n)}</span>
-        ${i.artifacts.filter((a) => a.attempt === n).map((a) => `<button class="chip" data-artifact="${esc(a.key)}" title="${fmtBytes(a.size)}">${esc(a.name)}</button>`).join("")}
+        ${i.artifacts.filter((a) => a.attempt === n && !a.image).map((a) => `<button class="chip" data-artifact="${esc(a.key)}" title="${fmtBytes(a.size)}">${esc(a.name)}</button>`).join("")}
       </div>`).join("");
 
     const dtab = (key, label) => `<button role="tab" class="tab" data-drawer-tab="${key}" aria-selected="${F.drawerTab === key}">${label}</button>`;
@@ -908,6 +1056,7 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
         <h3>${esc(i.title || "(untitled)")}</h3>
         <div class="dr-actions">${actions.join("")}</div>
         <div class="dr-tabs" role="tablist">${dtab("details", "Details")}${dtab("chat", "Chat")}<span class="spacer"></span>${quiet.join("")}</div>
+        ${F.drawerTab === "chat" ? liveBarHtml(i) : ""}
       </div>`;
     const html = `
       <div class="dr-body">
@@ -917,11 +1066,14 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
         ${i.status === "READY" && i.rework?.feedback ? `<div class="dr-note"><b>Queued for rework</b> (${esc(i.rework.source || "")}):<br>${esc(i.rework.feedback).slice(0, 600)}</div>` : ""}
         ${i.awaiting_approval ? `<div class="dr-note todo"><b>Ready for your review.</b> The agent finished and its checks passed. The changes are on the <span class="branch">${esc(i.branch || "")}</span> branch; no pull request exists yet. View the diff, then open the pull request or request changes.</div>` : ""}
         ${i.conflicted ? `<div class="dr-note warn">${conflictNote(i, project(pid))}</div>` : ""}
+        ${i.linked_prs?.length ? `<div class="dr-note"><b>This change spans repositories.</b> ${i.linked_prs.map(linkedHtml).join(" ")} ${i.awaiting_approval ? "Their pull requests open together with this one." : "Review and merge them on GitHub together with this one."}</div>` : ""}
         ${i.status === "IN_REVIEW" && i.rework_exhausted ? `<div class="dr-note warn">The factory has reworked this pull request as many times as the project allows. A person should take it from here.</div>` : ""}
         ${facts.length ? `<dl class="dr-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}
-        ${i.plan_detail.length ? `<section class="dr-section"><h5>Sub-tasks</h5><div class="dr-links">${i.plan_detail.map(linkRow).join("")}</div></section>` : ""}
+        ${liveHtml(i)}
+        ${i.plan?.length ? planHtml(i) : i.plan_detail.length ? `<section class="dr-section"><h5>Sub-tasks</h5><div class="dr-links">${i.plan_detail.map(linkRow).join("")}</div></section>` : ""}
         ${i.deps_detail.length ? `<section class="dr-section"><h5>Depends on</h5><div class="dr-links">${i.deps_detail.map((s) => linkRow({ ...s, status: s.status || "" })).join("")}</div></section>` : ""}
         ${i.body ? `<section class="dr-section"><h5>Description</h5><div class="dr-desc md">${window.renderMarkdown(i.body)}</div></section>` : ""}
+        ${shotCount ? `<section class="dr-section"><h5>Screenshots</h5><button class="chip" data-item-action="review">${ICONS.file}${plural(shotCount, "screenshot")} from the agent’s last run</button></section>` : ""}
         <section class="dr-section"><h5>History</h5><div class="timeline">${timeline || '<div class="muted">Nothing yet.</div>'}</div></section>
         ${artifacts ? `<section class="dr-section"><h5>Run artifacts</h5>${artifacts}</section>` : ""}
       </div>`;
@@ -953,7 +1105,7 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
     const why = i.rework_exhausted ? "The factory has reworked it as many times as the project allows."
       : p && !p.resolve_conflicts ? "Automatic conflict resolution is off for this project."
       : "An agent already tried and it still conflicts.";
-    return `<b>Merge conflict.</b> ${pr} no longer merges cleanly. ${why} Ask in Chat to resolve it on your Mac, or fix it on GitHub.`;
+    return `<b>Merge conflict.</b> ${pr} no longer merges cleanly. ${why} Request changes to send it to an agent again with your own instructions, or fix it on GitHub.`;
   }
 
   /** Starting points for an item's chat, from where the item stands. */
@@ -962,9 +1114,11 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
     if (i.awaiting_approval) list.push("Check out this item's branch and run it locally so I can try it", "Walk me through what the agent changed on this branch");
     if (i.pr_number) {
       list.push("Run this pull request locally so I can try it", "Walk me through what this pull request changed");
-      if (i.status === "IN_REVIEW") list.push("This pull request has a merge conflict. Resolve it and push the fix");
+      if (i.status === "IN_REVIEW" && i.conflicted) list.push("This pull request has a merge conflict. Have an agent resolve it");
+      else if (i.status === "IN_REVIEW") list.push("Is there anything in this pull request I should push back on?");
     }
     if (i.status === "FAILED") list.push("Why did this fail, and what should I do about it?");
+    if (i.status === "CLAIMED" || i.status === "RUNNING") list.push("What is the agent doing right now?");
     if (!i.pr_number) list.push("What would it take to build this?", "Which parts of the code will this touch?");
     return list.slice(0, 4);
   }
@@ -988,7 +1142,13 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
       return void setDrawerTab("chat");
     }
     if (action === "open-issue") return void api().open_url(i.url);
-    if (action === "fix") { $("#f-fix-text").value = ""; openModal("#f-fix-modal"); setTimeout(() => $("#f-fix-text").focus(), 0); return; }
+    if (action === "fix") return void openTell();
+    if (action === "review") return void openReview();
+    if (action === "approve-some") {
+      const only = [...planPicks(i)];
+      await act(`approve:${id}`, async () => { const n = await call("factory_approve", pid, id, only); toast(`Released ${plural(n, "sub-task")} to the agents`, "success"); world?.celebrate(); });
+      return void refresh();
+    }
     if (action === "approve-pr") {
       await act(`pr:${id}`, async () => {
         const r = await call("factory_open_pr", pid, id);
@@ -1002,7 +1162,7 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
     } else if (action === "close-issue") {
       return void closeIssue(pid, id, i.title, i.status === "IN_REVIEW" ? i.pr_number : null);
     } else if (action === "cancel") {
-      const github = project(pid)?.tracker_type === "github";
+      const github = !!project(pid)?.has_backlog;
       const ok = await confirmDialog({ title: github ? `Move ${ref(id)} back to the backlog?` : `Cancel ${ref(id)}?`, body: `The agents stop working on it. The issue stays open and goes back to the Backlog${i.pr_number ? ", and its pull request is left open" : ""}; hand it over again whenever you like.`, ok: github ? "Move to backlog" : "Cancel item", no: "Keep it" });
       if (!ok) return;
       await act(`cancel:${id}`, async () => { await call("factory_cancel", pid, id); toast(`${ref(id)} is back in the backlog`); closeDrawer(); await loadBacklog(true); });
@@ -1014,7 +1174,7 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
   async function closeIssue(pid, id, title, prNumber) {
     const ok = await confirmDialog({
       title: `Close ${ref(id)}?`,
-      body: `“${title || "(untitled)"}” is closed on GitHub as not planned and leaves the board. You can reopen it on GitHub.`,
+      body: `“${title || "(untitled)"}” is closed in ${TRACKER_LABEL[project(pid)?.tracker_type] || "the tracker"} as not planned and leaves the board. You can reopen it there.`,
       // (work waiting for approval has no pull request to close; its branch stays on GitHub)
       ok: "Close issue", no: "Keep it",
       option: prNumber ? { label: `Also close pull request #${prNumber} (its branch is kept)`, checked: true } : null,
@@ -1033,11 +1193,21 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
   }
 
   const FILE_STATUS = { A: "new file", D: "deleted", R: "renamed", M: "" };
-  function diffFileHtml(f) {
-    const rows = f.binary ? '<div class="diff-note">Binary file, not shown.</div>'
-      : `<table class="diff-table">${f.rows.map((r) => r.t === "hunk"
-        ? `<tr class="hunk"><td class="ln"></td><td class="ln"></td><td class="code">${esc(r.text)}</td></tr>`
-        : `<tr class="${r.t}"><td class="ln">${r.n ?? ""}</td><td class="ln">${r.m ?? ""}</td><td class="code" data-sign="${r.t === "add" ? "+" : r.t === "del" ? "−" : " "}">${esc(r.text) || " "}</td></tr>`).join("")}</table>`;
+  /** One file of a diff. With `fi` (its index in the review) its lines can be commented on. */
+  function diffFileHtml(f, fi) {
+    const can = fi !== undefined && canComment();
+    const row = (r, ri) => {
+      if (r.t === "hunk") return `<tr class="hunk"><td class="ln"></td><td class="ln"></td><td class="code">${esc(r.text)}</td></tr>`;
+      const at = `${fi}:${ri}`;
+      const pick = can ? ` data-rv-line="${at}" title="Comment on this line"` : "";
+      let html = `<tr class="${r.t}"><td class="ln"${pick}>${r.n ?? ""}</td><td class="ln"${pick}>${r.m ?? ""}</td><td class="code" data-sign="${r.t === "add" ? "+" : r.t === "del" ? "−" : " "}">${esc(r.text) || " "}</td></tr>`;
+      if (fi === undefined) return html;
+      R.comments.forEach((c, k) => { if (c.at === at) html += `<tr class="rv-comment"><td colspan="3"><div><span>${esc(c.text)}</span>${can ? `<button class="dr-quiet" data-rv-del="${k}">Remove</button>` : ""}</div></td></tr>`; });
+      if (R.draft?.at === at) html += `<tr class="rv-draft"><td colspan="3"><textarea id="rv-draft-text" rows="2" placeholder="What should change on this line?">${esc(R.draft.text || "")}</textarea><div><button class="btn btn-primary btn-sm" data-rv="add">Add comment</button><button class="btn btn-ghost btn-sm" data-rv="cancel">Cancel</button></div></td></tr>`;
+      return html;
+    };
+    const rows = f.binary ? '<div class="diff-note">Binary or too large to show here.</div>'
+      : `<table class="diff-table${can ? " commentable" : ""}">${f.rows.map(row).join("")}</table>`;
     return `
       <div class="diff-file">
         <div class="diff-file-head">
@@ -1077,12 +1247,295 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
     $("#f-artifact-copy").onclick = async () => { await copyText(art.text); toast("Copied"); };
   }
 
+  // ---------------------------------------------------------------- live view, plan, screenshots
+  function stepHtml(s) {
+    if (s.type === "status") return `<div class="lv st">${esc(s.text)}</div>`;
+    if (s.type === "tool") {
+      let arg = s.input || "";
+      try { const o = JSON.parse(arg); arg = o.command || o.path || o.query || o.url || Object.values(o)[0] || ""; } catch { /* cut-off JSON: show it as it is */ }
+      return `<div class="lv call"><b>${esc(s.name || "tool")}</b><code>${esc(String(arg).slice(0, 160))}</code></div>`;
+    }
+    if (s.type === "result") return s.ok ? "" : `<div class="lv bad">${esc(firstLine(s.output).slice(0, 200) || "failed")}</div>`;
+    if (s.type === "screenshot") return `<div class="lv st">took a screenshot${s.text ? ` of ${esc(s.text)}` : ""}</div>`;
+    if (s.type === "text") { const t = (s.text || "").trim(); return t ? `<div class="lv say">${esc(t.length > 320 ? `…${t.slice(-320)}` : t)}</div>` : ""; }
+    return "";
+  }
+
+  const linkedHtml = (l) => (l.url
+    ? `<button class="meta-link" data-href="${esc(l.url)}">${esc(l.repo)} #${esc(l.number)}</button>`
+    : `<span class="tag-chip" title="${esc(l.error || `branch ${l.branch}`)}">${esc(l.repo)}${l.error ? " (pull request not opened)" : ""}</span>`);
+
+  const liveFor = (i) => (F.live?.key === `${F.itemProject}#${i.item_id}` ? F.live : null);
+
+  /** What the agent is doing right now, for an item that is being worked on. */
+  function liveHtml(i) {
+    if (!["CLAIMED", "RUNNING"].includes(i.status)) return "";
+    const live = liveFor(i);
+    const steps = (live?.steps || []).map(stepHtml).filter(Boolean).slice(-14);
+    return `
+      <section class="dr-section"><h5>Live${live?.at ? `<span class="live-when">${timeAgo(live.at) === "now" ? "just now" : `${timeAgo(live.at)} ago`}</span>` : ""}</h5>
+        <div class="live">${steps.join("") || '<div class="muted">The sandbox is starting. The agent’s steps appear here within a minute.</div>'}</div>
+      </section>`;
+  }
+
+  /** One line for the chat tab: is an agent on this, and what was its last step. */
+  function liveBarHtml(i) {
+    const working = ["CLAIMED", "RUNNING"].includes(i.status);
+    if (!working && i.status !== "READY") return "";
+    if (!working) return `<div class="dr-livebar"><span class="dot paused"></span><span>Queued for an agent${i.rework?.feedback ? " to rework" : ""}.</span></div>`;
+    const last = [...(liveFor(i)?.steps || [])].reverse().find((s) => s.type === "tool" || s.type === "status");
+    let what = "";
+    if (last?.type === "status") what = last.text;
+    else if (last) { try { const o = JSON.parse(last.input); what = `${last.name}: ${o.command || o.path || Object.values(o)[0] || ""}`; } catch { what = last.name || ""; } }
+    return `<div class="dr-livebar"><span class="dot running"></span><b>${esc(PHASE_LABEL[i.phase] || "Starting sandbox")}</b><span class="what">${esc(String(what).slice(0, 120))}</span></div>`;
+  }
+
+  function planPicks(i) {
+    const key = `${F.itemProject}#${i.item_id}`;
+    const open = i.plan.filter((t) => t.issue_id && !t.status).map((t) => String(t.issue_id));
+    if (F.planPick?.key !== key) F.planPick = { key, ids: new Set(open) };
+    for (const id of [...F.planPick.ids]) if (!open.includes(id)) F.planPick.ids.delete(id);
+    return F.planPick.ids;
+  }
+
+  /** A PRD's plan in dependency order. Proposed tasks can be released a few at a time. */
+  function planHtml(i) {
+    const picks = planPicks(i);
+    const byKey = Object.fromEntries(i.plan.map((t) => [t.key, t]));
+    const open = i.plan.filter((t) => t.issue_id && !t.status);
+    const row = (t) => {
+      const proposed = t.issue_id && !t.status;
+      const after = t.depends_on.map((k) => byKey[k]).filter(Boolean).map((d) => (d.issue_id ? ref(d.issue_id) : d.title));
+      return `
+        <div class="plan-row${proposed ? "" : " released"}">
+          ${proposed ? `<input type="checkbox" data-plan-pick="${esc(t.issue_id)}" ${picks.has(String(t.issue_id)) ? "checked" : ""} aria-label="Release ${esc(t.title)}">` : `<span class="plan-dot">${t.status === "DONE" ? ICONS.check : ""}</span>`}
+          <button class="plan-main" ${t.status ? `data-goto="${esc(t.issue_id)}"` : "disabled"}>
+            <span class="t">${t.issue_id ? `<span class="f-id">${esc(ref(t.issue_id))}</span>` : ""}${esc(t.title)}</span>
+            ${after.length ? `<small>after ${after.map(esc).join(", ")}</small>` : ""}
+          </button>
+          ${t.size ? `<span class="tag-chip">${esc(t.size)}</span>` : ""}
+          ${t.status ? `<span class="status-pill s-${t.status}">${STATUS_LABEL[t.status]}</span>` : `<span class="tag-chip">${t.issue_id ? "proposed" : "not created"}</span>`}
+        </div>`;
+    };
+    return `
+      <section class="dr-section"><h5>Plan</h5>
+        <div class="plan">${i.plan.map(row).join("")}</div>
+        ${open.length ? `<div class="plan-actions"><span class="muted">Untick what shouldn’t start yet. A task brings the tasks it depends on with it.</span><button class="btn btn-primary btn-sm" data-item-action="approve-some" ${picks.size ? "" : "disabled"}>Release ${picks.size} of ${open.length}</button></div>` : ""}
+      </section>`;
+  }
+
+  function togglePlanPick(id, on) {
+    const i = F.detail;
+    if (!i?.plan) return;
+    const picks = planPicks(i);
+    const byKey = Object.fromEntries(i.plan.map((t) => [t.key, t]));
+    const isOpen = (t) => t && t.issue_id && !t.status;
+    const add = (t) => { if (!isOpen(t) || picks.has(String(t.issue_id))) return; picks.add(String(t.issue_id)); t.depends_on.forEach((k) => add(byKey[k])); };
+    const drop = (t) => { if (!picks.delete(String(t.issue_id))) return; i.plan.filter((x) => x.depends_on.includes(t.key)).forEach(drop); };
+    const task = i.plan.find((t) => String(t.issue_id) === String(id));
+    if (task) (on ? add : drop)(task);
+    delete F.sig.drawer;
+    renderDrawer();
+  }
+
+  /** The screenshots the agent took on its latest run. */
+  function latestShots(i) {
+    const shots = i.artifacts.filter((a) => a.image);
+    const last = Math.max(0, ...shots.map((a) => Number(a.attempt) || 0));
+    return shots.filter((a) => (Number(a.attempt) || 0) === last);
+  }
+
+  async function loadShots(i, then) {
+    const [pid, id] = [F.itemProject, F.item];
+    for (const a of latestShots(i)) {
+      if (F.shots[a.key]) continue;
+      try { F.shots[a.key] = await api().factory_screenshot(pid, id, a.key); } catch { F.shots[a.key] = { data: "", page: "" }; }
+      then();
+    }
+  }
+
+  // ---------------------------------------------------------------- telling the agent
+  /** One dialog for everything said to an item's agent: a note while it works, a change request afterwards. */
+  function openTell() {
+    const i = F.detail;
+    if (!i) return;
+    const working = ["CLAIMED", "RUNNING"].includes(i.status);
+    const [title, lede, label, ok] = working
+      ? ["Send a note to the agent", "The agent working on this reads your note within a step or two and carries on with it in mind.", "What should it know?", "Send note"]
+      : i.status === "READY"
+        ? ["Send a note to the agent", "The agent that picks this up reads your note before it starts.", "What should it know?", "Send note"]
+        : i.status === "FAILED"
+          ? ["Retry with instructions", "The item is queued again, and the agent gets these instructions on top of the issue.", "What should it do differently?", "Send to an agent"]
+          : ["Request changes", i.pr_number
+            ? "An agent checks out the same branch in a cloud sandbox, makes the change, re-runs the checks, and updates the pull request."
+            : "An agent checks out the same branch in a cloud sandbox, makes the change and re-runs the checks. You review the diff again before a pull request opens.", "What should change?", "Send to an agent"];
+    $("#f-fix-title").textContent = title;
+    $("#f-fix-lede").textContent = lede;
+    $("#f-fix-label").textContent = label;
+    $("#f-fix-form button[type=submit]").textContent = ok;
+    $("#f-fix-text").value = "";
+    $("#f-fix-remember").checked = false;
+    openModal("#f-fix-modal");
+    setTimeout(() => $("#f-fix-text").focus(), 0);
+  }
+
+  // ---------------------------------------------------------------- review
+  const CHECK_STATE = { success: "ok", neutral: "ok", skipped: "ok", failure: "bad", timed_out: "bad", cancelled: "bad", action_required: "bad", error: "bad" };
+  const canComment = () => R.item?.status === "IN_REVIEW" && !R.item.rework_exhausted;
+
+  async function openReview() {
+    const i = F.detail;
+    if (!i) return;
+    Object.assign(R, { pid: F.itemProject, id: F.item, item: i, data: null, files: [], comments: [], draft: null, confirmMerge: false, merging: false, busy: false, text: "", shot: null, method: "squash" });
+    $("#f-review-modal").hidden = false;
+    renderReview();
+    let data;
+    try { data = await call("factory_review", R.pid, R.id); } catch { $("#f-review-modal").hidden = true; return; }
+    if (R.id !== i.item_id || $("#f-review-modal").hidden) return;
+    R.data = data;
+    R.files = window.CA.parseDiff(data.diff);
+    renderReview();
+    loadShots(i, () => { if (R.id === i.item_id && !$("#f-review-modal").hidden) renderReviewBody(); });
+  }
+
+  function renderReview() {
+    const i = R.item, d = R.data;
+    $("#f-review-title").textContent = `${ref(R.id)} ${i.title || ""}`;
+    $("#f-review-github").hidden = !i.pr_url;
+    if (!d) {
+      $("#f-review-meta").textContent = "Loading the changes…";
+      $("#f-review-status").innerHTML = "";
+      $("#f-review-body").innerHTML = '<div class="loading"><span class="spinner"></span>Loading…</div>';
+      $("#f-review-foot").innerHTML = "";
+      return;
+    }
+    const add = R.files.reduce((n, f) => n + f.add, 0), del = R.files.reduce((n, f) => n + f.del, 0);
+    $("#f-review-meta").innerHTML = `${plural(R.files.length, "file")} · <span class="n-add">+${add}</span> <span class="n-del">−${del}</span> · ${d.pr_number ? `pull request #${d.pr_number} into ${esc(d.base)}` : `${esc(i.branch || "branch")} against ${esc(d.base)}`}${d.source === "the agent's last run" ? " · as of the agent’s last run" : ""}`;
+    const chip = (cls, text, url = "") => `<${url ? `button data-href="${esc(url)}"` : "span"} class="rv-chip ${cls}">${esc(text)}</${url ? "button" : "span"}>`;
+    const chips = [];
+    const ran = [...i.events].reverse().find((e) => e.kind === "checks" && e.data?.checks);
+    if (ran) {
+      const failing = ran.data.checks.filter((c) => !c.passed && c.exit_code !== 127).length;
+      chips.push(chip(failing ? "bad" : "ok", failing ? `Factory checks: ${failing} failing` : `Factory checks: ${ran.data.checks.length} passed`));
+    }
+    const verdict = [...i.events].reverse().find((e) => e.kind === "review");
+    if (verdict) chips.push(chip(/^request_changes/.test(verdict.message) ? "warn" : "ok", `Agent review: ${firstLine(verdict.message).slice(0, 90)}`));
+    for (const c of d.checks) chips.push(chip(CHECK_STATE[c.state] || "wait", `CI ${c.name}: ${(c.state || "pending").replace(/_/g, " ")}`, c.url));
+    if (d.pr_number && d.state === "open") chips.push(d.mergeable === true ? chip("ok", "Merges cleanly") : d.mergeable === false ? chip("bad", "Merge conflict") : chip("wait", "Checking whether it merges…"));
+    if (d.state === "merged") chips.push(chip("ok", "Merged"));
+    if (d.state === "closed") chips.push(chip("warn", "Pull request closed"));
+    if (d.state === "branch") chips.push(chip("wait", "No pull request yet"));
+    for (const l of i.linked_prs || []) chips.push(chip(l.error ? "bad" : "warn", `Also changes ${l.repo}${l.number ? ` (#${l.number}, review it on GitHub)` : ""}`, l.url));
+    $("#f-review-status").innerHTML = chips.join("") + (d.error && d.diff ? `<span class="rv-chip warn" title="${esc(d.error)}">GitHub didn’t answer; showing the diff the agent saved</span>` : "");
+    renderReviewBody();
+    renderReviewFoot();
+  }
+
+  function renderReviewBody() {
+    const body = $("#f-review-body");
+    if (!R.data) return;
+    const top = body.scrollTop;
+    const shots = latestShots(R.item);
+    const strip = shots.length ? `
+      <div class="rv-shots">
+        <h5>What the agent saw (${plural(shots.length, "screenshot")} from its last run)</h5>
+        <div class="shots">${shots.map((a) => { const s = F.shots[a.key]; return `<button class="shot${R.shot === a.key ? " on" : ""}" data-shot="${esc(a.key)}" title="${esc(s?.page || a.name)}">${s ? (s.data ? `<img src="${s.data}" alt="Screenshot of ${esc(s.page || "the running app")}">` : "<span>unavailable</span>") : '<span class="spinner"></span>'}</button>`; }).join("")}</div>
+        ${R.shot && F.shots[R.shot]?.data ? `<figure class="shot-big"><img src="${F.shots[R.shot].data}" alt=""><figcaption>${esc(F.shots[R.shot].page || "")} ${esc(F.shots[R.shot].size || "")}</figcaption></figure>` : ""}
+      </div>` : "";
+    const diff = R.files.length ? R.files.map((f, n) => diffFileHtml(f, n)).join("")
+      : `<div class="f-quiet">${R.data.error && !R.data.diff ? `Couldn’t load the changes: ${esc(R.data.error)}` : "No changes to show."}</div>`;
+    body.innerHTML = strip + diff + (R.data.truncated ? '<div class="f-quiet">This is a large change; only the first part is shown. Open it on GitHub for the rest.</div>' : "");
+    body.scrollTop = top;
+    const draft = $("#rv-draft-text");
+    if (draft) { draft.focus(); draft.setSelectionRange(draft.value.length, draft.value.length); }
+  }
+
+  function renderReviewFoot() {
+    const i = R.item, d = R.data;
+    if (!d) return;
+    const n = R.comments.length;
+    let primary = "";
+    if (i.awaiting_approval) primary = '<button class="btn btn-primary" data-rv="open-pr">Open pull request</button>';
+    else if (i.status === "IN_REVIEW" && d.pr_number && d.state === "open") {
+      const opt = (v, label) => `<option value="${v}" ${R.method === v ? "selected" : ""}>${label}</option>`;
+      primary = `<select id="f-review-method" aria-label="How to merge">${opt("squash", "Squash and merge")}${opt("merge", "Merge commit")}${opt("rebase", "Rebase and merge")}</select>
+        <button class="btn btn-primary" data-rv="merge" ${d.mergeable === false ? 'disabled title="It conflicts with the base branch"' : ""}>Merge pull request</button>`;
+    }
+    // Merging is a two-step: the footer turns into a question, then shows the merge under way.
+    if (R.confirmMerge && primary) {
+      const how = { squash: "Squash and merge", merge: "Merge", rebase: "Rebase and merge" }[R.method] || "Merge";
+      $("#f-review-foot").innerHTML = `<div class="rv-actions rv-confirm">
+        <div><strong>${how} pull request #${d.pr_number} into ${esc(d.base)}?</strong><span class="muted">${R.merging ? "Merging on GitHub. This takes a few seconds…" : `${ref(i.item_id)} is marked done and its issue is closed.`}</span></div>
+        <span class="spacer"></span>
+        <button class="btn btn-secondary" data-rv="cancel-merge" ${R.merging ? "disabled" : ""}>Cancel</button>
+        <button class="btn btn-primary" data-rv="merge" ${R.merging ? "disabled" : ""}>${R.merging ? '<span class="spinner"></span>Merging…' : "Yes, merge it"}</button></div>`;
+      return;
+    }
+    $("#f-review-foot").innerHTML = canComment()
+      ? `<textarea id="f-review-text" rows="2" placeholder="${n ? "Anything to add to your line comments? (optional)" : "Click a line number to comment on that line, or say here what should change…"}">${esc(R.text || "")}</textarea>
+         <div class="rv-actions"><span class="muted">${n ? `${plural(n, "line comment")} will go to the agent` : ""}</span><span class="spacer"></span>
+           <button class="btn btn-secondary" data-rv="request">Request changes</button>${primary}</div>`
+      : `<div class="rv-actions"><span class="muted">${i.status === "IN_REVIEW" ? "This item has been reworked as many times as the project allows." : `This item is ${(STATUS_LABEL[i.status] || i.status).toLowerCase()}; there is nothing to decide here.`}</span><span class="spacer"></span>${primary}</div>`;
+  }
+
+  async function reviewAction(action) {
+    if (R.busy) return;
+    if (action === "cancel") { R.draft = null; return void renderReviewBody(); }
+    if (action === "cancel-merge") { R.confirmMerge = false; return void renderReviewFoot(); }
+    if (action === "add") {
+      const text = (R.draft?.text || "").trim();
+      if (!text) return;
+      const [fi, ri] = R.draft.at.split(":").map(Number);
+      const f = R.files[fi], r = f.rows[ri];
+      R.comments.push({ at: R.draft.at, path: f.path, line: r.m ?? r.n, removed: r.t === "del", code: r.text, text });
+      R.draft = null;
+      renderReviewBody();
+      return void renderReviewFoot();
+    }
+    const done = (message) => { closeModals(); toast(message, "success"); refresh(); };
+    R.busy = true;
+    try {
+      if (action === "request") {
+        const text = (R.text || "").trim();
+        if (!text && !R.comments.length) return void toast("Comment on a line, or say what should change.", "error");
+        const lines = R.comments.map((c) => `- \`${c.path}:${c.line}\`${c.removed ? " (a removed line)" : ""} \`${c.code.trim().slice(0, 140)}\`: ${c.text}`);
+        const feedback = [text, lines.length ? `Comments on specific lines:\n${lines.join("\n")}` : ""].filter(Boolean).join("\n\n");
+        await call("factory_tell_agent", R.pid, R.id, feedback, false);
+        done(`${ref(R.id)} is queued for an agent to rework`);
+      } else if (action === "open-pr") {
+        const r = await call("factory_open_pr", R.pid, R.id);
+        done(`Opened pull request #${r.pr_number}`);
+        world?.celebrate();
+      } else if (action === "merge") {
+        if (!R.confirmMerge) { R.confirmMerge = true; return void renderReviewFoot(); }
+        R.merging = true;
+        renderReviewFoot();
+        await call("factory_merge", R.pid, R.id, R.method || "squash");
+        done(`Merged pull request #${R.data.pr_number}`);
+        world?.celebrate();
+        loadBacklog(true);
+      }
+    } catch { R.confirmMerge = R.merging = false; renderReviewFoot(); } finally { R.busy = R.merging = false; }
+  }
+
   // ---------------------------------------------------------------- actions
+  /** ⌘N: jump to the board's "describe what you want" box. From Home it only knows where to go
+   *  when there is a single project. */
+  function compose() {
+    const only = F.overview?.projects.length === 1 ? F.overview.projects[0].id : null;
+    const pid = F.project || only;
+    if (!pid) return;
+    if (F.project !== pid) selectProject(pid);
+    else if (F.tab !== "board") setTab("board");
+    setTimeout(() => $("#f-describe-input")?.focus(), 0);
+  }
+
   function selectProject(id, tab = "board") {
     closeDrawer();
     F.project = id || null;
     F.tab = tab;
     F.board = F.activity = F.backlog = null;
+    F.backlogSettled = false;
     F.boardKnown = null;
     F.settingsFor = null;
     delete F.sig.body;
@@ -1185,9 +1638,11 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
     e.preventDefault();
     const [pid, id] = [F.itemProject, F.item];
     try {
-      await call("factory_fix", pid, id, $("#f-fix-text").value);
+      const remember = $("#f-fix-remember").checked;
+      const r = await call("factory_tell_agent", pid, id, $("#f-fix-text").value, remember);
       closeModals();
-      toast(`${ref(id)} is queued for an agent to rework`, "success");
+      toast(`${r.how === "note" ? `Note sent to the agent on ${ref(id)}` : `${ref(id)} is queued for an agent`}${remember ? ", and added to the project’s instructions" : ""}`, "success");
+      if (remember) { F.settingsFor = null; loadOverview(); }
       refresh();
     } catch { /* shown */ }
   }
@@ -1247,6 +1702,8 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
     };
 
     $("#view-factory").addEventListener("click", (e) => {
+      if (e.target.closest("[data-merge-all]")) return void mergeAll();
+      if (e.target.closest("[data-stop-merge-all]")) return void stopMergeAll();
       const drawerBtn = e.target.closest("[data-item-action]");
       if (drawerBtn) return void itemAction(drawerBtn.dataset.itemAction);
       const drawerTab = e.target.closest("[data-drawer-tab]");
@@ -1257,6 +1714,8 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
       if (art) return void openArtifact(art.dataset.artifact);
       const go = e.target.closest("[data-goto]");
       if (go) return void openItem(F.itemProject, go.dataset.goto);
+      const href = e.target.closest("[data-href]");
+      if (href) return void api().open_url(href.dataset.href);
       const link = e.target.closest(".dr-desc a[href]");
       if (link) { e.preventDefault(); return void api().open_url(link.href); }
       const tab = e.target.closest("[data-ftab]");
@@ -1282,6 +1741,34 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
       // A click on the board's empty space closes the drawer.
       if ((F.item || F.backlogItem) && !e.target.closest(".f-drawer") && e.target.closest(".board, .f-feed")) closeDrawer();
     });
+    $("#view-factory").addEventListener("change", (e) => {
+      const w = e.target.dataset?.relatedWrite;
+      if (w !== undefined && F.related.list[+w]) F.related.list[+w].writable = e.target.checked;
+      if (e.target.dataset?.planPick) togglePlanPick(e.target.dataset.planPick, e.target.checked);
+    });
+    $("#f-review-modal").addEventListener("click", (e) => {
+      const line = e.target.closest("[data-rv-line]");
+      if (line) { R.draft = { at: line.dataset.rvLine, text: "" }; return void renderReviewBody(); }
+      const del = e.target.closest("[data-rv-del]");
+      if (del) { R.comments.splice(+del.dataset.rvDel, 1); renderReviewBody(); return void renderReviewFoot(); }
+      const shot = e.target.closest("[data-shot]");
+      if (shot) { R.shot = R.shot === shot.dataset.shot ? null : shot.dataset.shot; return void renderReviewBody(); }
+      const action = e.target.closest("[data-rv]");
+      if (action) return void reviewAction(action.dataset.rv);
+      const link = e.target.closest("[data-href]");
+      if (link) api().open_url(link.dataset.href);
+    });
+    $("#f-review-modal").addEventListener("input", (e) => {
+      if (e.target.id === "rv-draft-text" && R.draft) R.draft.text = e.target.value;
+      if (e.target.id === "f-review-text") R.text = e.target.value;
+    });
+    $("#f-review-modal").addEventListener("change", (e) => {
+      if (e.target.id === "f-review-method") { R.method = e.target.value; R.confirmMerge = false; renderReviewFoot(); }
+    });
+    $("#f-review-modal").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.id === "rv-draft-text") { e.preventDefault(); reviewAction("add"); }
+    });
+    $("#f-review-github").onclick = () => { if (R.item?.pr_url) api().open_url(R.item.pr_url); };
     $("#view-factory").addEventListener("input", (e) => {
       const n = e.target.dataset?.relatedNote;
       if (n !== undefined && F.related.list[+n]) F.related.list[+n].note = e.target.value;
@@ -1346,7 +1833,7 @@ related: ["", ICONS.folder], ready: ["ok", IC.eye], conflict: ["bad", ICONS.aler
       }
       if (k === "n") {   // jump to the "describe a task" box
         e.preventDefault();
-        if (F.project) { if (F.tab !== "board") setTab("board"); setTimeout(() => $("#f-describe-input")?.focus(), 0); }
+        compose();
         return true;
       }
       if (k === "r") { e.preventDefault(); refresh(); return true; }

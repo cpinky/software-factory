@@ -1,5 +1,5 @@
 // First-run setup wizard: choose the AWS account, check what the deploy
-// needs, store the GitHub token, and deploy AWS Startup Factory into that account.
+// needs, store the GitHub token, and deploy AWS Software Factory into that account.
 // Backed by desktop/setup_api.py. Opens by itself when no runtime is
 // configured; reopen it from Settings.
 (() => {
@@ -19,7 +19,10 @@
     open: false, step: "account", state: null,
     identity: null,       // setup_use_account() result once the account is confirmed
     checks: null, token: null, deploy: null,
+    models: null,         // setup_models(): the Claude models this account can use, for the picker
+    customModel: false,   // "Other model id" chosen in the picker
     lines: [], logOpen: false, timer: null, busy: false, done: false,
+    hasProjects: false,   // set when setup finishes: a redeploy keeps the projects already connected
   };
 
   const stepIndex = (key = W.step) => STEPS.findIndex((s) => s.key === key);
@@ -63,7 +66,7 @@
     const none = !s.profiles.length && !s.has_env_credentials;
     return `
       <h1>Which AWS account should it run in?</h1>
-      <p class="setup-lede">AWS Startup Factory is deployed into your own account: the agent sandboxes, the queue, and your GitHub token all live there. Nothing is sent anywhere else.</p>
+      <p class="setup-lede">AWS Software Factory is deployed into your own account: the agent sandboxes, the queue, and your GitHub token all live there. Nothing is sent anywhere else.</p>
       ${none ? `<div class="dr-note warn"><b>No AWS credentials found on this Mac.</b> Install the AWS CLI and run <code>aws configure</code> (or <code>aws configure sso</code>) in a terminal, then press “Look again”.</div>` : ""}
       <div class="setup-card">
         <div class="f-grid">
@@ -80,31 +83,72 @@
             <dt>Account</dt><dd>${esc(id.account)}</dd>
             <dt>Signed in as</dt><dd title="${esc(id.arn)}">${esc(id.arn.split(":").pop())}</dd>
             <dt>Region</dt><dd>${esc(id.region)}</dd>
-            ${id.existing.runtime_arn ? `<dt>Found</dt><dd>AWS Startup Factory is already deployed here</dd>` : ""}
+            ${id.existing.runtime_arn ? `<dt>Found</dt><dd>AWS Software Factory is already deployed here</dd>` : ""}
           </dl></div>` : ""}
       </div>
       ${foot("requirements", { enabled: !!id })}`;
   }
 
+  // The checks setup_check_requirements runs, in order (setup_api.py).
+  const CHECK_LABELS = ["AWS CLI", "Docker is running", "Docker can build ARM64 images", "Bedrock model access"];
+
   function requirementsHtml() {
-    const rows = (W.checks || []).map((c) => `
+    // While the checks run, show their rows with a spinner so nothing below them moves when the results land.
+    const rows = W.checks ? W.checks.map((c) => `
       <div class="su-check ${c.ok ? "ok" : c.blocking ? "bad" : "warn"}">
         <span class="ev-icon ${c.ok ? "ok" : c.blocking ? "bad" : ""}">${c.ok ? ICONS.check : c.blocking ? ICONS.x : ICONS.alert}</span>
         <div><b>${esc(c.label)}</b><span>${esc(c.detail)}</span>${c.ok ? "" : `<p>${esc(c.fix)}</p>`}</div>
+      </div>`).join("") : CHECK_LABELS.map((label) => `
+      <div class="su-check pending">
+        <span class="ev-icon">${spinner}</span>
+        <div><b>${esc(label)}</b><span>Checking…</span></div>
       </div>`).join("");
     const blocked = W.checks && !complete.requirements();
     return `
       <h1>A few things the deploy needs</h1>
       <p class="setup-lede">The agent's sandbox image is built on this Mac and uploaded to your account, so Docker has to be running. Agents think with a Claude model on Amazon Bedrock, which your account has to have access to.</p>
       <div class="setup-card">
-        ${W.checks ? rows : `<div class="loading" style="justify-content:flex-start">${spinner}Checking this Mac and your account…</div>`}
-        <details class="f-more"><summary>Model</summary>
-          <label class="field" style="margin-top:12px"><span>Bedrock model id</span><input id="su-model" class="code" value="${esc(W.state.model_id)}" spellcheck="false">
-            <small>The inference profile agents use. The default follows your region.</small></label>
-        </details>
+        ${rows}
+        ${modelPickerHtml()}
         <div class="f-row-actions"><button class="btn btn-secondary" data-su="recheck" ${W.checks ? "" : "disabled"}>Check again</button></div>
       </div>
       ${foot("github", { enabled: !!W.checks && !blocked })}`;
+  }
+
+  const FAMILY_NOTE = {
+    fable: "Most capable", mythos: "Most capable, for approved organizations", opus: "Strongest reasoning",
+    sonnet: "Balanced speed and quality", haiku: "Fastest and cheapest",
+  };
+
+  /** The model agents think with: every Claude model from 4.5 on that Bedrock offers this account. */
+  function modelPickerHtml() {
+    const M = W.models;
+    const current = W.state.model_id;
+    if (!M) return `<div class="su-model"><b>Model</b><div class="loading" style="justify-content:flex-start">${spinner}Listing the Claude models on Bedrock…</div></div>`;
+    const known = M.models.some((m) => m.id === current);
+    const custom = W.customModel || (!known && !!current);
+    const groups = {};
+    for (const m of M.models) (groups[m.family] ||= []).push(m);
+    const options = Object.entries(groups).map(([family, list]) => `
+      <optgroup label="Claude ${esc(family[0].toUpperCase() + family.slice(1))} · ${esc(FAMILY_NOTE[family] || "")}">
+        ${list.map((m) => `<option value="${esc(m.id)}" ${!custom && m.id === current ? "selected" : ""}>${esc(m.name)}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}</option>`).join("")}
+      </optgroup>`).join("");
+    const chosen = M.models.find((m) => m.id === current);
+    return `
+      <div class="su-model">
+        <label class="field"><span>Model agents use</span>
+          <select id="su-model-pick">${options}<option value="__other" ${custom ? "selected" : ""}>Other model id…</option></select>
+          <small>${M.error ? `Couldn't list the models (${esc(M.error)}). Enter a model id instead.`
+            : custom ? "Any Bedrock model id or inference profile your account can call."
+            : `${esc(chosen ? FAMILY_NOTE[chosen.family] || "" : "")}. Inference profile <code>${esc(current)}</code>. The check above confirms your account can call it. You can change this later by running setup again.`}</small>
+        </label>
+        ${custom || M.error ? `<label class="field"><span>Model id</span><input id="su-model" class="code" value="${esc(current)}" spellcheck="false" placeholder="us.anthropic.claude-sonnet-5-5"></label>` : ""}
+      </div>`;
+  }
+
+  async function loadModels() {
+    try { W.models = await api().setup_models(); } catch (e) { W.models = { models: [], error: errMsg(e) }; }
+    if (W.step === "requirements") render();
   }
 
   function githubHtml() {
@@ -142,9 +186,11 @@
         <div class="su-done">
           <div class="su-done-mark">${ICONS.check}</div>
           <h1>You're set up</h1>
-          <p class="setup-lede">AWS Startup Factory is running in account ${esc(id?.account || "")} (${esc(id?.region || W.state.region)}). Connect a repo, describe what you want built, and agents take it from there.</p>
+          <p class="setup-lede">AWS Software Factory is running in account ${esc(id?.account || "")} (${esc(id?.region || W.state.region)})${W.adopted ? ", using the deployment that was already there; nothing in your account was changed" : ""}. ${W.hasProjects
+            ? (W.adopted ? "Your projects are still connected." : "Your projects are still connected and will use the new deploy from here on.")
+            : "Connect a repo, describe what you want built, and agents take it from there."}</p>
           <div class="f-row-actions" style="justify-content:center">
-            <button class="btn btn-primary btn-lg" data-su="finish-factory">Connect your first project</button>
+            <button class="btn btn-primary btn-lg" data-su="finish-factory">${W.hasProjects ? "Back to your projects" : "Connect your first project"}</button>
           </div>
         </div>`;
     }
@@ -170,11 +216,15 @@
         ${d.running ? "" : foot(null)}`;
     }
     const existing = id?.existing?.runtime_arn;
+    // A different model only reaches the agents by updating the deployment.
+    const deployedModel = id?.existing?.model_id;
+    const modelChange = existing && deployedModel && deployedModel !== W.state.model_id;
+    const modelName = (mid) => W.models?.models.find((m) => m.id === mid)?.name || mid;
     return `
-      <h1>${existing ? "AWS Startup Factory is already deployed here" : "Ready to deploy"}</h1>
+      <h1>${existing ? "AWS Software Factory is already deployed here" : "Ready to deploy"}</h1>
       <p class="setup-lede">${existing
-        ? `Account ${esc(id.account)} already has a deployment in ${esc(id.region)}. Use it as it is, or update it to this version of the app.`
-        : `This creates everything AWS Startup Factory needs in account ${esc(id?.account || "")}, region ${esc(id?.region || W.state.region)}.`}</p>
+        ? `Account ${esc(id.account)} already has a deployment in ${esc(id.region)}. Use it as it is, which changes nothing in your account, or update it: that rebuilds the agents and the factory from this version of the app and takes a few minutes.${modelChange ? ` Its agents use <b>${esc(modelName(deployedModel))}</b>; update it to switch them to <b>${esc(modelName(W.state.model_id))}</b>.` : ""}`
+        : `This creates everything AWS Software Factory needs in account ${esc(id?.account || "")}, region ${esc(id?.region || W.state.region)}.`}</p>
       <div class="setup-card">
         <ul class="su-creates">
           <li><b>Agent runtime</b><span>Bedrock AgentCore Runtime, a container registry for its image, and an IAM role for the sandboxes</span></li>
@@ -187,7 +237,8 @@
       </div>
       <div class="setup-foot">
         <button class="btn btn-ghost" data-go="github">Back</button><span class="spacer"></span>
-        ${existing ? '<button class="btn btn-secondary btn-lg" data-su="deploy">Update it</button><button class="btn btn-primary btn-lg" data-su="adopt">Use this deployment</button>'
+        ${existing && modelChange ? `<button class="btn btn-secondary btn-lg" data-su="adopt" title="Changes nothing in your account; keeps ${esc(modelName(deployedModel))}">Use it as it is</button><button class="btn btn-primary btn-lg" data-su="deploy">Update the deployment</button>`
+          : existing ? '<button class="btn btn-secondary btn-lg" data-su="deploy" title="Rebuilds the agents and the factory from this version of the app">Update the deployment</button><button class="btn btn-primary btn-lg" data-su="adopt" title="Changes nothing in your account">Use it as it is</button>'
           : '<button class="btn btn-primary btn-lg" data-su="deploy">Deploy to my account</button>'}
       </div>`;
   }
@@ -205,10 +256,20 @@
     if (W.deploy?.running && step !== "deploy") return;
     // Carry what's typed on this screen before it's replaced.
     if ($("#su-model")) W.state.model_id = $("#su-model").value.trim() || W.state.model_id;
+    if (W.state && $("#su-model-pick") && !W.customModel && $("#su-model-pick").value !== "__other") W.state.model_id = $("#su-model-pick").value;
     W.step = step;
     render();
     if (step === "requirements" && !W.checks) loadChecks();
+    if (step === "requirements" && !W.models) loadModels();
     if (step === "github" && !W.token) loadToken();
+  }
+
+  // Setup is complete. Projects live in the account, not the deploy, so look for existing ones
+  // before the closing screen offers to connect a "first" project.
+  async function finished() {
+    await window.CA.reloadSettings();
+    try { W.hasProjects = (await api().factory_overview()).projects.length > 0; } catch { W.hasProjects = false; }
+    W.done = true;
   }
 
   async function loadChecks() {
@@ -231,7 +292,8 @@
     try {
       W.identity = await call("setup_use_account", profile, region);
       W.state.model_id = W.identity.model_id;
-      W.checks = W.token = null;   // they describe the previous account
+      W.checks = W.token = W.models = null;   // they describe the previous account
+      W.customModel = false;
       W.done = false;
     } catch { W.identity = null; } finally { W.busy = false; render(); }
   }
@@ -267,7 +329,7 @@
       W.deploy = d;
       if (!d.running) {
         clearInterval(W.timer);
-        if (d.ok) { W.done = true; await window.CA.reloadSettings(); window.CA.world?.celebrate(); }
+        if (d.ok) { W.adopted = false; await finished(); window.CA.world?.celebrate(); }
         else W.logOpen = true;
         if (W.open) render();
         return;
@@ -285,7 +347,7 @@
   async function action(name) {
     if (name === "check-account") return void checkAccount();
     if (name === "reload") { W.state = await api().setup_state(); return void render(); }
-    if (name === "recheck") { W.state.model_id = $("#su-model").value.trim() || W.state.model_id; return void loadChecks(); }
+    if (name === "recheck") { W.state.model_id = $("#su-model")?.value.trim() || W.state.model_id; return void loadChecks(); }
     if (name === "open-token-page") return void api().open_url(TOKEN_URL);
     if (name === "save-token") return void saveToken();
     if (name === "deploy") return void startDeploy();
@@ -293,8 +355,8 @@
     if (name === "toggle-log") { W.logOpen = !W.logOpen; return void render(); }
     if (name === "adopt") {
       try { await call("setup_adopt", W.identity.existing.runtime_arn); } catch { return; }
-      W.done = true;
-      await window.CA.reloadSettings();
+      W.adopted = true;
+      await finished();
       return void render();
     }
     if (name === "finish-factory") { close(); window.CA.setMode("factory"); return; }
@@ -322,7 +384,16 @@
     const a = e.target.closest("[data-su]");
     if (a) return void action(a.dataset.su);
   });
+  // Picking a model re-runs the checks, which include a real call to it.
+  $("#setup").addEventListener("change", (e) => {
+    if (e.target.id !== "su-model-pick") return;
+    W.customModel = e.target.value === "__other";
+    if (W.customModel) return void render();
+    W.state.model_id = e.target.value;
+    loadChecks();
+  });
   $("#setup").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.id === "su-model") { e.preventDefault(); action("recheck"); }
     if (e.key === "Enter" && e.target.id === "su-token") { e.preventDefault(); saveToken(); }
   });
   $("#setup-close").onclick = close;

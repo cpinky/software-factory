@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# One-step install for the AWS Startup Factory desktop app on macOS.
+# One-step install for the AWS Software Factory desktop app on macOS.
 #
 #   ./install.sh
 #
-# Creates .venv, installs the app into it, puts AWS Startup Factory.app in
+# Creates .venv, installs the app into it, puts AWS Software Factory.app in
 # ~/Applications and opens it. The app's setup wizard does the rest: choosing
 # your AWS account, storing your GitHub token, and deploying into your account.
 set -euo pipefail
@@ -21,15 +21,15 @@ done
 
 echo "==> Creating .venv with $($PYTHON --version)"
 [ -x .venv/bin/python ] || "$PYTHON" -m venv .venv
-echo "==> Installing AWS Startup Factory"
+echo "==> Installing AWS Software Factory"
 .venv/bin/python -m pip install --quiet --upgrade pip
 .venv/bin/python -m pip install --quiet -e '.[desktop]'
-echo "==> Installing AWS Startup Factory.app into ~/Applications"
+echo "==> Installing AWS Software Factory.app into ~/Applications"
 ./desktop/make_app.sh >/dev/null
 
 # The wizard checks these too and explains each one; this is just an early heads-up.
 command -v aws >/dev/null 2>&1 || echo "note: the AWS CLI isn't installed yet (https://aws.amazon.com/cli/). Setup needs it."
 command -v docker >/dev/null 2>&1 || echo "note: Docker isn't installed yet (https://www.docker.com/products/docker-desktop/). Setup needs it running."
 
-echo "==> Opening AWS Startup Factory. Setup starts by itself on first launch."
-open "$HOME/Applications/AWS Startup Factory.app"
+echo "==> Opening AWS Software Factory. Setup starts by itself on first launch."
+open "$HOME/Applications/AWS Software Factory.app"

@@ -6,9 +6,10 @@ through store.update_unlocked, which only applies when the item is in an
 expected status and carries no live lock.
 """
 
+import json
 import time
 
-from . import board, metrics, secrets, store, trackers
+from . import board, http, metrics, secrets, store, trackers
 from .config import project_setting
 from .trackers.github import GitHub, repo_from_url
 
@@ -86,6 +87,31 @@ def code_host(project: dict) -> GitHub:
     return GitHub(repo_from_url(project["repo_url"]), secrets.github_token(project))
 
 
+def open_linked(project: dict, linked: list | None) -> list[dict]:
+    """Open the pull requests for the related repositories a change also touched.
+    Their branches are already pushed. One that can't be opened is reported in the
+    result, not raised: the main pull request still opens and says so."""
+    opened, token = [], secrets.github_token(project)
+    for link in linked or []:
+        entry = {"repo": link["repo"], "branch": link["branch"], "number": None, "url": "", "error": ""}
+        try:
+            pr = GitHub(link["repo"], token).open_pull_request(link["title"], link["body"], link["branch"], link["base"])
+            entry.update(number=pr["number"], url=pr["html_url"])
+        except Exception as exc:  # noqa: BLE001
+            entry["error"] = str(exc)[:200]
+        opened.append(entry)
+    return opened
+
+
+def linked_note(opened: list[dict]) -> str:
+    """The paragraph a main pull request carries about its linked ones."""
+    if not opened:
+        return ""
+    lines = [f"- {l['url']}" if l["url"] else f"- {l['repo']}: branch `{l['branch']}` is pushed, but its pull request couldn't be opened ({l['error']})"
+             for l in opened]
+    return "\n\n**Linked pull requests** (this change spans repositories; merge them together):\n" + "\n".join(lines)
+
+
 def open_pending_pr(project: dict, item: dict, who: str) -> dict:
     """The review gate's "yes": open the pull request an agent prepared and left
     waiting for a person (projects with approve_before_pr)."""
@@ -93,10 +119,12 @@ def open_pending_pr(project: dict, item: dict, who: str) -> dict:
     pending = item.get("pending_pr")
     if not pending or item.get("status") != store.IN_REVIEW or item.get("pr_number") or not item.get("branch"):
         raise ValueError("That item has no changes waiting for approval.")
+    opened = open_linked(project, pending.get("linked"))
     pr = code_host(project).open_pull_request(
-        pending["title"], pending["body"], item["branch"], pending.get("base") or project_setting(project, "base_branch"))
+        pending["title"], pending["body"] + linked_note(opened), item["branch"],
+        pending.get("base") or project_setting(project, "base_branch"))
     if not store.update_unlocked(pid, item_id, (store.IN_REVIEW,), pr_url=pr["html_url"], pr_number=pr["number"],
-                                 phase="in review", removes=("pending_pr",)):
+                                 phase="in review", removes=("pending_pr",), **({"linked_prs": opened} if opened else {})):
         raise RuntimeError("The item changed while the pull request was being opened. Refresh and look again.")
     store.link_pr(pid, pr["number"], item_id)
     store.add_event(pid, item_id, "published", f"pull request opened ({who}): {pr['html_url']}", pr_url=pr["html_url"])
@@ -148,14 +176,127 @@ def check_conflicts(project: dict) -> int:
         store.add_event(pid, item_id, "conflict", f"pull request #{item['pr_number']} conflicts with {base}")
         metrics.emit("Conflicts", project=pid)
         if project_setting(project, "resolve_conflicts") and rework(
-                project, item, "merge conflict", CONFLICT_FEEDBACK.format(base=base)):
+                project, item, "merge conflict", CONFLICT_FEEDBACK.format(base=base), conflict_sent=key):
             sent += 1
     return sent
 
 
-def rework(project: dict, item: dict, source: str, feedback: str) -> bool:
+class MergeRefused(RuntimeError):
+    """GitHub wouldn't merge a pull request. `status` is the HTTP status it answered with."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
+def merge_pull_request(project: dict, item: dict, method: str, who: str) -> int:
+    """Merge an item's pull request and mark the item done. Raises MergeRefused."""
+    pid, item_id, number = project["id"], item["item_id"], int(item["pr_number"])
+    try:
+        code_host(project).call("PUT", f"/pulls/{number}/merge", {"merge_method": method})
+    except http.HttpError as exc:
+        try:
+            reason = json.loads(exc.body).get("message") or ""
+        except ValueError:
+            reason = ""
+        hints = {405: "GitHub won't merge it yet", 409: "the branch changed while merging; look again",
+                 403: "the factory's token isn't allowed to merge here",
+                 404: "the pull request wasn't found, or the token can't write to this repository"}
+        raise MergeRefused(f"Pull request #{number} wasn't merged: {hints.get(exc.status, f'HTTP {exc.status}')}"
+                           + (f" ({reason})" if reason else "") + ".", exc.status) from None
+    store.add_event(pid, item_id, "merged", f"pull request #{number} merged {who} ({method})")
+    process_event(project, {"kind": "pr_closed", "pr_number": number, "merged": True})
+    return number
+
+
+MERGE_METHODS = ("squash", "merge", "rebase")
+
+
+def merge_queue(project: dict) -> dict:
+    """Work through the items someone asked to have merged as soon as they can be
+    (their `automerge` attribute holds the merge method). One pass: merge every pull
+    request that merges cleanly, oldest first, and send each conflicted one back to an
+    agent to bring up to date; it stays queued and is merged on a later pass, once the
+    agent's fix is back in review. An item leaves the queue when it merges or when it
+    needs a person (GitHub refuses the merge, the agent couldn't resolve the conflict,
+    the item failed). Returns the item ids that were merged, are being fixed, are
+    waiting on GitHub, and were stopped."""
+    pid = project["id"]
+    result = {"merged": [], "fixing": [], "waiting": [], "stopped": []}
+    queued = [i for i in store.list_items(pid) if i.get("automerge")]
+    if not queued:
+        return result
+    host = code_host(project)
+
+    def stop(item, why):
+        store.update_unlocked(pid, item["item_id"], (item["status"],), removes=("automerge",))
+        store.add_event(pid, item["item_id"], "automerge", f"left the merge queue: {why}")
+        result["stopped"].append(item["item_id"])
+
+    for item in sorted(queued, key=lambda i: int(i.get("pr_number") or 0)):
+        item_id, status = item["item_id"], item["status"]
+        if status in (store.READY, *store.ACTIVE):          # an agent has it, or is about to
+            result["fixing"].append(item_id)
+            continue
+        if status != store.IN_REVIEW or not item.get("pr_number"):
+            if status not in (store.DONE, store.CANCELLED):
+                stop(item, "the item failed and needs a person" if status == store.FAILED else "it has no open pull request")
+            else:
+                store.update_unlocked(pid, item_id, (status,), removes=("automerge",))
+            continue
+        number = int(item["pr_number"])
+        method = item["automerge"] if item["automerge"] in MERGE_METHODS else "squash"
+        try:
+            pr, _ = host.call("GET", f"/pulls/{number}")
+        except Exception as exc:  # noqa: BLE001 - one unreadable pull request must not stop the rest
+            print(f"merge queue skipped {pid}/{item_id}: {exc}")
+            result["waiting"].append(item_id)
+            continue
+        if pr.get("merged") or pr.get("state") != "open":    # merged or closed on GitHub in the meantime
+            process_event(project, {"kind": "pr_closed", "pr_number": number, "merged": bool(pr.get("merged"))})
+            result["merged" if pr.get("merged") else "stopped"].append(item_id)
+            continue
+        mergeable = pr.get("mergeable")
+        if mergeable is None:                                # GitHub is still working it out
+            result["waiting"].append(item_id)
+            continue
+        if mergeable:
+            try:
+                merge_pull_request(project, item, method, "by the merge queue")
+                result["merged"].append(item_id)
+            except MergeRefused as exc:
+                # A pull request merged a moment ago can make this one conflict before GitHub
+                # has noticed. Look again: only a refusal of a still-mergeable one is final.
+                try:
+                    again, _ = host.call("GET", f"/pulls/{number}")
+                except Exception:  # noqa: BLE001
+                    again = {}
+                if again.get("mergeable") is True or exc.status not in (405, 409):
+                    stop(item, str(exc))
+                else:
+                    result["waiting"].append(item_id)
+            continue
+        # It conflicts with the base branch. Ask an agent once per (branch tip, base tip).
+        key = f"{(pr.get('head') or {}).get('sha')}:{(pr.get('base') or {}).get('sha')}"
+        base = (pr.get("base") or {}).get("ref") or project_setting(project, "base_branch")
+        if item.get("conflict_sent") == key:
+            stop(item, f"an agent couldn't resolve its conflict with {base}")
+            continue
+        if item.get("conflict_key") != key:
+            store.update_unlocked(pid, item_id, (store.IN_REVIEW,), conflicted=True, conflict_key=key)
+            store.add_event(pid, item_id, "conflict", f"pull request #{number} conflicts with {base}")
+            metrics.emit("Conflicts", project=pid)
+        if rework(project, item, "merge conflict", CONFLICT_FEEDBACK.format(base=base), conflict_sent=key):
+            result["fixing"].append(item_id)
+        else:
+            stop(item, "it has a merge conflict and has been reworked as many times as the project allows")
+    return result
+
+
+def rework(project: dict, item: dict, source: str, feedback: str, **attrs) -> bool:
     """Send an item whose pull request needs changes back to the queue. The
-    next agent checks out the same branch and addresses `feedback`."""
+    next agent checks out the same branch and addresses `feedback`. `attrs` are
+    set on the item along with the move."""
     pid, item_id = project["id"], item["item_id"]
     rounds = item.get("rework_count", 0)
     if rounds >= project_setting(project, "max_rework_rounds"):
@@ -169,7 +310,7 @@ def rework(project: dict, item: dict, source: str, feedback: str) -> bool:
     moved = store.update_unlocked(
         pid, item_id, (store.IN_REVIEW, store.FAILED), status=store.READY, attempts=0, rework_count=rounds + 1,
         rework={"source": source, "feedback": feedback[:20000], "branch": item.get("branch"),
-                "pr_number": item.get("pr_number")},
+                "pr_number": item.get("pr_number")}, **attrs,
     )
     if moved:
         store.add_event(pid, item_id, "rework", f"queued for rework ({source})", feedback=feedback[:1500])
@@ -197,17 +338,41 @@ def _command(project: dict, event: dict) -> None:
         approve_plan(project, item)
 
 
-def approve_plan(project: dict, prd_item: dict) -> int:
+def approve_plan(project: dict, prd_item: dict, only: list | None = None) -> int:
     """Release a PRD's proposed sub-tasks to the agents by giving each the
-    trigger label."""
+    trigger label. `only` (issue ids) releases part of the plan; the rest stay
+    proposed and can be released later."""
     tracker = trackers.for_project(project)
     label = project_setting(project, "trigger_label")
     created = prd_item.get("plan_issues") or {}
-    for issue_id in created.values():
+    chosen = [i for i in created.values() if only is None or str(i) in {str(x) for x in only}]
+    for issue_id in chosen:
         board.reflect(project, issue_id, label, previous=(board.PROPOSED,), tracker=tracker)
-    store.add_event(project["id"], prd_item["item_id"], "approved", f"{len(created)} sub-tasks released to agents")
+    store.add_event(project["id"], prd_item["item_id"], "approved",
+                    f"{len(chosen)} of {len(created)} sub-tasks released to agents" if only is not None
+                    else f"{len(created)} sub-tasks released to agents")
     sync_project(project, tracker)
-    return len(created)
+    return len(chosen)
+
+
+def close_merged_issue(project: dict, item_id: str, pr_number: int) -> None:
+    """Close the issue of a merged pull request. GitHub only does this itself when the
+    issue is in the same repo and the merge went into the default branch; with a separate
+    issues repo or another base branch the issue would stay open and look unstarted.
+    Best effort: `issue_closed` records that the tracker agreed, so a still-open issue
+    can be told apart from one a person reopened later."""
+    pid = project["id"]
+    try:
+        tracker = trackers.for_project(project)
+        if not tracker.can_close:
+            return
+        issue = tracker.get_issue(item_id)
+        if issue is not None and issue.open:
+            tracker.close_issue(item_id, completed=True)
+            tracker.comment(item_id, f"Closed: pull request #{pr_number} was merged.")
+        store.update_unlocked(pid, item_id, (store.DONE,), issue_closed=True)
+    except Exception as exc:  # noqa: BLE001 - the item is already done; the board hides the issue either way
+        print(f"issue {pid}/{item_id} not closed after merge: {exc}")
 
 
 def process_event(project: dict, event: dict) -> None:
@@ -222,12 +387,16 @@ def process_event(project: dict, event: dict) -> None:
         if not item:
             return
         if event.get("merged"):
-            if store.update_unlocked(pid, item["item_id"], (store.IN_REVIEW, store.READY, store.FAILED), status=store.DONE,
-                                     removes=("rework",)):
+            # CANCELLED too: someone moved the item back to the backlog and then merged its pull
+            # request anyway. The work landed, so it is done, not lost.
+            if store.update_unlocked(pid, item["item_id"], (store.IN_REVIEW, store.READY, store.FAILED, store.CANCELLED),
+                                     status=store.DONE, merged=True,
+                                     removes=("rework", "pending_pr", "conflicted", "conflict_key", "conflict_sent", "automerge", "issue_closed")):
                 store.add_event(pid, item["item_id"], "done", f"pull request #{event['pr_number']} merged")
                 metrics.emit("ItemsDone", project=pid)
                 board.reflect(project, item["item_id"], None)
-        elif store.update_unlocked(pid, item["item_id"], (store.IN_REVIEW,), status=store.CANCELLED):
+                close_merged_issue(project, item["item_id"], event["pr_number"])
+        elif store.update_unlocked(pid, item["item_id"], (store.IN_REVIEW,), status=store.CANCELLED, removes=("automerge",)):
             store.add_event(pid, item["item_id"], "cancelled", f"pull request #{event['pr_number']} closed without merging")
             board.reflect(project, item["item_id"], None)
     elif kind == "review":

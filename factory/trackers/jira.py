@@ -80,18 +80,40 @@ class JiraTracker(Tracker):
             priority=priority if priority is not None else priority_from_labels(labels),
         )
 
-    def list_issues(self, label: str) -> list[Issue]:
-        jql = f'project = "{self.key}" AND labels = "{label}" AND statusCategory != Done ORDER BY created ASC'
+    def _search(self, jql: str, limit: int = 1000) -> list[Issue]:
         issues, token = [], None
         while True:
-            body = {"jql": jql, "fields": _FIELDS, "maxResults": 100}
+            body = {"jql": jql, "fields": _FIELDS, "maxResults": min(100, limit)}
             if token:
                 body["nextPageToken"] = token
             page = self._call("POST", "/search/jql", body) or {}
             issues.extend(self._issue(raw) for raw in page.get("issues", []))
             token = page.get("nextPageToken")
-            if not token or len(issues) >= 1000:
-                return issues
+            if not token or len(issues) >= limit:
+                return issues[:limit]
+
+    def list_issues(self, label: str) -> list[Issue]:
+        return self._search(f'project = "{self.key}" AND labels = "{label}" AND statusCategory != Done ORDER BY created ASC')
+
+    def list_backlog(self, label: str, limit: int = 100) -> list[Issue] | None:
+        # "labels != x" alone drops issues that have no labels at all, hence the EMPTY clause.
+        return self._search(f'project = "{self.key}" AND statusCategory != Done AND (labels is EMPTY OR labels != "{label}") '
+                            "ORDER BY created DESC", limit)
+
+    can_close = True
+
+    def close_issue(self, issue_id: str, completed: bool = False) -> None:
+        """Move the issue to a done status. Jira has no single "close": each
+        workflow names its own transitions, so pick the one that best fits."""
+        found = (self._call("GET", f"/issue/{issue_id}/transitions") or {}).get("transitions", [])
+        done = [t for t in found if (((t.get("to") or {}).get("statusCategory") or {}).get("key")) == "done"]
+        if not done:
+            raise RuntimeError(f"{issue_id} can't be closed from its current status: its Jira workflow offers no "
+                               "transition to a done status here. Close it in Jira.")
+        wanted = ("done", "complete", "resolve", "close") if completed else ("won't", "wont", "cancel", "reject", "declin", "not planned")
+        name = lambda t: f"{t.get('name', '')} {(t.get('to') or {}).get('name', '')}".lower()  # noqa: E731
+        choice = next((t for word in wanted for t in done if word in name(t)), done[0])
+        self._call("POST", f"/issue/{issue_id}/transitions", {"transition": {"id": choice["id"]}})
 
     def get_issue(self, issue_id: str) -> Issue | None:
         try:

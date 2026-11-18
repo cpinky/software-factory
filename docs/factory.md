@@ -1,6 +1,6 @@
 # The software factory
 
-The factory turns AWS Startup Factory from "one person steering one agent" into a
+The factory turns AWS Software Factory from "one person steering one agent" into a
 team of agents working a shared backlog on their own. You label an issue in
 your tracker; an agent claims it, gathers the relevant code, writes the
 change, proves it against the repo's compiler, linter and tests, has it
@@ -131,9 +131,11 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   permission to create repositories: the `repo` scope on a classic token, or
   Administration write on a fine-grained one that covers all repositories.
 - **Board** shows the whole life of an issue, left to right: Backlog, Queued,
-  Working, In review, Needs attention and Done. Backlog holds the tracker's
-  open issues that haven't been handed to the agents (GitHub Issues
-  projects); **Hand to agents** on a card queues it. Cards under Working show
+  Working, In review, Needs attention and Done. Queued and Needs attention appear
+  only while they hold something (agents usually start within a minute, and
+  failures are also listed on Home). Backlog holds the tracker's
+  open issues that haven't been handed to the agents; **Hand to agents** on
+  a card queues it. Cards under Working show
   the pipeline step an agent is on, and queued cards say what they wait for.
 - Clicking a card opens it beside the board: every phase, the result of each
   check, the reviewer's findings, the run's artifacts (transcript, context
@@ -141,21 +143,64 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   at the top opens the issue in the tracker.
 - **New work starts in the box above the board** (⌘N), described below. The
   tracker stays the source of truth: the app writes the issue there.
-- **Open PR**, **Request changes**, **Try it locally**, **Retry**
-  and **Approve plan** are buttons on the item; **Pause** and **Sync now** are
-  beside the tabs.
+- **Home** (top of the sidebar) lists everything waiting for a person across
+  all projects: diffs to approve, pull requests to review and merge, plans to
+  approve, failures, and conflicts the agents couldn't resolve. The badge is
+  the count. While the app is open, something new landing there also raises a
+  macOS notification (set `"ui": {"notifications": "off"}` in
+  `~/.cloudagent/config.json` to turn that off).
+- **Review and merge** on an item in review opens the review screen: the diff
+  as GitHub has it now, the factory's check results, the reviewer agent's
+  verdict, the state of the pull request's CI checks, whether it merges
+  cleanly, and the screenshots the agent took. Click a line number to comment
+  on that line. **Request changes** sends your comments (with the file, line
+  and code each is about) to an agent, which reworks the branch. **Merge pull
+  request** merges it (squash by default) and marks the item done. On a
+  project that asks before opening pull requests the same screen has **Open
+  pull request** instead.
+- **While an agent is working**, the item shows a **Live** section: its recent
+  steps (files read and written, commands, what it said), refreshed every few
+  seconds. **Send a note to the agent** reaches it between two tool calls, so
+  it can change course without starting over; the note and its delivery are in
+  the item's history. A note on a queued item is read when the agent starts.
+- **Request changes**, **Retry**, **Retry with instructions**, **Try it
+  locally** and **Approve plan** are buttons on the item; **Pause** and **Sync
+  now** are beside the tabs. Request changes and notes have a **remember
+  this** box that adds the text to the project's instructions.
+- **A PRD's plan** is listed on the item in dependency order, with each
+  sub-task's size and what it waits for. Untick sub-tasks to release only
+  part of the plan; a task brings the tasks it depends on with it, and the
+  rest stay proposed until you release them.
 - **Move to backlog** (beside the item's tabs) takes an item back from the
   agents without closing anything: the issue stays open, its trigger label is
   removed, and it returns to the Backlog column, where **Hand to agents**
-  queues it again. On Jira and Linear projects this button is **Cancel**.
-- **Close issue** drops the work for good: the issue is closed on GitHub as
-  not planned and leaves the board, and you can choose to close its open pull
-  request too (the branch is kept). GitHub Issues projects only.
+  queues it again.
+- **When a pull request merges**, its item is done (even if it had been moved
+  back to the backlog) and the factory closes the issue as completed, with a
+  comment naming the pull request. GitHub only does that itself when the issue
+  is in the same repository and the merge went into the default branch. If the
+  close can't be made, the board still keeps the finished issue out of the
+  Backlog column; reopen an issue and it is backlog again.
+- **Close issue** drops the work for good: the issue is closed in the tracker
+  as not planned and leaves the board, and you can choose to close its open
+  pull request too (the branch is kept). On Jira this uses the workflow's own
+  transition to a done status (preferring one named like "Won't do"), and
+  says so if the workflow has none from the issue's current status; on Linear
+  it moves the issue to the team's Canceled state.
+- **Project instructions** (Configuration) are standing rules every agent, planner
+  and reviewer on the project reads: conventions, things never to touch,
+  how to test.
+- **Spend**: the project header shows the tokens its agents used this
+  calendar month (UTC). Set **Monthly token budget** in Configuration (under
+  Checks, model and limits) and queued work waits once it is spent; agents
+  already running finish. Enter your model's input and output prices there
+  and token counts also show an estimated cost. The estimate uses the prices
+  you typed, not your AWS bill.
 
 ### Reviewing the diff before a pull request opens
 
 By default an agent opens the pull request itself once its checks pass. Turn
-on **Ask me before opening pull requests** in a project's Settings
+on **Ask me before opening pull requests** in a project's Configuration
 (`approve_before_pr`) to add a review gate: the agent still pushes its branch,
 so the work is safe on GitHub, but it stops there. The item waits under In
 review with a "review the diff" chip. Open it and:
@@ -183,6 +228,17 @@ still conflicts, or the rework limit is reached, the flag stays for a person
 to resolve (the item's chat can do it on your Mac). Work waiting at the review
 gate has no pull request yet, so it is checked once its pull request is open.
 
+**Merge all.** When two or more items in review have open pull requests, the
+board's In review column offers **Merge all**. It puts them in a merge queue
+and squash-merges them one after another, oldest pull request first. One that
+conflicts with what merged before it goes back to an agent as above (whatever
+`resolve_conflicts` is set to) and stays queued; it merges on its own once the
+agent's fix is back in review. The queue is worked each time a project syncs
+and, while the board is open, every few seconds from the app. An item leaves
+the queue and waits for you when GitHub refuses the merge (a required check or
+review, say), when an agent comes back without resolving the conflict, or when
+the rework limit is reached. **Stop merging** empties the queue.
+
 To avoid conflicts in the first place, write "Depends on #N" in an issue: it
 waits until #N merges.
 
@@ -190,7 +246,7 @@ waits until #N merges.
 
 A project has one repository that agents change. List the others it works
 with (the API a client calls, a shared schema, a design-token package) under
-**Related repositories** in the project's Settings, and agents get them as
+**Related repositories** in the project's Configuration, and agents get them as
 read-only context:
 
 - The picker offers the repositories the factory's GitHub token can read, and
@@ -206,9 +262,26 @@ read-only context:
   told what each one is and shown its top level and the start of its README,
   and reads further with its normal file tools. Nothing in a related
   repository is ever pushed.
-- An issue that needs a change in a related repository still needs its own
-  issue in that repository's project; the agent does its side and says what
-  is needed on the other.
+- An issue that needs a change in a read-only related repository still needs
+  its own issue in that repository's project; the agent does its side and
+  says what is needed on the other.
+
+Tick **Agents may change it** on a related repository and one issue can change
+both. The factory's token needs push access to it (checked when you save).
+
+- The agent commits in `../related/<name>/` as well as in the main checkout.
+  Work is held back until both are committed.
+- The factory pushes a branch with the same name to the related repository
+  and opens a pull request there, and each pull request links to the other.
+  With "Ask me before opening pull requests" on, the branches are pushed and
+  both pull requests open when you approve.
+- Limits of this first version: the project's checks run on the main
+  repository only; the app's review screen shows the main repository's diff
+  and links to the other pull request; **Merge pull request** merges the main
+  one, and you merge the linked one on GitHub; conflicts and CI failures on
+  the linked pull request are not sent back to agents automatically.
+- A change that belongs entirely to the other repository is refused: file it
+  in that repository's own project.
 
 ### Describing work in your own words
 
@@ -228,7 +301,18 @@ AWS account. The model defaults to the one the agents use; change it in the
 box at the top of the chat (any inference profile or model id your account can
 call, saved as `assistant_model_id` in `~/.cloudagent/config.json`).
 
-It works through tools that run on your Mac, not in the agents' sandboxes:
+Code is changed in one place only: by an agent in a cloud sandbox, where the
+project's checks and the reviewer agent run before anything is published. The
+assistant never edits, commits or pushes. When you ask it for a change it
+works out what should change and hands it over, after you confirm:
+
+- for an item in review or failed, an agent reworks the same branch and
+  updates the pull request (the same thing **Request changes** does);
+- for an item an agent is working on, or one that is queued, it reaches that
+  agent as a note;
+- for anything else it files a new issue.
+
+For looking and trying things out it has tools that run on your Mac:
 
 - it reads the project's board, so "the Tetris pull request" resolves to a branch and PR number;
 - it clones the repo into `~/.cloudagent/workspaces/<project>` with the project's GitHub token (used for the clone and fetch only, never written into the checkout) and switches to a branch or a pull request;
@@ -237,14 +321,13 @@ It works through tools that run on your Mac, not in the agents' sandboxes:
 
 Every work item also has its own chat: open the item and choose **Chat**. It
 is a separate conversation that already knows the issue, its branch and its
-pull request, so "run it", "what changed?" or "resolve the merge conflict and
-push" need no further explanation. In either chat the assistant can edit files
-in the checkout, commit and push a pull request's branch (never the base
-branch), or send the item back to its agent with instructions; pushing,
-sending back and filing issues each ask first, every time.
+pull request, so "run it", "what changed?" or "have an agent fix the failing
+test" need no further explanation. While an agent is working on the item, the
+chat shows what it is doing. Sending work to an agent and filing issues each
+ask first, every time.
 
 Every command waits for you: **Run**, **Run everything in this chat**, or
-**Don't run**. File tools cannot leave the checkout. "Try it locally" on an
+**Don't run**. The file tools only read, and cannot leave the checkout. "Try it locally" on an
 item with a pull request opens the chat with that request filled in. **New
 chat** clears the conversation and stops anything left running; processes are
 also stopped when the app quits. Conversations are kept in

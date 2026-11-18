@@ -261,3 +261,182 @@ def test_related_repositories_are_validated_and_suggested_from_the_code(api, tra
     found = api.factory_related_repos("demo")
     assert [c["name"] for c in found["candidates"]] == ["acme/api", "acme/tokens"]          # not the project's own repo
     assert [(s["name"], s["reason"]) for s in found["suggested"]] == [("acme/tokens", "referenced in package.json")]
+
+
+def test_a_merged_pull_request_closes_its_issue_and_stays_out_of_the_backlog(api, tracker, monkeypatch):
+    monkeypatch.setattr(FactoryApi, "_factory_backlogs", {})
+    tracker.list_backlog = lambda label, limit=100: [i for i in tracker.issues.values() if i.open and label not in i.labels]
+    project = store.get_project("demo")
+
+    def in_review(pr):
+        task = api.factory_create_issue("demo", f"Task for PR {pr}")["item_id"]
+        store.update_unlocked("demo", task, (store.READY,), status=store.IN_REVIEW, branch=f"factory/{pr}", pr_number=pr)
+        store.link_pr("demo", pr, task)
+        return task
+
+    # GitHub didn't close the issue itself (other repo, or a non-default base branch): the factory does.
+    one = in_review(11)
+    sync.process_event(project, {"kind": "pr_closed", "pr_number": 11, "merged": True})
+    item = store.get_item("demo", one)
+    assert item["status"] == store.DONE and item["merged"] and item["issue_closed"]
+    assert not tracker.issues[one].open and (one, "completed") in tracker.closed
+    assert any(i == one and "pull request #11 was merged" in text for i, text in tracker.comments)
+
+    # Already closed by GitHub: nothing more is written to the issue.
+    two = in_review(12)
+    tracker.issues[two].open = False
+    sync.process_event(project, {"kind": "pr_closed", "pr_number": 12, "merged": True})
+    assert store.get_item("demo", two)["issue_closed"] and (two, "completed") not in tracker.closed
+
+    # The close fails (say the token can't write to the issues repo): the issue is open,
+    # but the board still doesn't offer finished work as backlog.
+    three = in_review(13)
+    monkeypatch.setattr(tracker, "close_issue", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("403")))
+    sync.process_event(project, {"kind": "pr_closed", "pr_number": 13, "merged": True})
+    tracker.remove_label(three, "factory")
+    assert tracker.issues[three].open and store.get_item("demo", three)["status"] == store.DONE
+    assert three not in [i["id"] for i in api.factory_backlog("demo", True)["issues"]]
+
+    # Someone reopens a finished issue for more work: it is backlog again, and can be handed over.
+    tracker.issues[one].open = True
+    tracker.remove_label(one, "factory")
+    assert one in [i["id"] for i in api.factory_backlog("demo", True)["issues"]]
+    api.factory_hand_off("demo", one)
+    again = store.get_item("demo", one)
+    assert again["status"] == store.READY and "merged" not in again and "pr_number" not in again
+
+
+class ReviewHub:
+    """GitHub, as far as reviewing and merging one pull request goes."""
+    merged, mergeable, fail = [], True, None
+
+    def __init__(self, repo="", token=""):
+        pass
+
+    def call(self, method, path, body=None, absolute=False):
+        if ReviewHub.fail:
+            raise ReviewHub.fail
+        if method == "PUT" and path == "/pulls/7/merge":
+            ReviewHub.merged.append(body)
+            return {"merged": True}, {}
+        if path == "/pulls/7":
+            return {"head": {"sha": "abc"}, "base": {"ref": "main"}, "mergeable": ReviewHub.mergeable,
+                    "mergeable_state": "clean", "state": "open", "changed_files": 2}, {}
+        if path.startswith("/compare/main...factory%2F2"):
+            return {"files": [{"filename": "b.py", "status": "modified", "patch": "@@ -1 +1 @@\n-x\n+y"}], "commits": [{"sha": "def"}]}, {}
+        if path.startswith("/commits/abc/check-runs"):
+            return {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success", "html_url": "https://ci"}]}, {}
+        if path.startswith("/commits/"):
+            return {"check_runs": [], "statuses": [{"context": "lint", "state": "pending", "target_url": ""}]}, {}
+        raise AssertionError(path)
+
+    def pages(self, path, limit=1000, absolute=False):
+        return [{"filename": "a.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+print(1)"},
+                {"filename": "logo.png", "status": "modified"}]
+
+
+def test_review_and_merge_happen_in_the_app(api, tracker, monkeypatch):
+    from factory import http
+    monkeypatch.setattr(sync, "code_host", lambda project: ReviewHub())
+    monkeypatch.setattr(ReviewHub, "merged", [])
+    monkeypatch.setattr(ReviewHub, "fail", None)
+    one = api.factory_create_issue("demo", "Add a thing")["item_id"]
+    store.update_unlocked("demo", one, (store.READY,), status=store.IN_REVIEW, branch="factory/1", pr_number=7, pr_url="https://gh/7")
+    store.link_pr("demo", 7, one)
+    two = api.factory_create_issue("demo", "Gated thing")["item_id"]
+    store.update_unlocked("demo", two, (store.READY,), status=store.IN_REVIEW, branch="factory/2",
+                          pending_pr={"title": "t", "body": "b", "base": "main"})
+
+    review = api.factory_review("demo", one)
+    assert review["source"] == "pull request" and review["mergeable"] is True and review["head_sha"] == "abc"
+    assert "diff --git a/a.py b/a.py\nnew file mode 100644\n@@ -0,0 +1 @@\n+print(1)" in review["diff"]
+    assert "Binary files a/logo.png and b/logo.png differ" in review["diff"]
+    assert review["checks"] == [{"name": "ci", "state": "success", "url": "https://ci"}, {"name": "lint", "state": "pending", "url": ""}]
+    gated = api.factory_review("demo", two)                      # no pull request yet: the branch against the base
+    assert gated["source"] == "branch" and "+y" in gated["diff"] and gated["pr_number"] is None
+
+    # The inbox lists both, and says what each needs.
+    needs = {n["item_id"]: n for n in api.factory_overview()["needs"]}
+    assert needs[one]["kind"] == "review" and "merge pull request #7" in needs[one]["text"]
+    assert needs[two]["kind"] == "approve"
+
+    with pytest.raises(RuntimeError, match="open pull request"):
+        api.factory_merge("demo", two)
+    monkeypatch.setattr(ReviewHub, "fail", http.HttpError(405, '{"message": "Required status check is failing"}', "u"))
+    with pytest.raises(RuntimeError, match="won't merge it yet \\(Required status check is failing\\)"):
+        api.factory_merge("demo", one)
+    assert store.get_item("demo", one)["status"] == store.IN_REVIEW
+    monkeypatch.setattr(ReviewHub, "fail", None)
+    assert api.factory_merge("demo", one) == {"merged": True, "pr_number": 7}
+    assert ReviewHub.merged == [{"merge_method": "squash"}]
+    done = store.get_item("demo", one)
+    assert done["status"] == store.DONE and done["merged"] and (one, "completed") in tracker.closed
+    assert one not in {n["item_id"] for n in api.factory_overview()["needs"]}
+
+
+def test_telling_the_agent_is_a_note_while_it_works_and_a_rework_afterwards(api, tracker):
+    one = api.factory_create_issue("demo", "Add a thing")["item_id"]
+    assert api.factory_tell_agent("demo", one, "Use the date helper.") == {"how": "note", "remembered": False}
+    claimed = store.claim_item("demo", one, "s1")
+    api.factory_tell_agent("demo", one, "And keep it small.", True)
+    notes = [e for e in store.list_events("demo", one) if e["kind"] == "steer"]
+    assert sorted(e["data"]["text"] for e in notes) == ["And keep it small.", "Use the date helper."]
+    assert store.get_project("demo")["instructions"] == "- And keep it small."
+    assert store.get_item("demo", one)["status"] == store.CLAIMED            # the agent keeps the item
+
+    store.update_locked("demo", one, "s1", claimed["fence"], status=store.IN_REVIEW, release=True, branch="b", pr_number=3)
+    assert api.factory_tell_agent("demo", one, "Handle the empty case.", True)["how"] == "rework"
+    item = store.get_item("demo", one)
+    assert item["status"] == store.READY and item["rework"]["feedback"] == "Handle the empty case."
+    assert store.get_project("demo")["instructions"] == "- And keep it small.\n- Handle the empty case."
+    store.update_unlocked("demo", one, (store.READY,), status=store.DONE)
+    with pytest.raises(RuntimeError, match="finished"):
+        api.factory_tell_agent("demo", one, "More.")
+    with pytest.raises(ValueError):
+        api.factory_tell_agent("demo", one, "  ")
+
+
+def test_instructions_prices_and_a_monthly_budget_are_saved_and_enforced(api, tracker):
+    from factory import dispatch
+    form = {"id": "demo", "repo_url": "https://github.com/acme/demo", "tracker_type": "github"}
+    with pytest.raises(ValueError, match="dollars per million"):
+        api.factory_save_project({**form, "price_in": "cheap"})
+    saved = api.factory_save_project({**form, "instructions": "Use pnpm.\n", "price_in": "3", "price_out": "15",
+                                      "monthly_token_budget": "1000"})["project"]
+    assert (saved["instructions"], saved["price_in"], saved["price_out"], saved["monthly_token_budget"]) == ("Use pnpm.", 3.0, 15.0, 1000)
+    api.factory_create_issue("demo", "One")
+    started = []
+    start = lambda session, payload: started.append(payload["item"]["item_id"])  # noqa: E731
+
+    store.add_usage("demo", 600, 300)
+    assert api.factory_board("demo")["project"]["over_budget"] is False
+    assert dispatch.dispatch({"demo": store.get_project("demo")}, start=start) == 1
+    api.factory_create_issue("demo", "Two")
+    store.add_usage("demo", 100, 50)
+    view = api.factory_board("demo")["project"]
+    assert view["usage"]["input_tokens"] == 700 and view["usage"]["runs"] == 2 and view["over_budget"] is True
+    assert dispatch.dispatch({"demo": store.get_project("demo")}, start=start) == 0 and len(started) == 1
+    store.update_project("demo", monthly_token_budget=0)                      # no cap: work flows again
+    assert dispatch.dispatch({"demo": store.get_project("demo")}, start=start) == 1
+
+
+def test_merge_all_queues_every_open_pull_request_and_can_be_stopped(api, tracker, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sync, "merge_queue", lambda project: calls.append(project["id"]) or {"merged": [], "fixing": [], "waiting": [], "stopped": []})
+    ids = []
+    for n, pr in ((1, 7), (2, 8), (3, None)):
+        tracker.add(n)
+        sync.sync_project(store.get_project("demo"))
+        claimed = store.claim_item("demo", str(n), f"s{n}")
+        store.update_locked("demo", str(n), f"s{n}", claimed["fence"], status=store.IN_REVIEW, release=True,
+                            branch=f"b{n}", **({"pr_number": pr} if pr else {"pending_pr": {"title": "t", "body": "b"}}))
+        ids.append(str(n))
+    with pytest.raises(ValueError):
+        api.factory_merge_all("demo", "fast-forward")
+    assert api.factory_merge_all("demo", "rebase")["queued"] == 2 and calls == ["demo"]
+    views = {i["item_id"]: i for i in api.factory_board("demo")["items"]}
+    assert [views[i]["automerge"] for i in ids] == [True, True, False]       # no pull request yet: not queued
+    assert store.get_item("demo", "1")["automerge"] == "rebase"
+    assert api.factory_merge_all("demo")["queued"] == 0                      # already queued
+    assert api.factory_stop_merge_all("demo") == 2
+    assert "automerge" not in store.get_item("demo", "1")

@@ -33,6 +33,8 @@ class Api(SetupApi):
 def api(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_api, "CONFIG_FILE", tmp_path / "config.json")
     monkeypatch.setattr(SetupApi, "_setup_run", None)
+    from factory import config as factory_config
+    monkeypatch.setattr(factory_config, "REGION", factory_config.REGION)   # choosing an account changes it
     # moto has no AgentCore, and its CloudFormation needs extra packages; nothing is deployed in these tests.
     monkeypatch.setattr(SetupApi, "_setup_existing", lambda self, region: {"runtime_arn": None, "runtime_status": None, "stack_status": None})
     saved = {k: os.environ.get(k) for k in ("AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION")}
@@ -136,3 +138,43 @@ def test_a_failed_deploy_says_where_and_why(api, tmp_path, monkeypatch):
     status = _wait(api)
     assert status["ok"] is False and "IAM role" in status["error"] and "AccessDenied" in status["error"]
     assert api._config()["arn"] == ""
+
+
+def test_the_model_picker_lists_claude_from_4_5_on_with_the_right_profile():
+    foundation = [
+        {"modelId": "anthropic.claude-sonnet-4-5-20250929-v1:0", "modelName": "Claude Sonnet 4.5", "modelLifecycle": {"status": "LEGACY"}},
+        {"modelId": "anthropic.claude-opus-4-1-20250805-v1:0", "modelName": "Claude Opus 4.1"},          # too old
+        {"modelId": "anthropic.claude-opus-4-6-v1", "modelName": "Claude Opus 4.6"},
+        {"modelId": "anthropic.claude-sonnet-5", "modelName": "Claude Sonnet 5"},
+        {"modelId": "anthropic.claude-sonnet-5-5", "modelName": "Claude Sonnet 5.5"},
+        {"modelId": "anthropic.claude-fable-5-2", "modelName": "Claude Fable 5.2"},
+        {"modelId": "anthropic.claude-mythos-5-2", "modelName": "Claude Mythos 5.2", "inferenceTypesSupported": ["ON_DEMAND"]},
+        {"modelId": "anthropic.claude-haiku-5-5", "modelName": "Claude Haiku 5.5"},                       # no profile, no on-demand
+        {"modelId": "anthropic.claude-3-5-haiku-plus-20241202-v1:0", "modelName": "Claude 3.5 Haiku Plus"},
+    ]
+    profiles = [{"inferenceProfileId": f"{scope}.{m}"} for m in (
+        "anthropic.claude-sonnet-4-5-20250929-v1:0", "anthropic.claude-opus-4-1-20250805-v1:0", "anthropic.claude-opus-4-6-v1",
+        "anthropic.claude-sonnet-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-fable-5-2") for scope in ("us", "global")]
+    profiles.append({"inferenceProfileId": "global.anthropic.claude-haiku-5-5"})
+    got = setup_api.claude_models(foundation, profiles, "us-east-1")
+    assert [(m["id"], m["version"]) for m in got] == [
+        ("us.anthropic.claude-fable-5-2", "5.2"),
+        ("anthropic.claude-mythos-5-2", "5.2"),
+        ("us.anthropic.claude-opus-4-6-v1", "4.6"),
+        ("us.anthropic.claude-sonnet-5-5", "5.5"),
+        ("us.anthropic.claude-sonnet-5", "5"),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "4.5"),
+        ("global.anthropic.claude-haiku-5-5", "5.5"),
+    ]
+    assert got[5]["legacy"] and got[6]["scope"] == "global"
+    # Outside the US the geography's profile wins, and the global one fills in where there is none.
+    eu = setup_api.claude_models(foundation, profiles, "eu-west-1")
+    assert eu[0]["id"] == "global.anthropic.claude-fable-5-2"
+
+
+def test_running_setup_again_starts_from_the_deployed_model(api, monkeypatch):
+    monkeypatch.setattr(setup_api.SetupApi, "_setup_existing",
+                        lambda self, region: {"runtime_arn": "arn:aws:bedrock-agentcore:us-east-2:1:runtime/x", "runtime_status": None, "stack_status": None, "model_id": "us.anthropic.claude-opus-5-5"})
+    assert api.setup_use_account("", "us-east-2")["model_id"] == "us.anthropic.claude-opus-5-5"
+    api.setup_adopt("arn:aws:bedrock-agentcore:us-east-2:1:runtime/x")
+    assert api._config()["model_id"] == "us.anthropic.claude-opus-5-5"

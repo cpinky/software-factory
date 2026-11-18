@@ -1,4 +1,4 @@
-"""AWS Startup Factory desktop app: a native window (pywebview) over the same runtime
+"""AWS Software Factory desktop app: a native window (pywebview) over the same runtime
 calls the CLI makes.
 
 The UI lives in desktop/ui/. JavaScript calls the methods on `Api` (each call
@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -299,6 +300,19 @@ class Api(FactoryApi, SetupApi, AssistantApi):
             (RUNS_DIR / f"{record['session_id']}.json").unlink(missing_ok=True)
             shutil.rmtree(PREVIEWS_DIR / record["session_id"], ignore_errors=True)
 
+    def notify(self, title: str, body: str = "") -> None:
+        """A macOS notification, for when something starts waiting for the person
+        while the app is in the background. Off with the "notifications" preference."""
+        if sys.platform != "darwin" or (self._config().get("ui") or {}).get("notifications") == "off":
+            return
+        text = lambda value: json.dumps(" ".join(str(value or "").split())[:180])  # noqa: E731 - quoted for AppleScript
+        try:
+            subprocess.Popen(["osascript", "-e", f"display notification {text(body)} with title \"AWS Software Factory\" "
+                                                 f"subtitle {text(title)}"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
     def open_url(self, url: str) -> None:
         if url.startswith("https://"):
             webbrowser.open(url)
@@ -570,7 +584,7 @@ class Api(FactoryApi, SetupApi, AssistantApi):
 def main() -> None:
     api = Api()
     window = webview.create_window(
-        "AWS Startup Factory",
+        "AWS Software Factory",
         url=str(UI_DIR / "index.html"),
         js_api=api,
         width=1280,

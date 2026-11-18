@@ -267,60 +267,66 @@ def test_the_chat_files_an_issue_only_after_confirmation(origin):
     assert "Filed issue 9" in ok["content"][0]["text"] and declined["status"] == "error"
 
 
-def test_an_item_chat_knows_its_item_and_can_resolve_a_conflict(origin, tmp_path):
-    # main moves on in a way that conflicts with the item's branch.
-    work = tmp_path / "work"
-    (work / "src").mkdir(exist_ok=True)
-    (work / "src" / "game.js").write_text("const ROWS = 24;\n")
-    git(work, "add", ".")
-    git(work, "commit", "-qm", "Taller board")
-    git(work, "push", "-q", str(tmp_path / "origin.git"), "main")
-
+def test_an_item_chat_sends_changes_to_a_sandbox_agent_and_never_edits_locally(origin):
     api = Api(origin, [
         [use("checkout", branch="factory/1-tetris")],
-        [use("run_command", command="git merge origin/main || true")],
-        [use("push", commit_message="too early")],
-        [use("write_file", path="src/game.js", content="const ROWS = 24;\nfunction drop() { return ROWS; }\n")],
-        [use("push", commit_message="Merge main into factory/1-tetris")],
-        [{"text": "Resolved."}],
+        [use("write_file", path="src/game.js", content="x")],            # tools the assistant no longer has
+        [use("push", commit_message="nope")],
+        [use("tell_agent", instructions="Merge origin/main into the branch and keep ROWS = 24.")],
+        [{"text": "Sent."}],
     ])
-    api.factory_item = lambda pid, item_id: {"item_id": item_id, "title": "Tetris", "kind": "task", "status": "IN_REVIEW", "branch": "factory/1-tetris",
-                                             "pr_number": 7, "pr_url": "https://github.com/acme/web/pull/7", "body": "Build it."}
+    status, told = {"value": "IN_REVIEW"}, []
+    api.factory_item = lambda pid, item_id: {"item_id": item_id, "title": "Tetris", "kind": "task", "status": status["value"],
+                                             "branch": "factory/1-tetris", "pr_number": 7,
+                                             "pr_url": "https://github.com/acme/web/pull/7", "body": "Build it."}
+    api.factory_tell_agent = lambda pid, item_id, text: told.append((pid, item_id, text)) or {
+        "how": "note" if status["value"] == "RUNNING" else "rework"}
     chat = api._assistant_chat("demo", "1")
-    chat.allow_all = True                                   # commands, but pushing still asks
+    chat.allow_all = True                                   # covers commands; sending work to an agent still asks
+
+    def confirm(ok="once"):
+        deadline = time.time() + 30
+        while True:
+            assert time.time() < deadline, "nothing asked for confirmation"
+            waiting = [e for e in api.assistant_poll("demo", 0, "1")["events"] if e["type"] == "tool" and e["state"] == "pending"]
+            if waiting:
+                api.assistant_approve("demo", waiting[0]["id"], ok, "1")
+                return waiting[0]
+            time.sleep(0.02)
+
     api.assistant_send("demo", "resolve the merge conflict", "1")
-
-    deadline = time.time() + 30
-    while True:
-        assert time.time() < deadline, "the push never asked for confirmation"
-        waiting = [e for e in api.assistant_poll("demo", 0, "1")["events"] if e["type"] == "tool" and e["state"] == "pending"]
-        if waiting:
-            break
-        time.sleep(0.02)
-    assert waiting[0]["name"] == "push" and waiting[0]["ask"]["title"] == "Commit and push to factory/1-tetris on GitHub?"
-    api.assistant_approve("demo", waiting[0]["id"], "once", "1")
+    asked = confirm()
     while api.assistant_poll("demo", 0, "1")["running"]:
-        assert time.time() < deadline
         time.sleep(0.02)
-
     system = api.sent[0][1]
     assert "about one work item" in system and "Pull request: #7" in system and "Branch: factory/1-tetris" in system
-    _, merged, early, wrote, pushed = results(api)
-    assert "CONFLICT" in merged["content"][0]["text"]
-    assert early["status"] == "error" and "unresolved merge conflicts" in early["content"][0]["text"]
-    assert "Pushed factory/1-tetris" in pushed["content"][0]["text"]
-    bare = tmp_path / "origin.git"
-    shown = subprocess.run(["git", "show", "factory/1-tetris:src/game.js"], cwd=bare, capture_output=True, text=True).stdout
-    assert shown == "const ROWS = 24;\nfunction drop() { return ROWS; }\n"
-    parents = subprocess.run(["git", "log", "-1", "--format=%p", "factory/1-tetris"], cwd=bare, capture_output=True, text=True).stdout.split()
-    assert len(parents) == 2                                                  # a real merge commit
+    assert "never edit, commit or push" in system
+    assert {t["toolSpec"]["name"] for t in assistant_api.TOOLS}.isdisjoint({"write_file", "edit_file", "push"})
+    assert asked["name"] == "tell_agent" and asked["ask"]["title"] == "Send item 1 back to an agent with these instructions?"
+    _, wrote, pushed, sent = results(api)
+    assert wrote["status"] == "error" and pushed["status"] == "error" and "no tool named" in wrote["content"][0]["text"]
+    assert told == [("demo", "1", "Merge origin/main into the branch and keep ROWS = 24.")]
+    assert "queued for an agent to rework" in sent["content"][0]["text"]
+    # Nothing changed on this Mac or on the remote.
+    shown = subprocess.run(["git", "show", "factory/1-tetris:src/game.js"], cwd=origin.parent / "origin.git", capture_output=True, text=True).stdout
+    assert shown == "const ROWS = 20;\nfunction drop() { return ROWS; }\n"
 
-    # The project's own chat is a separate conversation, and the base branch can't be pushed.
+    # While an agent is working, the same request reaches it as a note; declining sends nothing.
+    status["value"] = "RUNNING"
+    api.script = [[use("tell_agent", instructions="Use the existing date helper.")], [{"text": "Noted."}],
+                  [use("tell_agent", instructions="And rename it.")], [{"text": "OK."}]]
+    api.assistant_send("demo", "tell it to use the date helper", "1")
+    assert confirm()["ask"]["title"] == "Send this note to the agent working on item 1?"
+    while api.assistant_poll("demo", 0, "1")["running"]:
+        time.sleep(0.02)
+    assert told[-1] == ("demo", "1", "Use the existing date helper.") and "note is on its way" in results(api)[-1]["content"][0]["text"]
+    api.assistant_send("demo", "and rename it", "1")
+    confirm("deny")
+    while api.assistant_poll("demo", 0, "1")["running"]:
+        time.sleep(0.02)
+    assert len(told) == 2 and results(api)[-1]["status"] == "error"
+    # The project's own chat is a separate conversation.
     assert api.assistant_open("demo")["events"] == [] and api.assistant_open("demo", "1")["events"]
-    api.script = [[use("checkout")], [use("push")], [{"text": "No."}]]
-    api.assistant_send("demo", "push main")
-    finish(api)
-    assert "can't be pushed" in results(api)[-1]["content"][0]["text"]
 
 
 class SlowBedrock:
@@ -342,9 +348,9 @@ class SlowBedrock:
                 release.wait(30)
 
         def stream():
-            yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "t1", "name": "write_file"}}}}
+            yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "t1", "name": "create_issue"}}}}
             self.release.wait(30)
-            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"path": "a.txt", "content": "x"}'}}}}
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"title": "a", "body": "x"}'}}}}
             yield {"contentBlockStop": {}}
             yield {"messageStop": {"stopReason": "tool_use"}}
         return {"stream": Stream()}
@@ -379,7 +385,7 @@ def test_stop_interrupts_a_model_that_has_gone_quiet(origin, monkeypatch):
 
 
 def test_a_cut_off_tool_call_is_reported_instead_of_run(origin):
-    cut_off = {"toolUse": {"toolUseId": "t-cut", "name": "write_file", "input": {"_truncated": True}}}
+    cut_off = {"toolUse": {"toolUseId": "t-cut", "name": "create_issue", "input": {"_truncated": True}}}
     api = Api(origin, [[cut_off]] * 6)
     api.assistant_send("demo", "write a very long file")
     events = finish(api)

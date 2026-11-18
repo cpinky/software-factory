@@ -1,4 +1,5 @@
 from strands import Agent
+from strands.agent.conversation_manager import SlidingWindowConversationManager
 from strands.models import BedrockModel
 
 from .tools.files import list_dir, read_file, write_file
@@ -7,7 +8,7 @@ from .tools.preview import screenshot_preview, start_preview_server, stop_previe
 from .tools.shell import shell
 
 SYSTEM_PROMPT = """\
-You are AWS Startup Factory, an autonomous coding agent running inside an isolated \
+You are AWS Software Factory, an autonomous coding agent running inside an isolated \
 cloud sandbox: a dedicated Amazon Bedrock AgentCore Runtime session with its \
 own filesystem, shell, and a checkout of the target repo on a fresh working \
 branch. Nothing you do here is visible to anyone until the user asks you to \
@@ -50,10 +51,37 @@ DEFAULT_TOOLS = [
 ]
 
 
+class ThinkingSafeWindow(SlidingWindowConversationManager):
+    """Strands' sliding window, made safe for models that bind their thinking to the conversation.
+
+    Between calls the window drops the oldest messages (and, when the context overflows, shortens
+    old tool results). Newer Claude models sign each thinking block against everything that came
+    before it, and refuse a request that replays one after earlier content has changed ("Invalid
+    `signature` in `thinking` block. The block is bound to a different conversation"). So whenever
+    the history is cut, the thinking blocks left in it go too: the model keeps what it did and
+    said, and thinks afresh from there."""
+
+    def reduce_context(self, agent, e=None, **kwargs):
+        before = len(agent.messages)
+        super().reduce_context(agent, e, **kwargs)
+        if e is not None or len(agent.messages) != before:      # an overflow may rewrite tool results in place
+            strip_thinking(agent.messages)
+
+
+def strip_thinking(messages: list) -> None:
+    """Remove every thinking block from a conversation, in place."""
+    for message in messages:
+        content = message.get("content") or []
+        kept = [block for block in content if "reasoningContent" not in block]
+        if len(kept) != len(content):
+            message["content"] = kept or [{"text": "(earlier reasoning omitted)"}]
+
+
 def build_agent(model_id: str, tools: list | None = None, system_prompt: str | None = None, quiet: bool = False) -> Agent:
     """The interactive coding agent by default. Factory runs pass their own
     tools and prompt (see factory_run.py), and quiet=True to keep the
     model's token stream out of the sandbox's logs."""
     model = BedrockModel(model_id=model_id)
     extra = {"callback_handler": None} if quiet else {}
-    return Agent(model=model, system_prompt=system_prompt or SYSTEM_PROMPT, tools=tools or DEFAULT_TOOLS, **extra)
+    return Agent(model=model, system_prompt=system_prompt or SYSTEM_PROMPT, tools=tools or DEFAULT_TOOLS,
+                 conversation_manager=ThinkingSafeWindow(), **extra)

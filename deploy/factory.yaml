@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  AWS Startup Factory: the orchestration around the AgentCore Runtime
+  AWS Software Factory: the orchestration around the AgentCore Runtime
   sandboxes. Work-item state and locks (DynamoDB), tracker webhooks (API
   Gateway -> Lambda -> SQS), the scheduler that syncs trackers and dispatches
   agents (EventBridge -> Lambda), run artifacts (S3), and monitoring.

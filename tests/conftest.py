@@ -52,6 +52,7 @@ class FakeTracker(Tracker):
         super().__init__(project or {}, {})
         self.issues: dict[str, Issue] = {}
         self.comments: list[tuple[str, str]] = []
+        self.closed: list[tuple[str, str]] = []
         self.next_id = 100
 
     def add(self, issue_id, title="Do a thing", body="", labels=("factory",), open=True, priority=None):
@@ -73,8 +74,9 @@ class FakeTracker(Tracker):
 
     can_close = True
 
-    def close_issue(self, issue_id):
+    def close_issue(self, issue_id, completed=False):
         self.issues[str(issue_id)].open = False
+        self.closed.append((str(issue_id), "completed" if completed else "not_planned"))
 
     def remove_label(self, issue_id, label):
         if label in self.issues[str(issue_id)].labels:

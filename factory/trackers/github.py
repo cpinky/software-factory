@@ -142,8 +142,8 @@ class GitHubTracker(Tracker):
 
     can_close = True
 
-    def close_issue(self, issue_id: str) -> None:
-        self.api.call("PATCH", f"/issues/{issue_id}", {"state": "closed", "state_reason": "not_planned"})
+    def close_issue(self, issue_id: str, completed: bool = False) -> None:
+        self.api.call("PATCH", f"/issues/{issue_id}", {"state": "closed", "state_reason": "completed" if completed else "not_planned"})
 
     def create_issue(self, title: str, body: str, labels: list[str], parent_id: str | None = None) -> Issue:
         raw, _ = self.api.call("POST", "/issues", {"title": title, "body": body, "labels": labels})

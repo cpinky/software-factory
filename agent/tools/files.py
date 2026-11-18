@@ -2,7 +2,7 @@ from pathlib import Path
 
 from strands import tool
 
-from .. import workspace
+from .. import steer, workspace
 
 
 def _resolve(path: str, reading: bool = False) -> Path:
@@ -13,7 +13,12 @@ def _resolve(path: str, reading: bool = False) -> Path:
     if resolved == root or root in resolved.parents:
         return resolved
     related = workspace.related_root().resolve()
-    if reading and (resolved == related or related in resolved.parents):
+    if related in resolved.parents:
+        name = resolved.relative_to(related).parts[0]
+        inside_git = ".git" in resolved.relative_to(related).parts
+        if reading or (name in workspace.writable_related and resolved != related / name and not inside_git):
+            return resolved
+    elif reading and resolved == related:
         return resolved
     raise ValueError(f"path escapes the repo root: {path}" + (
         " (related repositories are read-only)" if related in resolved.parents else ""))
@@ -32,7 +37,7 @@ def read_file(path: str) -> str:
         return f"error: {path} does not exist"
     if p.is_dir():
         return f"error: {path} is a directory, use list_dir instead"
-    return p.read_text(errors="replace")
+    return steer.attach(p.read_text(errors="replace"))
 
 
 @tool
@@ -47,7 +52,7 @@ def write_file(path: str, content: str) -> str:
     p = _resolve(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content)
-    return f"wrote {len(content)} chars to {path}"
+    return steer.attach(f"wrote {len(content)} chars to {path}")
 
 
 @tool

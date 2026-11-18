@@ -155,3 +155,56 @@ def test_queued_events_are_processed_and_failures_are_reported_for_retry(project
     result = handlers.events({"Records": [good, bad]}, None)
     assert result == {"batchItemFailures": [{"itemIdentifier": "b"}]}
     assert store.get_item("demo", "3")["status"] == store.CLAIMED     # synced, then dispatched in the same invocation
+
+
+def test_jira_lists_a_backlog_and_closes_through_the_workflow(monkeypatch):
+    seen = []
+    transitions = [{"id": "11", "name": "Start", "to": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}}},
+                   {"id": "31", "name": "Done", "to": {"name": "Done", "statusCategory": {"key": "done"}}},
+                   {"id": "41", "name": "Won't do", "to": {"name": "Won't Do", "statusCategory": {"key": "done"}}}]
+
+    def fake(method, url, headers=None, body=None, timeout=20):
+        seen.append((method, url.rsplit("/rest/api/3", 1)[-1], body))
+        if url.endswith("/transitions") and method == "GET":
+            return {"transitions": transitions}, {}
+        return {"issues": [{"key": "ENG-9", "fields": {"summary": "Later", "labels": [], "status": {"statusCategory": {"key": "new"}}}}]}, {}
+
+    monkeypatch.setattr(http, "request", fake)
+    tracker = jira.JiraTracker({"tracker": {"base_url": "https://acme.atlassian.net", "project_key": "ENG"}}, {"email": "b", "token": "x"})
+    assert [i.id for i in tracker.list_backlog("factory")] == ["ENG-9"]
+    assert 'labels is EMPTY OR labels != "factory"' in seen[0][2]["jql"] and "statusCategory != Done" in seen[0][2]["jql"]
+    tracker.close_issue("ENG-9")
+    assert seen[-1] == ("POST", "/issue/ENG-9/transitions", {"transition": {"id": "41"}})       # dropped: "Won't do"
+    tracker.close_issue("ENG-9", completed=True)
+    assert seen[-1][2] == {"transition": {"id": "31"}}                                           # merged: "Done"
+    transitions[:] = transitions[:1]
+    with pytest.raises(RuntimeError, match="no transition to a done status"):
+        tracker.close_issue("ENG-9")
+
+
+def test_linear_lists_a_backlog_and_closes_by_moving_state(monkeypatch):
+    sent = []
+
+    def node(n, labels):
+        return {"id": f"uuid-{n}", "identifier": f"ENG-{n}", "title": f"T{n}", "state": {"type": "unstarted"},
+                "labels": {"nodes": [{"name": x} for x in labels]}}
+
+    def fake(method, url, headers=None, body=None, timeout=20):
+        query, variables = body["query"], body["variables"]
+        sent.append((query, variables))
+        if "workflowStates" in query:
+            kind = variables["type"]
+            return {"data": {"workflowStates": {"nodes": [{"id": f"{kind}-b", "position": 5}, {"id": f"{kind}-a", "position": 1}]}}}, {}
+        if "issueUpdate" in query:
+            return {"data": {"issueUpdate": {"success": True}}}, {}
+        if "issue(id" in query:
+            return {"data": {"issue": node(2, [])}}, {}
+        return {"data": {"issues": {"nodes": [node(1, ["factory"]), node(2, []), node(3, ["bug"])], "pageInfo": {"hasNextPage": False}}}}, {}
+
+    monkeypatch.setattr(http, "request", fake)
+    tracker = linear.LinearTracker({"tracker": {"type": "linear", "team_key": "ENG"}}, {"token": "t"})
+    assert [i.id for i in tracker.list_backlog("factory")] == ["ENG-2", "ENG-3"]
+    tracker.close_issue("ENG-2")
+    assert sent[-1][1] == {"id": "uuid-2", "i": {"stateId": "canceled-a"}}
+    tracker.close_issue("ENG-2", completed=True)
+    assert sent[-1][1]["i"] == {"stateId": "completed-a"}

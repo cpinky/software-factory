@@ -49,9 +49,9 @@ class Tracker:
     def create_issue(self, title: str, body: str, labels: list[str], parent_id: str | None = None) -> Issue:
         raise NotImplementedError
 
-    def close_issue(self, issue_id: str) -> None:
-        """Close the issue as not wanted ("won't do"). Optional - trackers that
-        can do it set `can_close`."""
+    def close_issue(self, issue_id: str, completed: bool = False) -> None:
+        """Close the issue: as done when `completed`, otherwise as not wanted
+        ("won't do"). Optional - trackers that can do it set `can_close`."""
         raise NotImplementedError(f"Closing issues isn't supported for {self.kind or 'this tracker'}; close it there.")
 
     can_close = False

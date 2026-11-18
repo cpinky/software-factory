@@ -1424,7 +1424,7 @@
     toggle.setAttribute("aria-expanded", String(!collapsed));
     toggle.setAttribute("aria-label", label);
     toggle.title = `${label} (⌘B)`;
-    $("#settings-btn").title = collapsed ? "App settings (⌘,)" : "";
+    $("#settings-btn").title = collapsed ? "Settings (⌘,)" : "";
     if (remember) api().save_ui_pref("sidebar", collapsed ? "collapsed" : "open").catch(() => { /* not critical */ });
   }
 

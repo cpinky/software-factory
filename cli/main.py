@@ -1,4 +1,4 @@
-"""CLI client for the AWS Startup Factory sandbox.
+"""CLI client for the AWS Software Factory sandbox.
 
     cloudagent start mytask --repo https://github.com/org/repo --task "..." --arn <agentRuntimeArn>
     cloudagent followup mytask "also add a test for the edge case"

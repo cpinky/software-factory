@@ -26,6 +26,7 @@ the item), the run stops and publishes nothing.
 """
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -35,11 +36,11 @@ import traceback
 
 import boto3
 
-from factory import board, config, metrics, planner, secrets, store, trackers
+from factory import board, config, metrics, planner, secrets, store, sync, trackers
 from factory.config import project_setting
 from factory.trackers.github import GitHub, repo_from_url
 
-from . import checks, context, review, workspace
+from . import checks, context, review, steer, workspace
 from .coding_agent import build_agent
 from .events import client_events
 from .tools import factory as factory_tools
@@ -52,8 +53,12 @@ from .tools.shell import shell
 busy = False
 repo_ready = False
 
+LIVE_SECONDS = 10          # how often a working agent's recent steps are saved for the desktop app
+LIVE_ENTRIES = 80
+MAX_SCREENSHOTS = 12
+
 CODING_PROMPT = """\
-You are an AWS Startup Factory worker: an autonomous coding agent resolving one \
+You are an AWS Software Factory worker: an autonomous coding agent resolving one \
 issue from a team's backlog, unattended, inside an isolated cloud sandbox with \
 a checkout of the repo on a fresh working branch. Nobody is watching live; \
 your work is judged by the checks, a reviewer, and then the humans who read \
@@ -82,7 +87,7 @@ How you work:
 """
 
 PLANNING_PROMPT = """\
-You are an AWS Startup Factory planner: a staff engineer breaking a Product \
+You are an AWS Software Factory planner: a staff engineer breaking a Product \
 Requirements Document into tasks that other autonomous coding agents will \
 each implement as one pull request. You have a checkout of the repo; read it \
 (get_code_context, read_file, list_dir, shell for git log / grep) so the plan \
@@ -135,6 +140,9 @@ class Run:
         self.tokens = {"input_tokens": 0, "output_tokens": 0}
         self.transcript: list[dict] = []
         self.artifacts: dict[str, str] = {}
+        self.screenshots: list[tuple[dict, bytes]] = []      # the last few pages the agent looked at
+        self.related = ""
+        self.linked: list[dict] = []          # related repos this run may change
         self.lost = threading.Event()
         self._stop = threading.Event()
         self.started = time.time()
@@ -162,6 +170,46 @@ class Run:
         if self.lost.is_set():
             raise LostLock()
 
+    # ---- watching and steering ---------------------------------------------
+
+    def live(self) -> None:
+        """Save the agent's most recent steps every few seconds so the desktop
+        app can show what it is doing right now."""
+        if not config.BUCKET_NAME:
+            return
+        s3, last = boto3.client("s3", region_name=config.REGION), None
+        key = f"runs/{self.pid}/{self.item_id}/attempt-{self.fence}/live.json"
+        while not self._stop.wait(LIVE_SECONDS):
+            try:
+                body = json.dumps({"at": time.time(), "tokens": sum(self.tokens.values()), "steps": self.recent_steps()}, default=str)
+                if body != last:
+                    s3.put_object(Bucket=config.BUCKET_NAME, Key=key, Body=body.encode(), ContentType="application/json")
+                    last = body
+            except Exception as exc:  # noqa: BLE001 - the run matters more than the view of it
+                print(f"[factory] live view not saved: {exc}")
+
+    def recent_steps(self) -> list[dict]:
+        steps = []
+        for entry in list(self.transcript[-LIVE_ENTRIES:]):
+            kind = entry.get("type")
+            if kind == "text":
+                steps.append({"type": "text", "text": entry.get("text", "")[-1500:]})
+            elif kind == "tool_call":
+                steps.append({"type": "tool", "name": entry.get("name"), "input": json.dumps(entry.get("input") or {}, default=str)[:400]})
+            elif kind == "tool_result":
+                steps.append({"type": "result", "ok": entry.get("status") != "error", "output": str(entry.get("output") or "")[:500]})
+            elif kind == "status":
+                steps.append({"type": "status", "kind": entry.get("kind"), "text": entry.get("message", "")[:300], "at": entry.get("at")})
+            elif kind == "preview":
+                steps.append({"type": "screenshot", "name": entry.get("name"), "text": entry.get("url", "")})
+        return steps
+
+    def steered(self, notes: list[str], seen: str) -> None:
+        """A note from the person reached the agent: put that on the record."""
+        for text in notes:
+            self.note("steered", f"the agent received your note: {text[:300]}")
+        store.update_locked(self.pid, self.item_id, self.owner, self.fence, steer_seen=seen)
+
     def save(self, status: str | None = None, release: bool = False, **attrs) -> None:
         """Write to our item; raises LostLock if it isn't ours any more."""
         self.check_lock()
@@ -181,6 +229,12 @@ class Run:
         except Exception as exc:  # noqa: BLE001 - the audit trail is not worth failing the run for
             print(f"[factory] event not recorded: {exc}")
 
+    def instructions(self) -> str:
+        """The team's standing instructions for this project, for every prompt."""
+        text = str(self.project.get("instructions") or "").strip()
+        return (f"The team's standing instructions for work in this project. Follow them unless the issue says otherwise:\n"
+                f"<project-instructions>\n{text[:8000]}\n</project-instructions>") if text else ""
+
     # ---- talking to the model ----------------------------------------------
 
     def spend(self, usage: dict) -> None:
@@ -189,9 +243,20 @@ class Run:
         if sum(self.tokens.values()) > self.setting("max_tokens"):
             raise GaveUp(f"the task used more than its budget of {self.setting('max_tokens'):,} tokens")
 
-    async def ask(self, agent, prompt: str) -> str:
+    async def ask(self, agent, prompt: str, steerable: bool = False) -> str:
         """One agent turn. Returns the text of its final message. Stops early
-        if the lock is lost or the token budget runs out."""
+        if the lock is lost or the token budget runs out. With `steerable`, a
+        note from the person that arrived too late for a tool call to carry
+        it gets a follow-up turn."""
+        answer = await self._ask(agent, prompt)
+        for _ in range(3):
+            notes = steer.pending(force=True) if steerable else []
+            if not notes:
+                break
+            answer = await self._ask(agent, steer.wrap(notes) + "\n\nAct on it now, commit, and finish with an updated summary.")
+        return answer
+
+    async def _ask(self, agent, prompt: str) -> str:
         self.transcript.append({"type": "prompt", "text": prompt, "at": time.time()})
         usage = {"input_tokens": 0, "output_tokens": 0}
         final: list[str] = []
@@ -209,7 +274,11 @@ class Run:
                     elif kind == "tool_call":
                         final = []  # text before a tool call is thinking aloud, not the answer
                     if kind == "preview":
+                        image = client_event.get("image")
                         client_event = {k: v for k, v in client_event.items() if k != "image"}
+                        if image:
+                            client_event["name"] = f"screenshot-{sum(1 for e in self.transcript if e.get('type') == 'preview') + 1:02d}.jpg"
+                            self.screenshots = (self.screenshots + [(client_event, base64.b64decode(image))])[-MAX_SCREENSHOTS:]
                     self.transcript.append(client_event)
                 if sum(usage.values()) + sum(self.tokens.values()) > self.setting("max_tokens"):
                     break
@@ -233,6 +302,10 @@ class Run:
             s3 = boto3.client("s3", region_name=config.REGION)
             for name, content in self.artifacts.items():
                 s3.put_object(Bucket=config.BUCKET_NAME, Key=f"{prefix}/{name}", Body=content.encode())
+            for info, image in self.screenshots:
+                s3.put_object(Bucket=config.BUCKET_NAME, Key=f"{prefix}/{info['name']}", Body=image, ContentType="image/jpeg",
+                              Metadata={"page": str(info.get("url") or "")[:200].encode("ascii", "replace").decode(),
+                                        "size": f"{info.get('width', '')}x{info.get('height', '')}"})
             store.add_event(self.pid, self.item_id, "artifacts", f"s3://{config.BUCKET_NAME}/{prefix}/",
                             files=sorted(self.artifacts))
         except Exception as exc:  # noqa: BLE001
@@ -265,8 +338,13 @@ def _task_prompt(run: Run, pack: str, check_list: list, source: str, baseline: s
         parts.append("No checks could be detected for this repo. Verify your change some other way and say how.")
     if setup_problems:
         parts.append(f"Dependency setup reported problems; you may need to install things yourself:\n{setup_problems}")
-    if getattr(run, "related", ""):
+    if run.related:
         parts.append(run.related)
+    if run.instructions():
+        parts.append(run.instructions())
+    waiting = steer.pending(force=True)
+    if waiting:
+        parts.append(steer.wrap(waiting))
     parts.append(f"Here is the code context gathered for this issue:\n\n{pack}")
     return "\n\n".join(parts)
 
@@ -304,7 +382,8 @@ async def _implement(run: Run) -> None:
         start_preview_server, screenshot_preview, stop_preview_server,
     ])
     run.phase("coding", "agent is working the issue")
-    summary = await run.ask(agent, _task_prompt(run, pack.markdown, check_list, source, baseline, "\n\n".join(setup_problems)))
+    summary = await run.ask(agent, _task_prompt(run, pack.markdown, check_list, source, baseline, "\n\n".join(setup_problems)),
+                            steerable=True)
 
     fix_rounds = review_rounds = 0
     results: list[checks.CheckResult] = []
@@ -313,6 +392,10 @@ async def _implement(run: Run) -> None:
         run.phase("verifying", "running compiler, linter and tests")
         fork = workspace.git("merge-base", f"origin/{workspace.base_branch}", "HEAD")
         if not workspace.git("log", "--oneline", f"{fork}..HEAD") and not _uncommitted():
+            elsewhere = [r["name"] for r in run.linked if workspace.related_state(r)["commits"]]
+            if elsewhere:
+                raise GaveUp(f"the agent only changed {', '.join(elsewhere)}, not this repository. Work that belongs entirely "
+                             "to another repository should be an issue in that repository's own project", summary)
             raise GaveUp("the agent made no changes", summary)
         results = await asyncio.to_thread(checks.run_all, check_list, root, timeout)
         report = checks.failure_report(results, baseline)
@@ -320,6 +403,12 @@ async def _implement(run: Run) -> None:
         if dirty:
             report += ("\n\n" if report else "") + (
                 "## uncommitted changes\nCommit what belongs in the change and delete (or .gitignore) what doesn't:\n" + dirty[:3000])
+        for repo in run.linked:
+            left = workspace.related_state(repo)["dirty"]
+            if left:
+                dirty = dirty or left
+                report += ("\n\n" if report else "") + (
+                    f"## uncommitted changes in {repo['path']}\nCommit them inside that repository (or undo them):\n" + left[:2000])
         failing = [r.name for r in checks.blocking_failures(results, baseline)] + (["uncommitted changes"] if dirty else [])
         run.keep("checks.json", json.dumps([{**r.summary(), "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]} for r in results]))
         run.note("checks", "all checks passed" if not failing else f"failing: {', '.join(failing)}",
@@ -334,14 +423,15 @@ async def _implement(run: Run) -> None:
             summary = await run.ask(agent, (
                 f"The factory ran the checks on your work and it can't leave the sandbox yet "
                 f"(fix round {fix_rounds} of {run.setting('max_fix_iterations')}). Here is the output of everything "
-                f"that failed. Find the root cause, fix it, commit, and confirm with run_checks.\n\n{report}"))
+                f"that failed. Find the root cause, fix it, commit, and confirm with run_checks.\n\n{report}"), steerable=True)
             continue
 
         if run.setting("review") and review_rounds < run.setting("max_review_rounds"):
             review_rounds += 1
             run.phase("reviewing", "independent review of the diff")
             diff = workspace.git("diff", fork, "HEAD")
-            verdict, usage = await review.review(run.model_id, item.get("title") or "", item.get("body") or "", diff)
+            verdict, usage = await review.review(run.model_id, item.get("title") or "",
+                                                 "\n\n".join(filter(None, [item.get("body") or "", run.instructions()])), diff)
             run.spend(usage)
             run.note("review", f"{verdict['verdict']}: {verdict['summary']}", findings=verdict["findings"][:20])
             if verdict["verdict"] == "request_changes":
@@ -349,7 +439,7 @@ async def _implement(run: Run) -> None:
                 summary = await run.ask(agent, (
                     "A reviewer read your diff and found problems that must be fixed before the pull request is "
                     "opened. Address each one (or, if one is mistaken, say why in your reply), commit, and confirm "
-                    f"with run_checks.\n\n{review.findings_report(verdict)}"))
+                    f"with run_checks.\n\n{review.findings_report(verdict)}"), steerable=True)
                 continue
         break
 
@@ -382,26 +472,46 @@ async def _publish(run: Run, description: str, results: list, baseline: set[str]
         notes = review.findings_report(verdict, blocking_only=False)
         body.append(f"**Automated review:** {verdict['verdict'].replace('_', ' ')} - {verdict['summary']}"
                     + (f"\n\n{notes}" if notes else ""))
-    body.append("\n_Opened by AWS Startup Factory. Request changes on this pull request, or comment "
+    body.append("\n_Opened by AWS Software Factory. Request changes on this pull request, or comment "
                 "`/factory fix <what to change>`, and an agent will rework it._")
 
     await asyncio.to_thread(workspace.push, project["repo_url"], branch)
     title = f"{(item.get('title') or 'Factory change').strip()[:200]} ({tracker.ref(run.item_id)})"
+    # Related repositories the agent changed: push each branch now; their pull requests are opened
+    # with the main one (here, or by a person approving at the review gate).
+    linked = []
+    for repo in run.linked:
+        state = await asyncio.to_thread(workspace.related_state, repo)
+        if not state["commits"]:
+            continue
+        await asyncio.to_thread(workspace.push_related, repo, branch)
+        run.keep(f"diff-{repo['name']}.patch", state["diff"])
+        linked.append({"repo": repo_from_url(repo["url"]), "branch": branch, "base": repo["base"] or "main", "title": title[:250],
+                       "body": (f"{description.strip()}\n\n---\nPart of {tracker.ref(run.item_id)} in {repo_from_url(project['repo_url'])}"
+                                f"{': ' + item['url'] if item.get('url') else ''}. It goes with a pull request there; merge them together.\n\n"
+                                f"The factory ran {repo_from_url(project['repo_url'])}'s checks, not this repository's. Read this "
+                                "repository's own CI before merging.\n\n_Opened by AWS Software Factory._")[:60000]})
+    if linked:
+        run.note("linked", f"also changed {', '.join(l['repo'] for l in linked)}; branch `{branch}` pushed there")
     if run.setting("approve_before_pr") and not item.get("pr_number"):
         # The review gate: the branch is on GitHub so the work is safe, but a person reads the
         # diff and opens the pull request (sync.open_pending_pr) - or sends it back for changes.
         run.note("ready", f"changes pushed to `{branch}`; waiting for a person to approve the pull request")
         run.save(status=store.IN_REVIEW, release=True, phase="awaiting approval", branch=branch, rework=None,
-                 pending_pr={"title": title, "body": "\n".join(body)[:60000], "base": workspace.base_branch},
+                 pending_pr={"title": title, "body": "\n".join(body)[:60000], "base": workspace.base_branch, "linked": linked},
                  tokens=run.tokens, seconds=int(time.time() - run.started))
         metrics.emit("ApprovalsRequested", project=run.pid)
         board.reflect(project, run.item_id, board.IN_REVIEW, tracker=tracker, comment=(
             f"An agent finished this and its checks passed. The changes are on the `{branch}` branch, waiting "
-            "for someone to review the diff and open the pull request in AWS Startup Factory."))
+            "for someone to review the diff and open the pull request in AWS Software Factory."))
         return
+    opened = await asyncio.to_thread(sync.open_linked, project, linked)
     github = GitHub(repo_from_url(project["repo_url"]), secrets.github_token(project))
-    pr = await asyncio.to_thread(github.open_pull_request, title, "\n".join(body), branch, workspace.base_branch)
+    pr = await asyncio.to_thread(github.open_pull_request, title, "\n".join(body) + sync.linked_note(opened), branch, workspace.base_branch)
     store.link_pr(run.pid, pr["number"], run.item_id)
+    if opened:
+        run.note("linked", "linked pull requests: " + ", ".join(l["url"] or f"{l['repo']} (not opened: {l['error']})" for l in opened))
+        run.save(linked_prs=opened)
 
     run.note("published", f"pull request {'updated' if rework else 'opened'}: {pr['html_url']}", pr_url=pr["html_url"])
     run.save(status=store.IN_REVIEW, release=True, phase="in review", pr_url=pr["html_url"], pr_number=pr["number"],
@@ -429,7 +539,8 @@ async def _plan(run: Run) -> None:
             f"Break this PRD into tasks (at most {factory_tools.plan_limit}).\n\n<prd id=\"{run.item_id}\">\n"
             f"{item.get('title') or ''}\n\n{item.get('body') or ''}\n</prd>\n\n"
             + (f"{run.related}\n\nTasks can only change THIS repository; if the PRD needs work in a related one, "
-               "say so in the task that depends on it.\n\n" if getattr(run, "related", "") else "")
+               "say so in the task that depends on it.\n\n" if run.related else "")
+            + (f"{run.instructions()}\n\n" if run.instructions() else "")
             + f"Here is the code context gathered for it:\n\n{pack.markdown}"))
         for _ in range(2):
             if factory_tools.submitted_plan is not None:
@@ -484,6 +595,8 @@ async def run(payload: dict) -> None:
     task = Run(payload)
     beat = threading.Thread(target=task.heartbeat, daemon=True)
     beat.start()
+    threading.Thread(target=task.live, daemon=True).start()
+    steer.start(task.pid, task.item_id, payload["item"].get("steer_seen") or "", task.steered)
     try:
         task.phase("setup", "cloning the repo and installing dependencies")
         os.environ["REPO_URL"] = task.project["repo_url"]
@@ -494,7 +607,8 @@ async def run(payload: dict) -> None:
             f"factory/{_slug(task.item_id, 20)}-{_slug(task.item.get('title') or '')}-a{task.fence}",
             rework.get("branch") or task.item.get("branch") if rework else None, False)
         repo_ready = True
-        related = await asyncio.to_thread(workspace.clone_related, task.project.get("related_repos"))
+        related = await asyncio.to_thread(workspace.clone_related, task.project.get("related_repos"), workspace.current_branch())
+        task.linked = [r for r in related if r["ok"] and r.get("writable")]
         task.related = await asyncio.to_thread(workspace.related_overview, related)
         if related:
             missing = [f"{r['name']} ({r['error']})" for r in related if not r["ok"]]
@@ -514,11 +628,16 @@ async def run(payload: dict) -> None:
         _fail(task, f"{type(exc).__name__}: {exc}", retryable=True)
     finally:
         task._stop.set()
+        steer.stop()
         if repo_ready and "diff.patch" not in task.artifacts:
             # Unpublished work isn't thrown away: keep it as a patch with the run's artifacts.
             fork = workspace.git("merge-base", f"origin/{workspace.base_branch}", "HEAD")
             task.keep("diff.patch", workspace.git("diff", fork) if fork else "")
         task.upload_artifacts()
+        try:
+            store.add_usage(task.pid, task.tokens["input_tokens"], task.tokens["output_tokens"])
+        except Exception as exc:  # noqa: BLE001
+            print(f"[factory] usage not recorded: {exc}")
         try:
             if task.slot is not None:
                 store.release_slot(task.pid, task.slot, task.owner)

@@ -16,6 +16,8 @@ import os
 import re
 import threading
 import time
+from decimal import Decimal
+from urllib.parse import quote
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -44,7 +46,11 @@ _REPO_NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _LIMITS = {
     "max_agents": (1, 20), "max_attempts": (1, 10), "max_fix_iterations": (0, 20), "max_review_rounds": (0, 10),
     "max_rework_rounds": (0, 10), "max_tokens": (100_000, 50_000_000),
+    "monthly_token_budget": (0, 10_000_000_000),
 }
+MAX_INSTRUCTIONS = 8000
+MAX_IMAGE_BYTES = 4_000_000
+REVIEW_FILES = 300          # GitHub lists at most this many files of a pull request
 
 
 def _ts(iso: str | None) -> float | None:
@@ -132,6 +138,9 @@ class FactoryApi:
             "tracker_type": tracker.get("type", "github"), "last_synced": project.get("last_synced"),
             "model_id": project.get("model_id") or "", "checks": project.get("checks") or [],
             "setup": project.get("setup") or [], "related_repos": project.get("related_repos") or [],
+            "instructions": project.get("instructions") or "",
+            "has_backlog": tracker.get("type", "github") in ("github", "jira", "linear"),   # trackers that can list and close
+            "price_in": float(project.get("price_in") or 0), "price_out": float(project.get("price_out") or 0),
             **{key: project_setting(project, key) for key in (
                 "base_branch", "trigger_label", "prd_label", "auto_approve_plans", "review", "approve_before_pr",
                 "resolve_conflicts", "paused", *_LIMITS)},
@@ -139,7 +148,34 @@ class FactoryApi:
         if items is not None:
             view["counts"] = {status: sum(1 for i in items if i["status"] == status) for status in store.ALL_STATUSES}
             view["busy"] = store.busy_slots(project["id"])
+            view["usage"] = store.get_usage(project["id"])
+            spent = view["usage"]["input_tokens"] + view["usage"]["output_tokens"]
+            view["over_budget"] = bool(view["monthly_token_budget"]) and spent >= view["monthly_token_budget"]
         return view
+
+    @staticmethod
+    def _needs(project_id: str, items: list[dict]) -> list[dict]:
+        """What in a project is waiting for a person, most recent first."""
+        known, needs = {i["item_id"] for i in items}, []
+
+        def add(item, kind, text):
+            needs.append({"project": project_id, "item_id": item["item_id"], "title": item.get("title") or "", "kind": kind,
+                          "text": text, "pr_number": item.get("pr_number"), "at": _ts(item.get("updated_at"))})
+        for item in items:
+            status = item["status"]
+            if status == store.FAILED:
+                add(item, "failed", (item.get("error") or "Failed and needs a person")[:160])
+            elif status == store.PLANNED:
+                waiting = [i for i in (item.get("plan_issues") or {}).values() if str(i) not in known]
+                if waiting:
+                    add(item, "plan", f"Approve the plan: {len(waiting)} sub-task{'s' if len(waiting) != 1 else ''} waiting")
+            elif status == store.IN_REVIEW and item.get("pending_pr") and not item.get("pr_number"):
+                add(item, "approve", "Review the diff and open the pull request")
+            elif status == store.IN_REVIEW and item.get("conflicted"):
+                add(item, "conflict", f"Pull request #{item.get('pr_number')} has a merge conflict the agents couldn't resolve")
+            elif status == store.IN_REVIEW and item.get("pr_number"):
+                add(item, "review", f"Review and merge pull request #{item['pr_number']}")
+        return needs
 
     @staticmethod
     def _item_view(item: dict, by_id: dict | None = None, full: bool = False) -> dict:
@@ -150,6 +186,12 @@ class FactoryApi:
         # Finished by an agent, branch pushed, waiting for a person to open the pull request.
         view["awaiting_approval"] = bool(item.get("pending_pr")) and item["status"] == store.IN_REVIEW and not item.get("pr_number")
         view["conflicted"] = bool(item.get("conflicted")) and item["status"] not in (store.DONE, store.CANCELLED)
+        # Someone chose "Merge all": it merges as soon as it can, after an agent resolves any conflict.
+        view["automerge"] = bool(item.get("automerge")) and item["status"] not in (store.DONE, store.CANCELLED)
+        # Pull requests in related repositories that go with this one (or will, once it is approved).
+        view["linked_prs"] = item.get("linked_prs") or [
+            {"repo": l.get("repo"), "branch": l.get("branch"), "number": None, "url": "", "error": ""}
+            for l in (item.get("pending_pr") or {}).get("linked") or []]
         view["attempts"] = view["attempts"] or 0
         view["deps"] = view["deps"] or []
         view["error"] = (item.get("error") or "")[: None if full else 240]
@@ -170,17 +212,19 @@ class FactoryApi:
             with self._factory_lock:
                 outputs = self._factory()
                 paused = bool(store.get_settings().get("paused"))
-                projects, working = [], []
+                projects, working, needs = [], [], []
                 for project in store.list_projects():
                     items = store.list_items(project["id"])
                     projects.append(self._project_view(project, items))
+                    needs += self._needs(project["id"], items)
                     working += [{"project": project["id"], **self._item_view(i)} for i in items if i["status"] in store.ACTIVE]
         except (RuntimeError, ClientError, BotoCoreError) as exc:
-            return {"connected": False, "error": _aws_message(exc), "projects": [], "working": []}
+            return {"connected": False, "error": _aws_message(exc), "projects": [], "working": [], "needs": []}
         region, stack = self._factory_config()
         return {
             "connected": True, "paused": paused, "projects": sorted(projects, key=lambda p: p["id"]),
             "working": sorted(working, key=lambda i: i.get("claimed_at") or 0),
+            "needs": sorted(needs, key=lambda n: n["at"] or 0, reverse=True),
             "webhook_base": outputs.get("WebhookUrl", ""), "dashboard_url": outputs.get("DashboardUrl", ""),
             "region": region, "stack": stack, "defaults": {k: DEFAULTS[k] for k in ("base_branch", "trigger_label", *_LIMITS)},
         }
@@ -218,6 +262,12 @@ class FactoryApi:
                                for d in view["deps"]]
         view["plan_detail"] = [{"item_id": d, "title": by_id.get(d, {}).get("title"), "status": by_id.get(d, {}).get("status")}
                                for d in view["plan_issues"]]
+        # The plan as the planner wrote it, each task with the issue it became, in an order that respects dependencies.
+        issues = item.get("plan_issues") or {}
+        view["plan"] = [{"key": t.get("key"), "title": t.get("title") or "", "size": t.get("size") or "",
+                         "depends_on": [d for d in t.get("depends_on") or [] if d in issues or any(x.get("key") == d for x in item.get("plan") or [])],
+                         "issue_id": issues.get(t.get("key")), "status": by_id.get(str(issues.get(t.get("key"))), {}).get("status")}
+                        for t in item.get("plan") or []]
         view["events"] = [self._event_view(e) for e in store.list_events(project_id, item_id)]
         view["artifacts"] = self._artifacts(project_id, item_id)
         return view
@@ -233,9 +283,10 @@ class FactoryApi:
         found = []
         for obj in listing.get("Contents", []):
             attempt, _, name = obj["Key"][len(prefix):].partition("/")
-            if name:
+            if name and name != "live.json":
                 found.append({"key": obj["Key"], "name": name, "attempt": attempt.replace("attempt-", ""),
-                              "size": obj["Size"], "modified": obj["LastModified"].timestamp()})
+                              "size": obj["Size"], "modified": obj["LastModified"].timestamp(),
+                              "image": name.endswith((".jpg", ".png"))})
         return sorted(found, key=lambda a: (a["attempt"], a["name"]))
 
     def factory_artifact(self, project_id: str, item_id: str, key: str) -> dict:
@@ -254,6 +305,182 @@ class FactoryApi:
             except ValueError:
                 pass
         return {"name": key.rsplit("/", 1)[-1], "text": text, "truncated": truncated, "size": total}
+
+    def factory_screenshot(self, project_id: str, item_id: str, key: str) -> dict:
+        """One screenshot the agent took of the running app, as a data URL."""
+        self._factory()
+        if not key.startswith(f"runs/{project_id}/{item_id}/") or ".." in key or not key.endswith((".jpg", ".png")):
+            raise ValueError("That isn't a screenshot of this item.")
+        response = boto3.client("s3", region_name=config.REGION).get_object(Bucket=config.BUCKET_NAME, Key=key)
+        if response["ContentLength"] > MAX_IMAGE_BYTES:
+            raise ValueError("That screenshot is too large to show.")
+        kind = "png" if key.endswith(".png") else "jpeg"
+        meta = response.get("Metadata") or {}
+        return {"data": f"data:image/{kind};base64,{base64.b64encode(response['Body'].read()).decode()}",
+                "page": meta.get("page", ""), "size": meta.get("size", "")}
+
+    def factory_live(self, project_id: str, item_id: str) -> dict:
+        """What the agent working an item has done in the last minutes."""
+        self._factory()
+        item = store.get_item(project_id, item_id)
+        if not item or item["status"] not in store.ACTIVE or not config.BUCKET_NAME:
+            return {"steps": [], "at": None}
+        key = f"runs/{project_id}/{item_id}/attempt-{item.get('fence')}/live.json"
+        try:
+            body = boto3.client("s3", region_name=config.REGION).get_object(Bucket=config.BUCKET_NAME, Key=key)["Body"].read()
+            live = json.loads(body)
+        except (ClientError, BotoCoreError, ValueError):   # nothing saved yet: the sandbox is still starting
+            return {"steps": [], "at": None}
+        return {"steps": live.get("steps") or [], "at": live.get("at"), "tokens": live.get("tokens") or 0}
+
+    # ---- reviewing and merging ----------------------------------------------
+
+    @staticmethod
+    def _diff_text(files: list[dict]) -> str:
+        """GitHub's per-file patches, joined back into one unified diff."""
+        out = []
+        for f in files:
+            name, old = f.get("filename") or "", f.get("previous_filename") or f.get("filename") or ""
+            out.append(f"diff --git a/{old} b/{name}")
+            status = f.get("status")
+            if status == "added":
+                out.append("new file mode 100644")
+            elif status == "removed":
+                out.append("deleted file mode 100644")
+            elif status == "renamed":
+                out += [f"rename from {old}", f"rename to {name}"]
+            out.append(f["patch"] if f.get("patch") else ("" if status == "renamed" else f"Binary files a/{old} and b/{name} differ"))
+        return "\n".join(out)
+
+    def factory_review(self, project_id: str, item_id: str) -> dict:
+        """Everything needed to review an item's work in the app: the diff as GitHub
+        has it now, whether it merges, and the state of its CI checks."""
+        self._factory()
+        project = self._factory_project(project_id)
+        item = store.get_item(project_id, item_id)
+        if not item:
+            raise KeyError(f"There's no item '{item_id}' in '{project_id}'.")
+        review = {"diff": "", "source": "", "checks": [], "mergeable": None, "merge_state": "", "state": "", "head_sha": "",
+                  "truncated": False, "error": "", "pr_number": item.get("pr_number"), "base": project_setting(project, "base_branch")}
+        try:
+            host, files, sha = sync.code_host(project), None, ""
+            if item.get("pr_number"):
+                pr, _ = host.call("GET", f"/pulls/{int(item['pr_number'])}")
+                files = host.pages(f"/pulls/{int(item['pr_number'])}/files?per_page=100", limit=REVIEW_FILES)
+                sha = (pr.get("head") or {}).get("sha") or ""
+                review.update(mergeable=pr.get("mergeable"), merge_state=pr.get("mergeable_state") or "",
+                              state="merged" if pr.get("merged") else pr.get("state") or "", base=(pr.get("base") or {}).get("ref") or review["base"],
+                              truncated=(pr.get("changed_files") or 0) > len(files), source="pull request")
+            elif item.get("branch"):
+                compared, _ = host.call("GET", f"/compare/{quote(review['base'], safe='')}...{quote(item['branch'], safe='')}")
+                files = compared.get("files") or []
+                sha = ((compared.get("commits") or [{}])[-1]).get("sha") or ""
+                review.update(source="branch", state="branch")
+            if files is not None:
+                review.update(diff=self._diff_text(files), head_sha=sha)
+            if sha:
+                runs, _ = host.call("GET", f"/commits/{sha}/check-runs?per_page=100")
+                review["checks"] = [{"name": r.get("name"), "state": r.get("conclusion") or r.get("status") or "", "url": r.get("html_url") or ""}
+                                    for r in (runs or {}).get("check_runs", [])]
+                combined, _ = host.call("GET", f"/commits/{sha}/status")
+                review["checks"] += [{"name": s.get("context"), "state": s.get("state") or "", "url": s.get("target_url") or ""}
+                                     for s in (combined or {}).get("statuses", [])]
+        except Exception as exc:  # noqa: BLE001 - fall back to the patch the agent's run saved
+            review["error"] = str(exc)[:300]
+        if not review["diff"]:
+            saved = sorted((a for a in self._artifacts(project_id, item_id) if a["name"] == "diff.patch"),
+                           key=lambda a: int(a["attempt"] or 0))
+            if saved:
+                art = self.factory_artifact(project_id, item_id, saved[-1]["key"])
+                review.update(diff=art["text"], truncated=art["truncated"], source="the agent's last run")
+        return review
+
+    @_locked
+    def factory_merge(self, project_id: str, item_id: str, method: str = "squash") -> dict:
+        """Merge an item's pull request and mark the item done."""
+        self._factory()
+        project = self._factory_project(project_id)
+        item = store.get_item(project_id, item_id)
+        if not item or item["status"] != store.IN_REVIEW or not item.get("pr_number"):
+            raise RuntimeError("Only an item with an open pull request can be merged.")
+        if method not in ("squash", "merge", "rebase"):
+            raise ValueError("Merge with squash, merge or rebase.")
+        try:
+            number = sync.merge_pull_request(project, item, method, "from the desktop app")
+        except sync.MergeRefused as exc:
+            raise RuntimeError(str(exc)) from None
+        FactoryApi._factory_backlogs.pop(project_id, None)
+        return {"merged": True, "pr_number": number}
+
+    @_locked
+    def factory_merge_all(self, project_id: str, method: str = "squash") -> dict:
+        """Queue every item in review that has an open pull request to be merged, and
+        make a first pass now. A pull request that conflicts (often because the one
+        before it just merged) goes back to an agent to resolve, then merges once the
+        fix is in review; `factory_merge_queue` and the scheduler keep the queue moving."""
+        self._factory()
+        project = self._factory_project(project_id)
+        if method not in sync.MERGE_METHODS:
+            raise ValueError("Merge with squash, merge or rebase.")
+        queued = 0
+        for item in store.list_items(project_id):
+            if item["status"] != store.IN_REVIEW or not item.get("pr_number") or item.get("automerge"):
+                continue
+            if store.update_unlocked(project_id, item["item_id"], (store.IN_REVIEW,), automerge=method):
+                store.add_event(project_id, item["item_id"], "automerge", "queued to merge as soon as it can (Merge all, desktop app)")
+                queued += 1
+        return {"queued": queued, **self._run_merge_queue(project)}
+
+    @_locked
+    def factory_merge_queue(self, project_id: str) -> dict:
+        """Make another pass over the project's merge queue (see factory_merge_all)."""
+        self._factory()
+        return self._run_merge_queue(self._factory_project(project_id))
+
+    @_locked
+    def factory_stop_merge_all(self, project_id: str) -> int:
+        """Take everything out of the merge queue. Pull requests already merged stay merged;
+        one an agent is resolving a conflict on comes back to review as usual."""
+        self._factory()
+        self._factory_project(project_id)
+        stopped = 0
+        for item in store.list_items(project_id):
+            if item.get("automerge") and store.update_unlocked(project_id, item["item_id"], (item["status"],), removes=("automerge",)):
+                store.add_event(project_id, item["item_id"], "automerge", "taken out of the merge queue (desktop app)")
+                stopped += 1
+        return stopped
+
+    def _run_merge_queue(self, project: dict) -> dict:
+        result = sync.merge_queue(project)
+        if result["merged"]:
+            FactoryApi._factory_backlogs.pop(project["id"], None)
+        return result
+
+    @_locked
+    def factory_tell_agent(self, project_id: str, item_id: str, text: str, remember: bool = False) -> dict:
+        """Say something to whichever agent has, or will have, an item. While one is
+        working (or the item is queued) it is a note the agent picks up mid-run; once
+        the work is in review or failed, it sends the item back for changes."""
+        self._factory()
+        project = self._factory_project(project_id)
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("Say what the agent should do.")
+        item = store.get_item(project_id, item_id)
+        if not item:
+            raise KeyError(f"There's no item '{item_id}' in '{project_id}'.")
+        if item["status"] in (*store.ACTIVE, store.READY):
+            store.add_event(project_id, item_id, "steer", f"note for the agent: {text[:300]}", text=text[:4000])
+            how = "note"
+        elif item["status"] in (store.IN_REVIEW, store.FAILED):
+            self.factory_fix(project_id, item_id, text)
+            how = "rework"
+        else:
+            raise RuntimeError("That item is finished. File a new issue for more work on it.")
+        if remember:
+            rules = (project.get("instructions") or "").rstrip()
+            store.update_project(project_id, instructions=(f"{rules}\n- " if rules else "- ") + " ".join(text.split())[:600])
+        return {"how": how, "remembered": bool(remember)}
 
     @_locked
     def factory_activity(self, project_id: str) -> list[dict]:
@@ -302,7 +529,7 @@ class FactoryApi:
 
         existing = store.get_project(project_id) or {}
         if existing and form.get("new"):
-            raise ValueError(f"A project named '{project_id}' already exists. Pick another name, or edit it in Settings.")
+            raise ValueError(f"A project named '{project_id}' already exists. Pick another name, or edit it in the project's Configuration tab.")
         project = {**existing, "id": project_id, "repo_url": repo, "tracker": tracker,
                    "base_branch": text("base_branch") or DEFAULTS["base_branch"],
                    "trigger_label": text("trigger_label") or DEFAULTS["trigger_label"],
@@ -323,6 +550,16 @@ class FactoryApi:
             if not low <= value <= high:
                 raise ValueError(f"{key.replace('_', ' ')} must be between {low:,} and {high:,}.")
             project[key] = value
+        if "instructions" in form:
+            project["instructions"] = text("instructions")[:MAX_INSTRUCTIONS] or None
+        for key in ("price_in", "price_out"):       # dollars per million tokens, to show cost next to token counts
+            if key in form:
+                try:
+                    project[key] = Decimal(str(form.get(key) or 0)) or None
+                except ArithmeticError:
+                    raise ValueError("Prices are dollars per million tokens, e.g. 3 or 0.25.") from None
+                if project[key] is not None and not 0 < project[key] < 10000:
+                    raise ValueError("Prices are dollars per million tokens, e.g. 3 or 0.25.")
         project["model_id"] = text("model_id") or None
         checks = []
         for line in text("checks").splitlines():
@@ -369,13 +606,19 @@ class FactoryApi:
                 raise ValueError(f"'{text}' isn't a GitHub repository. Use owner/name or https://github.com/owner/name.")
             if url.lower() == main or any(r["url"].lower() == url.lower() for r in out):
                 continue
-            if url not in known:
+            writable = bool(entry.get("writable"))
+            was = next((r for r in before if r.get("url") == url), None)
+            if was is None or (writable and not was.get("writable")):
                 try:
-                    GitHub(repo_from_url(url), secrets.github_token()).call("GET", "")
+                    found, _ = GitHub(repo_from_url(url), secrets.github_token()).call("GET", "")
                 except http.HttpError as exc:
                     raise ValueError(f"The factory's GitHub token can't read {repo_from_url(url)} (HTTP {exc.status}). "
                                      "Give the token access to it, or leave it out.") from None
-            out.append({"url": url, "note": " ".join(str(entry.get("note") or "").split())[:300]})
+                if writable and not ((found or {}).get("permissions") or {}).get("push"):
+                    raise ValueError(f"The factory's GitHub token can read {repo_from_url(url)} but can't push to it, so agents "
+                                     "can't change it. Give the token write access, or leave it read-only.")
+            out.append({"url": url, "note": " ".join(str(entry.get("note") or "").split())[:300],
+                        **({"writable": True} if writable else {})})
         if len(out) > MAX_RELATED_REPOS:
             raise ValueError(f"A project can have at most {MAX_RELATED_REPOS} related repositories.")
         return out
@@ -459,7 +702,11 @@ class FactoryApi:
             return {"supported": True, "error": str(exc)[:300], "issues": []}
         if issues is None:
             return {"supported": False, "issues": []}
-        in_play = {i["item_id"] for i in store.list_items(project_id) if i["status"] not in (store.CANCELLED, store.DONE)}
+        # In play, or merged while the tracker still shows the issue open (the factory's own
+        # close didn't go through). A merged issue someone reopened later is backlog again.
+        in_play = {i["item_id"] for i in store.list_items(project_id)
+                   if i["status"] not in (store.CANCELLED, store.DONE)
+                   or (i["status"] == store.DONE and i.get("merged") and not i.get("issue_closed"))}
         prd_label = project_setting(project, "prd_label")
         backlog = {"supported": True, "issues": [
             {"id": i.id, "title": i.title, "url": i.url, "labels": i.labels, "prd": prd_label in i.labels,
@@ -480,6 +727,10 @@ class FactoryApi:
             store.add_event(project["id"], issue.id, "queued", f"picked up from the tracker: {issue.title}")
         elif before.get("status") == store.CANCELLED:    # cancelled earlier, handed over again
             sync.requeue(project, issue.id, "handed to the agents again")
+        elif before.get("status") == store.DONE:         # finished earlier, reopened for more work
+            if store.update_unlocked(project["id"], issue.id, (store.DONE,), status=store.READY, attempts=0,
+                                     removes=("merged", "issue_closed", "pr_number", "pr_url", "rework_exhausted")):
+                store.add_event(project["id"], issue.id, "queued", "reopened and handed to the agents again")
         store.update_project(project["id"], last_synced=int(time.time()))
 
     @_locked
@@ -590,7 +841,7 @@ class FactoryApi:
         project = self._factory_project(project_id)
         tracker = trackers.for_project(project)
         if not tracker.can_close:
-            raise RuntimeError("Closing issues from here works for GitHub Issues projects. Close this one in its tracker.")
+            raise RuntimeError("This project's tracker can't close issues from here. Close this one in the tracker.")
         item = store.get_item(project_id, issue_id)
         if item and item["status"] in store.ACTIVE:
             raise RuntimeError("An agent is working on that item right now. Pause the project, then close it once it stops.")
@@ -624,16 +875,19 @@ class FactoryApi:
             raise RuntimeError("Only items in review (or failed) can be sent back for changes.")
         if not sync.rework(project, item, "desktop app", feedback):
             raise RuntimeError(f"This pull request has already been reworked {item.get('rework_count', 0)} times, "
-                               "the project's limit. Raise 'rework rounds' in Settings to allow more.")
+                               "the project's limit. Raise 'rework rounds' in the project's Configuration tab to allow more.")
 
     @_locked
-    def factory_approve(self, project_id: str, item_id: str) -> int:
+    def factory_approve(self, project_id: str, item_id: str, only: list | None = None) -> int:
+        """Release a planned PRD's sub-tasks to the agents: all of them, or `only` these issue ids."""
         self._factory()
         project = self._factory_project(project_id)
         item = store.get_item(project_id, item_id)
         if not item or item.get("status") != store.PLANNED:
             raise RuntimeError("That isn't a planned PRD waiting for approval.")
-        return sync.approve_plan(project, item)
+        if only is not None and not only:
+            raise ValueError("Choose at least one sub-task to release.")
+        return sync.approve_plan(project, item, only)
 
     @_locked
     def factory_pause(self, project_id: str | None, paused: bool) -> None:

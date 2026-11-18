@@ -1,4 +1,4 @@
-# AWS Startup Factory
+# AWS Software Factory
 
 A sandboxed cloud coding agent, in the shape of Cursor's background/cloud
 agents: give it a repo and a task, it works unattended inside an isolated
@@ -88,13 +88,18 @@ git clone <this repo> && cd CloudAgent
 ./install.sh
 ```
 
-That installs `~/Applications/AWS Startup Factory.app` and opens it. On first launch a
+That installs `~/Applications/AWS Software Factory.app` and opens it. On first launch a
 setup wizard walks through four steps:
 
 1. **AWS account** - pick a credentials profile from `~/.aws` and a region;
    the app confirms which account that is.
 2. **Requirements** - checks the AWS CLI, Docker (running, with `buildx`) and
-   Bedrock model access, and says how to fix whatever is missing.
+   Bedrock model access, and says how to fix whatever is missing. Here you
+   choose the model agents use: every Claude model from 4.5 on (Fable,
+   Mythos, Opus, Sonnet, Haiku) that Bedrock offers your account in that
+   region, listed live, or any other model id. The check makes a real call to
+   it. To switch models later, run setup again and choose **Update it**; a
+   project can also override the model in its own Configuration tab.
 3. **GitHub** - paste a token; it is checked with GitHub and stored in
    Secrets Manager in your account (`cloudagent/github-token`).
 4. **Deploy** - runs `deploy/deploy.sh` against that account and shows its
@@ -250,7 +255,7 @@ the agent work live, review the diff, and open the PR when you're happy.
 ```bash
 .venv/bin/pip install -e '.[desktop]'
 .venv/bin/cloudagent-desktop          # run it directly, or:
-./desktop/make_app.sh                 # install ~/Applications/AWS Startup Factory.app
+./desktop/make_app.sh                 # install ~/Applications/AWS Software Factory.app
 ```
 
 The app is the factory: connect a project, describe what you want built in the
@@ -265,8 +270,15 @@ reads the deployed factory directly, so it needs the same AWS credentials as
 Each project also has an **Assistant** tab (⌘3): a chat answered by a Bedrock
 model in your own account (pick the model at the top of the chat). Ask it
 about the code, or to check a pull request out on your Mac and run it so you
-can try what the agents built. It works in `~/.cloudagent/workspaces/<project>`
-and asks before running any command.
+can try what the agents built. Ask it for a change and it hands the work to an
+agent in a cloud sandbox; it never edits or pushes code itself. It reads and
+runs code in `~/.cloudagent/workspaces/<project>` and asks before running any
+command.
+
+Review happens in the app too: an item in review opens a diff you can comment
+on line by line, with its check results and CI status, and buttons to request
+changes or merge the pull request. **Home** lists everything waiting for you
+across projects.
 
 The setup wizard opens on first launch and saves the AWS profile, region and
 runtime ARN to `~/.cloudagent/config.json` (Settings still lets you point at a

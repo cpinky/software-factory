@@ -1,5 +1,5 @@
 """First-run setup for the desktop app: choose the AWS account, check what
-the deploy needs, store the GitHub token, and deploy AWS Startup Factory into that
+the deploy needs, store the GitHub token, and deploy AWS Software Factory into that
 account.
 
 `SetupApi` is mixed into `desktop.app.Api`; the wizard in desktop/ui/setup.js
@@ -52,6 +52,55 @@ STAGES = [
     ("factory", "Deploying the factory (queue, scheduler, webhooks)", re.compile(r"^==> (Packaging|Creating deployment bucket|Deploying the factory)")),
     ("ready", "Ready", re.compile(r"^==> Factory ready")),
 ]
+
+
+FAMILIES = ("fable", "mythos", "opus", "sonnet", "haiku")          # shown in this order, most capable first
+MIN_VERSION = (4, 5)
+_CLAUDE = re.compile(r"anthropic\.claude-(haiku|sonnet|opus|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?=$|[-:.])")
+
+
+def _geo(region: str) -> str:
+    return {"us": "us", "eu": "eu", "ap": "apac"}.get(region.split("-")[0], "us")
+
+
+def claude_models(foundation: list[dict], profiles: list[dict], region: str) -> list[dict]:
+    """Claude models from 4.5 on that this account can call in `region`, one entry per
+    model: {id, name, family, version, legacy, scope}. Newer models are only served
+    through inference profiles, so `id` is the profile for the region's geography,
+    else the global one, else the bare model id when it can be called on demand."""
+    by_model: dict[str, dict] = {}
+    for p in profiles:
+        if p.get("status", "ACTIVE") != "ACTIVE":
+            continue
+        scope, _, base = p["inferenceProfileId"].partition(".")
+        by_model.setdefault(base, {})[scope] = p["inferenceProfileId"]
+    out = []
+    for m in foundation:
+        found = _CLAUDE.match(m["modelId"])
+        if not found:
+            continue
+        family, major, minor = found.group(1), int(found.group(2)), int(found.group(3) or 0)
+        if (major, minor) < MIN_VERSION:
+            continue
+        ids = by_model.get(m["modelId"], {})
+        if ids.get(_geo(region)):
+            model_id, scope = ids[_geo(region)], _geo(region)
+        elif ids.get("global"):
+            model_id, scope = ids["global"], "global"
+        elif "ON_DEMAND" in (m.get("inferenceTypesSupported") or []):
+            model_id, scope = m["modelId"], "region"
+        else:
+            continue                                  # no way to call it from this region
+        version = f"{major}.{minor}" if found.group(3) else f"{major}"
+        out.append({"id": model_id, "name": m.get("modelName") or f"Claude {family.title()} {version}",
+                    "family": family, "version": version, "scope": scope,
+                    "legacy": (m.get("modelLifecycle") or {}).get("status") == "LEGACY", "_v": (major, minor)})
+    out.sort(key=lambda x: (FAMILIES.index(x["family"]), tuple(-n for n in x["_v"])))
+    seen, unique = set(), []
+    for x in out:
+        if x["id"] not in seen:
+            seen.add(x["id"]); x.pop("_v"); unique.append(x)
+    return unique
 
 
 def model_for_region(region: str) -> str:
@@ -140,19 +189,24 @@ class SetupApi:
         account_in_arn = (previous.get("arn") or "").split(":")[4:5]
         if previous.get("arn") and (account_in_arn != [identity["Account"]] or f":{region}:" not in previous["arn"]):
             self._save_config(arn="")
+        # Start from the model the deployment here already uses, so running setup again keeps it.
+        same_place = previous.get("region") == region and previous.get("profile", profile) == profile
+        model_id = existing.get("model_id") or (same_place and previous.get("model_id")) or model_for_region(region)
         return {"account": identity["Account"], "arn": identity["Arn"], "profile": profile, "region": region,
-                "existing": existing, "model_id": model_for_region(region)}
+                "existing": existing, "model_id": model_id}
 
     def _setup_existing(self, region: str) -> dict:
-        """An AWS Startup Factory deployment already in this account and region, if any."""
-        found = {"runtime_arn": None, "runtime_status": None, "stack_status": None}
+        """An AWS Software Factory deployment already in this account and region, if any."""
+        found = {"runtime_arn": None, "runtime_status": None, "stack_status": None, "model_id": None}
         try:
             client = boto3.client("bedrock-agentcore-control", region_name=region)
             for page in client.get_paginator("list_agent_runtimes").paginate():
                 for runtime in page.get("agentRuntimes", []):
                     if runtime.get("agentRuntimeName") == RUNTIME_NAME:
                         found.update(runtime_arn=runtime.get("agentRuntimeArn"), runtime_status=runtime.get("status"))
-        except (ClientError, BotoCoreError):
+                        detail = client.get_agent_runtime(agentRuntimeId=runtime["agentRuntimeId"])
+                        found["model_id"] = (detail.get("environmentVariables") or {}).get("BEDROCK_MODEL_ID") or None
+        except (ClientError, BotoCoreError, KeyError):
             pass
         try:
             _, stack_name = self._factory_config()
@@ -166,7 +220,9 @@ class SetupApi:
         """Use a deployment that already exists in the account instead of deploying."""
         if not runtime_arn.startswith("arn:aws:bedrock-agentcore:"):
             raise ValueError("That isn't an AgentCore runtime ARN.")
-        self._save_config(arn=runtime_arn)
+        region = runtime_arn.split(":")[3]
+        deployed = self._setup_existing(region).get("model_id")     # it keeps the model it was deployed with
+        self._save_config(arn=runtime_arn, **({"model_id": deployed} if deployed else {}))
 
     def _save_config(self, **fields) -> None:
         try:
@@ -178,6 +234,29 @@ class SetupApi:
         tmp = CONFIG_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(config, indent=2))
         tmp.replace(CONFIG_FILE)
+
+    # ---- model ---------------------------------------------------------------
+
+    def setup_models(self) -> dict:
+        """The Claude models (4.5 and later) the agents can use in the configured region,
+        for the wizard's picker. Listed live from Bedrock; empty with an error if it can't be read."""
+        config = self._config()
+        region = config.get("region") or "us-west-2"
+        current = config.get("model_id") or model_for_region(region)
+        try:
+            bedrock = boto3.client("bedrock", region_name=region)
+            foundation = bedrock.list_foundation_models(byProvider="Anthropic")["modelSummaries"]
+            profiles, token = [], None
+            while True:
+                page = bedrock.list_inference_profiles(typeEquals="SYSTEM_DEFINED", maxResults=1000,
+                                                       **({"nextToken": token} if token else {}))
+                profiles += page.get("inferenceProfileSummaries", [])
+                token = page.get("nextToken")
+                if not token:
+                    break
+        except (ClientError, BotoCoreError) as exc:
+            return {"region": region, "current": current, "models": [], "error": _aws_message(exc)[:200]}
+        return {"region": region, "current": current, "models": claude_models(foundation, profiles, region), "error": ""}
 
     # ---- requirements ------------------------------------------------------
 
@@ -223,7 +302,7 @@ class SetupApi:
             checks.append({"key": "bedrock", "label": "Bedrock model access", "ok": False, "blocking": False,
                            "detail": _aws_message(exc)[:200],
                            "fix": f"In the AWS console, open Bedrock in {region} and enable access to the model "
-                                  f"({model_id}), or enter a different model id. Agents can't run without it, "
+                                  f"({model_id}), or choose a different model below. Agents can't run without it, "
                                   "but you can deploy first."})
         return checks
 
@@ -281,7 +360,7 @@ class SetupApi:
                 raise RuntimeError(f"Couldn't store the token: {_aws_message(exc)}") from None
             try:
                 client.create_secret(Name=TOKEN_SECRET_ID, SecretString=token,
-                                     Description="GitHub token AWS Startup Factory uses to clone, push and open pull requests")
+                                     Description="GitHub token AWS Software Factory uses to clone, push and open pull requests")
             except ClientError as inner:
                 raise RuntimeError(f"Couldn't store the token: {_aws_message(inner)}") from None
         secrets.get.cache_clear()

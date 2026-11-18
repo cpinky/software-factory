@@ -36,7 +36,7 @@ Mac never connects to the web server.
 └──────────────────┼───────────────────────────────────────────────────────┘
                    │  only the JPEG (plus title, HTTP status, console errors)
                    ▼
-        Your Mac: AWS Startup Factory desktop app shows the image
+        Your Mac: AWS Software Factory desktop app shows the image
                   (saved in ~/.cloudagent/previews/)
 ```
 

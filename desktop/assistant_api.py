@@ -43,42 +43,43 @@ MAX_HISTORY_CHARS = 400_000    # older turns are dropped past this
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", "target"}
 OPENABLE = re.compile(r"^(http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/\S*)?|https://github\.com/\S*)$")
 
-SYSTEM = """You are the assistant inside AWS Startup Factory, a desktop app where AI agents work a \
-project's issues and open pull requests. The person talking to you owns this project. Help them \
-understand, try out and review the code the agents wrote.
+SYSTEM = """You are the assistant inside AWS Software Factory, a desktop app where AI agents work a \
+project's issues in cloud sandboxes and open pull requests. The person talking to you owns this project. Help them \
+understand, try out and review the code, and hand every change to the agents.
 
 Project: {project}
 Repository: {repo} (base branch {base})
 Local checkout: {workspace} ({state})
 {item}
-You work through tools that run on the person's own Mac:
-- factory_items / factory_item tell you what the agents are working on, with each item's branch and pull request.
-- checkout clones the repository into the local checkout and switches it to a branch or a pull request.
+Code is changed in one place only: by a factory agent in a cloud sandbox, where the project's checks and a reviewer \
+agent run before anything is published. You never edit, commit or push code yourself, and you do not use run_command \
+to change files or git history. Your tools:
+- factory_items / factory_item tell you what the agents are working on, with each item's status, branch and pull request.
+- tell_agent sends instructions about an item to its agent, after the person confirms. If the item is in review or \
+failed, an agent picks the same branch up again, makes the change, re-runs the checks and updates the pull request. \
+If an agent is working on it right now, or it is queued, the instructions reach that agent as a note mid-run.
+- create_issue files a new issue and hands it to the agents, after the person confirms. Use it for work that is not \
+part of an existing item.
+- checkout clones the repository onto this Mac (a read-only copy for looking and running) and switches it to a branch \
+or a pull request.
 - list_files, read_file and search look at the checked-out code. Paths are relative to the checkout.
-- write_file and edit_file change files in the checkout. Nothing leaves this Mac until you push.
-- push commits what you changed and pushes the current branch to GitHub, after the person confirms.
-- request_changes sends a pull request back to its agent with instructions, after the person confirms.
-- run_command runs a shell command in the checkout. The person approves each command before it runs. \
-Use background=true for anything that keeps running, such as a dev server, then read its output with process_output.
+- run_command runs a shell command in the checkout so the person can try the app: install, build, test, start a \
+server. The person approves each command. Use background=true for anything that keeps running, then read it with \
+process_output.
 - open_url opens a localhost URL or a github.com page in their browser.
-- create_issue files an issue in the project's tracker and hands it to the agents. The person confirms it first. \
-Use it when they ask for something to be built, fixed or changed; write the issue the way draft guidance below says.
 
 How to work:
 - Look before you answer. Read the code instead of guessing; say which files you looked at.
-- When asked to run or try the app: find the right item with factory_items, check out its pull request, \
-read the README and the package or build files to learn how it starts, install what it needs, start it in \
-the background, confirm from its output that it is up, then open it with open_url and tell the person the URL.
+- When the person asks for a change (a fix, a tweak, resolving a merge conflict, addressing a failure): work out what \
+exactly should change, reading the code first if that helps you be specific, then send it with tell_agent (for the \
+item this chat is about, or the item they name) or create_issue (for new work). Write instructions the agent can act \
+on without this conversation: what to change, where, and how to tell it worked. Then say what happens next: the item \
+goes back to Working on the board and the pull request is updated when the checks pass.
+- When asked to run or try the app: find the right item with factory_items, check out its pull request, read the \
+README and the package or build files to learn how it starts, install what it needs, start it in the background, \
+confirm from its output that it is up, then open it with open_url and tell the person the URL.
 - A plain static site can be served with `python3 -m http.server <port>` from the right folder.
 - If a command is declined or fails, say so plainly and suggest what to do next. Never claim something ran when it did not.
-- New work for the agents goes through create_issue. For a change to an open pull request, either ask its agent with \
-request_changes, or, when the person asks you to do it yourself (resolving a merge conflict, a small fix), make the \
-change here and push it.
-- To change a pull request yourself: checkout its branch by name (not by pull request number, which is read-only), \
-edit, then push with a commit message. You cannot push to the base branch.
-- To resolve a merge conflict: checkout the item's branch (this also fetches the base branch), run \
-`git merge origin/<base>`, read each conflicted file, rewrite it with edit_file or write_file so it keeps the intent of \
-both sides and has no conflict markers, run the project's checks if it has any, then push.
 - A good issue has a short imperative title and a body that says what should change, why, and how to tell it works \
 (acceptance criteria as a short list). Name the files or behavior involved when you know them. Use kind "prd" only for a \
 feature that needs several pull requests; otherwise "task".
@@ -111,16 +112,10 @@ TOOLS = [
     _tool("stop_process", "Stop a background command.", {"process_id": {"type": "string"}}, ["process_id"]),
     _tool("open_url", "Open a http://localhost URL or a https://github.com page in the person's browser.",
           {"url": {"type": "string"}}, ["url"]),
-    _tool("write_file", "Create or overwrite a text file in the checkout.",
-          {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
-    _tool("edit_file", "Replace one exact piece of text in a file. old_text must appear exactly once.",
-          {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, ["path", "old_text", "new_text"]),
-    _tool("push", "Commit any changes in the checkout (commit_message is required when there are some) and push the "
-                  "current branch to GitHub, after the person confirms. Not allowed on the base branch.",
-          {"commit_message": {"type": "string"}}),
-    _tool("request_changes", "Send an item's pull request back to its agent with instructions, after the person confirms. "
-                             "Only for items in review or failed.",
-          {"item_id": {"type": "string", "description": "Default: the item this chat is about."}, "feedback": {"type": "string"}}, ["feedback"]),
+    _tool("tell_agent", "Send instructions about a work item to its agent in the cloud sandbox, after the person confirms. "
+                        "In review or failed: an agent reworks the same branch and updates the pull request. "
+                        "Working or queued: the agent gets it as a note mid-run.",
+          {"item_id": {"type": "string", "description": "Default: the item this chat is about."}, "instructions": {"type": "string"}}, ["instructions"]),
     _tool("create_issue", "File an issue in the project's tracker and queue it for the agents, after the person confirms.",
           {"title": {"type": "string"}, "body": {"type": "string", "description": "Markdown."},
            "kind": {"type": "string", "enum": ["task", "prd"]}}, ["title", "body"]),
@@ -596,7 +591,7 @@ class AssistantApi:
         summary = {"factory_item": args.get("item_id"), "read_file": args.get("path"), "list_files": args.get("path") or ".",
                    "search": args.get("pattern"), "run_command": args.get("command"), "open_url": args.get("url"),
                    "process_output": args.get("process_id"), "stop_process": args.get("process_id"), "create_issue": args.get("title"),
-                   "write_file": args.get("path"), "edit_file": args.get("path"), "push": args.get("commit_message"),
+                   "tell_agent": args.get("item_id") or "",
                    "checkout": (f"pull request #{args['pull_request']}" if args.get("pull_request") else args.get("branch") or "base branch")}.get(name, "")
         if event is None:
             event = chat.emit("tool", name=name, summary=str(summary or ""), state="running", output="")
@@ -605,8 +600,7 @@ class AssistantApi:
         try:
             if args.get("_truncated"):
                 raise ValueError("Your tool call was cut off before it was complete, so nothing was done. It was too long for one "
-                                 "call: change files with edit_file (small exact replacements) instead of rewriting them whole, or "
-                                 "write a large file in several smaller steps.")
+                                 "call: say the same thing more briefly.")
             handler = getattr(self, f"_tool_{name}", None)
             if handler is None:
                 raise ValueError(f"There is no tool named {name}.")
@@ -678,7 +672,7 @@ class AssistantApi:
             self._assistant_git(workspace, "clone", "--quiet", f"{repo_url}.git", str(workspace), token=token, cwd=workspace.parent, chat=chat)
         if not self._assistant_git(workspace, "config", "--get", "user.email", check=False):
             # No git identity on this Mac: merges and commits would refuse to run. Set one for this checkout only.
-            self._assistant_git(workspace, "config", "user.name", "AWS Startup Factory")
+            self._assistant_git(workspace, "config", "user.name", "AWS Software Factory")
             self._assistant_git(workspace, "config", "user.email", "assistant@startup-factory.local")
         number, branch = args.get("pull_request"), (args.get("branch") or "").strip()
         if number:
@@ -832,73 +826,28 @@ class AssistantApi:
         made = self.factory_create_issue(chat.project_id, title, body, args.get("kind") == "prd", True)
         return f"Filed issue {made['item_id']} and queued it for the agents." + (f" {made['url']}" if made.get("url") else "")
 
-    def _tool_request_changes(self, chat, project, workspace, args, event) -> str:
-        item_id, feedback = str(args.get("item_id") or chat.item_id or ""), str(args.get("feedback", "")).strip()
+    def _tool_tell_agent(self, chat, project, workspace, args, event) -> str:
+        item_id = str(args.get("item_id") or chat.item_id or "")
+        text = str(args.get("instructions") or args.get("feedback") or "").strip()
         if not item_id:
-            raise ValueError("Say which item (item_id).")
-        if not feedback:
-            raise ValueError("Say what the agent should change.")
+            raise ValueError("Say which item (item_id), or use create_issue for new work.")
+        if not text:
+            raise ValueError("Say what the agent should do.")
+        status = (self.factory_item(chat.project_id, item_id) or {}).get("status")
+        live = status in ("READY", "CLAIMED", "RUNNING")
         chat.touch(event, summary=f"item {item_id}")
-        self._assistant_approval(chat, event, {"title": f"Send item {item_id} back to its agent with these instructions?",
-                                               "markdown": feedback[:4000], "ok": "Send to the agent", "no": "Don't send"}, always_ask=True)
-        self.factory_fix(chat.project_id, item_id, feedback)
-        return f"Item {item_id} is queued for an agent to rework its pull request."
-
-    def _tool_write_file(self, chat, project, workspace, args, event) -> str:
-        target = self._writable(workspace, args.get("path", ""))
-        content = str(args.get("content", ""))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
-        return f"Wrote {args.get('path')} ({len(content.splitlines())} lines)."
-
-    def _tool_edit_file(self, chat, project, workspace, args, event) -> str:
-        target = self._writable(workspace, args.get("path", ""))
-        if not target.is_file():
-            raise FileNotFoundError(f"There is no file at {args.get('path')}.")
-        text, old = target.read_text(errors="replace"), str(args.get("old_text", ""))
-        found = text.count(old) if old else 0
-        if found != 1:
-            raise ValueError("old_text is empty." if not old else "old_text was not found in the file; read the file again and copy it exactly."
-                             if not found else f"old_text appears {found} times; include more surrounding text so it is unique.")
-        target.write_text(text.replace(old, str(args.get("new_text", "")), 1))
-        return f"Edited {args.get('path')}."
-
-    def _writable(self, workspace: Path, path: str) -> Path:
-        if not str(path or "").strip():
-            raise ValueError("path is required.")
-        target = self._inside(workspace, path)
-        root = workspace.resolve()
-        if target == root or ".git" in target.relative_to(root).parts:
-            raise ValueError("That path can't be written.")
-        return target
-
-    def _tool_push(self, chat, project, workspace, args, event) -> str:
-        self._inside(workspace, ".")
-        branch = self._assistant_git(workspace, "rev-parse", "--abbrev-ref", "HEAD")
-        base = project.get("base_branch") or "main"
-        if branch in (base, "HEAD") or branch.startswith("pr-"):
-            raise ValueError(f"You are on '{branch}', which can't be pushed. Check out the pull request's own branch by name first; "
-                             "pushing to the base branch isn't allowed.")
-        # A conflicted file counts as resolved once its conflict markers are gone; the commit below stages it.
-        unmerged = self._assistant_git(workspace, "diff", "--name-only", "--diff-filter=U").splitlines()
-        unresolved = [f for f in unmerged if (workspace / f).is_file()
-                      and re.search(r"^(<{7}|>{7}) ", (workspace / f).read_text(errors="replace"), re.M)]
-        if unresolved:
-            raise ValueError("These files still have unresolved merge conflicts (conflict markers):\n" + "\n".join(unresolved))
-        status = self._assistant_git(workspace, "status", "--short")
-        message = str(args.get("commit_message") or "").strip()
-        if status and not message:
-            raise ValueError("There are uncommitted changes; give a commit_message.")
-        chat.touch(event, summary=branch)
+        # Agent work spends money, so "run everything in this chat" doesn't cover it.
         self._assistant_approval(chat, event, {
-            "title": f"{'Commit and push' if status else 'Push'} to {branch} on GitHub?", "heading": message or None,
-            "code": _clip(status, 1500) if status else None, "ok": "Push", "no": "Don't push",
-            "note": "This updates the pull request for that branch."}, always_ask=True)
-        if status:
-            self._assistant_git(workspace, "add", "-A")
-            self._assistant_git(workspace, "commit", "--quiet", "-m", message)
-        self._assistant_git(workspace, "push", "--quiet", "origin", f"HEAD:refs/heads/{branch}", token=secrets.github_token(project), chat=chat)
-        return f"Pushed {branch}: {self._assistant_git(workspace, 'log', '-1', '--format=%h %s')}"
+            "title": (f"Send this note to the agent working on item {item_id}?" if live
+                      else f"Send item {item_id} back to an agent with these instructions?"),
+            "markdown": text[:4000], "ok": "Send to the agent", "no": "Don't send",
+            "note": None if live else "An agent reworks the branch in a cloud sandbox, re-runs the checks and updates the pull request."},
+            always_ask=True)
+        how = self.factory_tell_agent(chat.project_id, item_id, text)["how"]
+        return (f"The note is on its way to the agent working on item {item_id}; it picks it up within a step or two."
+                if how == "note" else
+                f"Item {item_id} is queued for an agent to rework. It moves to Working on the board, and the pull request "
+                "is updated when the checks pass.")
 
     def _tool_open_url(self, chat, project, workspace, args, event) -> str:
         url = str(args.get("url", "")).strip()

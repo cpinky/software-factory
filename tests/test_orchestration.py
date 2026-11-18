@@ -238,3 +238,108 @@ def test_conflicts_are_noticed_once_and_cleared_when_the_pull_request_merges_cle
     assert sync.check_conflicts(store.get_project("demo")) == 0
     flagged = store.get_item("demo", "1")
     assert flagged["status"] == store.IN_REVIEW and flagged["conflicted"]
+
+
+def test_merging_the_pull_request_of_a_cancelled_item_still_marks_it_done(project, tracker):
+    tracker.add(1)
+    sync.sync_project(project)
+    claimed = store.claim_item("demo", "1", "s1")
+    store.update_locked("demo", "1", "s1", claimed["fence"], status=store.IN_REVIEW, release=True,
+                        pr_number=5, branch="factory/1-do-a-thing")
+    store.link_pr("demo", 5, "1")
+    assert sync.cancel(project, "1", "moved back to the backlog")
+    assert store.get_item("demo", "1")["status"] == store.CANCELLED
+
+    sync.process_event(project, {"kind": "pr_closed", "pr_number": 5, "merged": True})
+    assert store.get_item("demo", "1")["status"] == store.DONE
+    assert "pull request #5 merged" in [e["message"] for e in store.list_events("demo", "1")]
+    # Closing a cancelled item's pull request without merging changes nothing.
+    tracker.add(2)
+    sync.sync_project(project)
+    claimed = store.claim_item("demo", "2", "s2")
+    store.update_locked("demo", "2", "s2", claimed["fence"], status=store.IN_REVIEW, release=True, pr_number=6, branch="b")
+    store.link_pr("demo", 6, "2")
+    sync.cancel(project, "2", "moved back to the backlog")
+    sync.process_event(project, {"kind": "pr_closed", "pr_number": 6, "merged": False})
+    assert store.get_item("demo", "2")["status"] == store.CANCELLED
+
+
+def test_part_of_a_plan_can_be_released_and_the_rest_later(project, tracker):
+    tracker.add(1, "PRD", labels=("factory", "prd"))
+    sync.sync_project(project)
+    for n in (10, 11, 12):
+        tracker.add(n, f"Sub-task {n}", labels=("factory:proposed",))
+    store.update_unlocked("demo", "1", (store.READY,), status=store.PLANNED, plan_issues={"a": "10", "b": "11", "c": "12"})
+    prd = store.get_item("demo", "1")
+    assert sync.approve_plan(project, prd, ["10", "12"]) == 2
+    assert {i["item_id"] for i in store.list_items("demo")} == {"1", "10", "12"}
+    assert "factory:proposed" in tracker.issues["11"].labels and "factory" not in tracker.issues["11"].labels
+    assert sync.approve_plan(project, prd) == 3 and store.get_item("demo", "11")["status"] == store.READY
+
+
+def test_the_merge_queue_merges_what_it_can_and_has_agents_resolve_conflicts(project, tracker, monkeypatch):
+    from factory import http
+    prs = {5: {"mergeable": True, "head": "h5", "base": "b1"}, 6: {"mergeable": False, "head": "h6", "base": "b1"},
+           7: {"mergeable": True, "head": "h7", "base": "b1"}}
+    merged, refuse = [], set()
+
+    class Host:
+        def call(self, method, path, body=None):
+            number = int(path.split("/")[2])
+            pr = prs[number]
+            if method == "PUT":
+                if number in refuse:
+                    raise http.HttpError(405, '{"message": "Required status check is failing"}', "u")
+                merged.append((number, body["merge_method"]))
+                pr["merged"] = True
+                return {}, {}
+            return {"state": "closed" if pr.get("merged") else "open", "merged": bool(pr.get("merged")), "mergeable": pr["mergeable"],
+                    "head": {"sha": pr["head"]}, "base": {"sha": pr["base"], "ref": "main"}}, {}
+
+    monkeypatch.setattr(sync, "code_host", lambda p: Host())
+    assert sync.merge_queue(project) == {"merged": [], "fixing": [], "waiting": [], "stopped": []}     # nothing queued
+
+    def in_review(item_id, number):
+        claimed = store.claim_item("demo", item_id, f"s{item_id}")
+        store.update_locked("demo", item_id, f"s{item_id}", claimed["fence"], status=store.IN_REVIEW, release=True,
+                            pr_number=number, branch=f"factory/{item_id}", rework=None)
+        store.link_pr("demo", number, item_id)
+
+    for item_id, number in (("1", 5), ("2", 6), ("3", 7)):
+        tracker.add(int(item_id))
+        sync.sync_project(project)
+        in_review(item_id, number)
+        store.update_unlocked("demo", item_id, (store.IN_REVIEW,), automerge="squash")
+    refuse.add(7)
+
+    # One pass: the clean one merges, the conflicted one goes to an agent, the refused one needs a person.
+    assert sync.merge_queue(project) == {"merged": ["1"], "fixing": ["2"], "waiting": [], "stopped": ["3"]}
+    assert merged == [(5, "squash")] and store.get_item("demo", "1")["status"] == store.DONE
+    fixing = store.get_item("demo", "2")
+    assert fixing["status"] == store.READY and fixing["automerge"] == "squash" and fixing["rework"]["source"] == "merge conflict"
+    refused = store.get_item("demo", "3")
+    assert refused["status"] == store.IN_REVIEW and "automerge" not in refused
+    assert "Required status check is failing" in store.list_events("demo", "3")[-1]["message"]
+
+    # While the agent works, the item just waits in the queue.
+    assert sync.merge_queue(project) == {"merged": [], "fixing": ["2"], "waiting": [], "stopped": []}
+    # The agent pushed a fix: once GitHub has worked out that it merges, it is merged.
+    in_review("2", 6)
+    prs[6].update(head="h6b", mergeable=None)
+    assert sync.merge_queue(project)["waiting"] == ["2"]
+    prs[6]["mergeable"] = True
+    assert sync.merge_queue(project)["merged"] == ["2"]
+    done = store.get_item("demo", "2")
+    assert done["status"] == store.DONE and "automerge" not in done and "conflicted" not in done
+
+    # An agent that comes back without resolving the conflict isn't asked again: the item needs a person.
+    tracker.add(4)
+    sync.sync_project(project)
+    in_review("4", 8)
+    prs[8] = {"mergeable": False, "head": "h8", "base": "b2"}
+    store.update_unlocked("demo", "4", (store.IN_REVIEW,), automerge="merge")
+    assert sync.merge_queue(project)["fixing"] == ["4"]
+    in_review("4", 8)
+    assert sync.merge_queue(project)["stopped"] == ["4"]
+    stuck = store.get_item("demo", "4")
+    assert stuck["status"] == store.IN_REVIEW and stuck["conflicted"] and "automerge" not in stuck

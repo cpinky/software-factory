@@ -18,10 +18,11 @@
     stop_process: { label: "Stopped", icon: "terminal" },
     open_url: { label: "Opened", icon: "globe" },
     create_issue: { label: "Filed issue", icon: "pr" },
+    tell_agent: { label: "Sent to the agent", icon: "pr" },
+    request_changes: { label: "Sent back to the agent", icon: "pr" },   // older conversations
     write_file: { label: "Wrote", icon: "file" },
     edit_file: { label: "Edited", icon: "file" },
     push: { label: "Pushed", icon: "pr" },
-    request_changes: { label: "Sent back to the agent", icon: "pr" },
   };
 
   const A = {
@@ -93,8 +94,8 @@
       <div class="as-empty">
         <h3>${A.item ? "Ask about this item" : "Ask about this project"}</h3>
         <p>${A.item
-          ? "This chat already knows the issue, its branch and its pull request. It can run the code on this Mac, explain it, fix it and push, or send it back to the agent. Anything that runs, pushes or files work waits for your OK."
-          : "The assistant can check the code out on this Mac, read it, run it, answer questions about what the agents built, and file new work for them. Commands and new issues wait for your OK."}</p>
+          ? "This chat already knows the issue, its branch and its pull request. Ask about the code, or ask for a change: changes go to an agent in a cloud sandbox, which runs the checks and updates the pull request. It can also run the code on this Mac so you can try it. Anything that runs here or goes to an agent waits for your OK."
+          : "Ask about the code and what the agents built, or describe work and it files it for them. Code is only changed by agents in cloud sandboxes; this Mac is for reading and trying things out. Commands and new work wait for your OK."}</p>
         <div class="as-chips">${chips}</div>
       </div>`;
   }

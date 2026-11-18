@@ -127,7 +127,7 @@ def agent_payload(project: dict, item: dict, slot: int) -> dict:
         "action": "factory_run",
         "project": {k: v for k, v in project.items() if k not in ("pk", "sk")},
         "item": {k: item.get(k) for k in ("item_id", "kind", "title", "body", "url", "labels", "deps", "attempts",
-                                          "rework", "branch", "pr_number", "plan", "plan_issues")},
+                                          "rework", "branch", "pr_number", "plan", "plan_issues", "steer_seen")},
         "lock": {"owner": item["lock_owner"], "fence": item["fence"], "slot": slot},
     }
 
@@ -135,7 +135,7 @@ def agent_payload(project: dict, item: dict, slot: int) -> dict:
 def dispatch(projects: dict, start=None, deadline: float | None = None) -> int:
     """Hand READY items to new sandboxes. Returns how many were started."""
     start = start or start_agent
-    started, full, deps_cache = 0, set(), {}
+    started, full, deps_cache, spent = 0, set(), {}, {}
     for item in store.query_status(store.READY):
         if deadline and time.time() > deadline:
             break
@@ -152,6 +152,13 @@ def dispatch(projects: dict, start=None, deadline: float | None = None) -> int:
             continue
         if not _deps_done(project, item, deps_cache):
             continue
+        budget = int(project_setting(project, "monthly_token_budget") or 0)
+        if budget:
+            if pid not in spent:
+                usage = store.get_usage(pid)
+                spent[pid] = usage["input_tokens"] + usage["output_tokens"]
+            if spent[pid] >= budget:      # the month's budget is used up: queued work waits for next month or a higher cap
+                continue
 
         session_id = new_session_id()
         slot = store.acquire_slot(pid, project_setting(project, "max_agents"), session_id)
@@ -197,6 +204,7 @@ def tick(do_sync: bool = True, deadline: float | None = None) -> dict:
             sync.sync_project(project)
             result["synced"] += 1
             sync.check_conflicts(project)
+            sync.merge_queue(project)
         except Exception as exc:  # noqa: BLE001 - one broken tracker must not stall the others
             print(f"sync failed for {project['id']}: {exc}")
             metrics.emit("SyncErrors", project=project["id"])

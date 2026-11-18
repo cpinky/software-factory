@@ -311,3 +311,139 @@ def test_related_repositories_are_cloned_read_only_and_the_agent_is_told(sandbox
     assert "api-src" not in sandbox.opened[0]["body"] and sorted(sandbox.branches()) == sorted([item["branch"], "main"])
     note = next(e for e in store.list_events("demo", "1") if e["kind"] == "related")
     assert "api-src" in note["message"] and "couldn't clone missing" in note["message"]
+
+
+def test_notes_and_project_instructions_reach_the_working_agent(sandbox, monkeypatch):
+    from agent import steer
+    from agent.tools import shell as shell_tool
+    monkeypatch.setattr(steer, "POLL_SECONDS", 0)
+    store.update_project("demo", instructions="Never rename public functions.")
+    store.add_event("demo", "1", "steer", "note for the agent: early", text="Sent while it was queued.")
+    seen = {}
+
+    def work():
+        store.add_event("demo", "1", "steer", "note for the agent: mid", text="Keep the argument order.")
+        seen["tool"] = shell_tool.shell("echo hi")                 # the next tool call carries the note
+        sandbox.write(RIGHT)
+        store.add_event("demo", "1", "steer", "note for the agent: late", text="Also update the docstring.")
+
+    item = sandbox.start([work, lambda: "Acted on the note.", lambda: "Description."])
+    first = sandbox.agent.prompts[0]
+    assert "<project-instructions>\nNever rename public functions.\n</project-instructions>" in first
+    assert "Sent while it was queued." in first
+    assert seen["tool"].startswith("exit_code=0\nhi") and "Keep the argument order." in seen["tool"] and "note wins" in seen["tool"]
+    # A note that arrives when no tool call is left to carry it gets a turn of its own.
+    assert any("Also update the docstring." in p and "Act on it now" in p for p in sandbox.agent.prompts)
+    told = [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "steered"]
+    assert len(told) == 3 and any("Keep the argument order." in t for t in told)
+    assert item["status"] == store.IN_REVIEW and item["steer_seen"]
+    assert store.get_usage("demo")["runs"] == 1 and store.get_usage("demo")["input_tokens"] == item["tokens"]["input_tokens"]
+    assert steer.pending(force=True) == []                          # stopped with the run
+
+
+def _related_remote(tmp_path, name="api"):
+    remote, seed = tmp_path / f"{name}.git", tmp_path / f"{name}-seed"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(seed))
+    (seed / "routes.py").write_text("ADD_ROUTE = '/add'\n")
+    for args in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], ["push", "-q", str(remote), "main"]):
+        _git(seed, *args)
+    return remote
+
+
+def test_a_change_that_spans_repositories_opens_linked_pull_requests(sandbox, tmp_path):
+    from agent.tools import files
+    api = _related_remote(tmp_path)
+    docs = _related_remote(tmp_path, "docs")
+    store.update_project("demo", related_repos=[{"url": str(api), "note": "The API", "writable": True},
+                                                 {"url": str(docs), "note": "Docs"}])
+    related = tmp_path / "related"
+
+    def work():
+        files.write_file("../related/api/routes.py", "ADD_ROUTE = '/sum'\n")          # allowed: the project said so
+        with pytest.raises(ValueError):
+            files._resolve("../related/docs/routes.py")                              # still read-only
+        with pytest.raises(ValueError):
+            files._resolve("../related/api/.git/config")
+        sandbox.write(RIGHT)                                                         # the main repo's side; api left uncommitted
+
+    def commit_api():
+        _git(related / "api", "commit", "-qam", "Rename the route")
+
+    item = sandbox.start([work, commit_api, lambda: "Renamed the route in both."])
+    first, fix = sandbox.agent.prompts[0], sandbox.agent.prompts[1]
+    assert "YOU MAY CHANGE THIS ONE" in first and "You may change api" in first
+    assert "uncommitted changes in ../related/api" in fix                            # the gate holds until it is committed
+    branch = item["branch"]
+    assert _git(api, "show", f"{branch}:routes.py") == "ADD_ROUTE = '/sum'\n"         # pushed under the same branch name
+    assert _git(docs, "branch", "--format=%(refname:short)").split() == ["main"]
+    linked, main = sandbox.opened
+    assert linked["head"] == branch and linked["base"] == "main" and "merge them together" in linked["body"]
+    assert "**Linked pull requests**" in main["body"] and "https://github.com/acme/demo/pull/7" in main["body"]
+    assert item["status"] == store.IN_REVIEW and [l["branch"] for l in item["linked_prs"]] == [branch]
+
+
+def test_linked_pull_requests_wait_at_the_review_gate_with_the_main_one(sandbox, tmp_path, monkeypatch):
+    from agent.tools import files
+    api = _related_remote(tmp_path)
+    store.update_project("demo", approve_before_pr=True, related_repos=[{"url": str(api), "writable": True}])
+
+    def work():
+        files.write_file("../related/api/routes.py", "ADD_ROUTE = '/sum'\n")
+        _git(tmp_path / "related" / "api", "commit", "-qam", "Rename the route")
+        sandbox.write(RIGHT)
+
+    item = sandbox.start([work, lambda: "Renamed."])
+    assert sandbox.opened == [] and item["pending_pr"]["linked"][0]["branch"] == item["branch"]
+    assert _git(api, "show", f"{item['branch']}:routes.py") == "ADD_ROUTE = '/sum'\n"  # the work is safe on GitHub meanwhile
+
+    monkeypatch.setattr(sync, "code_host", lambda project: github.GitHub("acme/demo", "t"))
+    sync.open_pending_pr(store.get_project("demo"), item, "approved")
+    assert len(sandbox.opened) == 2 and "**Linked pull requests**" in sandbox.opened[1]["body"]
+    assert store.get_item("demo", "1")["linked_prs"][0]["number"] == 7
+
+
+def test_work_only_in_another_repository_is_refused(sandbox, tmp_path):
+    from agent.tools import files
+    api = _related_remote(tmp_path)
+    store.update_project("demo", related_repos=[{"url": str(api), "writable": True}], max_attempts=1)
+
+    def work():
+        files.write_file("../related/api/routes.py", "ADD_ROUTE = '/sum'\n")
+        _git(tmp_path / "related" / "api", "commit", "-qam", "Rename the route")
+
+    item = sandbox.start([work])
+    assert item["status"] == store.FAILED and "only changed api" in item["error"]
+    assert _git(api, "branch", "--format=%(refname:short)").split() == ["main"] and sandbox.opened == []
+
+
+def test_trimming_the_conversation_also_drops_the_thinking_bound_to_it():
+    """Newer Claude models reject a replayed thinking block once the messages before it have changed."""
+    from types import SimpleNamespace
+
+    from agent.coding_agent import ThinkingSafeWindow, build_agent
+
+    def thinking(n):
+        return {"reasoningContent": {"reasoningText": {"text": f"plan {n}", "signature": f"sig{n}"}}}
+
+    def conversation(turns):
+        messages = []
+        for n in range(turns):
+            messages.append({"role": "user", "content": [{"text": f"step {n}"}]})
+            messages.append({"role": "assistant", "content": [thinking(n), {"text": f"did {n}"}]})
+        return messages
+
+    has_thinking = lambda messages: any("reasoningContent" in b for m in messages for b in m["content"])
+    window = ThinkingSafeWindow(window_size=6)
+
+    short = SimpleNamespace(messages=conversation(3))
+    window.apply_management(short)
+    assert len(short.messages) == 6 and has_thinking(short.messages)          # nothing cut: thinking is replayed as it was
+
+    long = SimpleNamespace(messages=conversation(5))
+    window.apply_management(long)
+    assert len(long.messages) == 6 and long.messages[0]["content"] == [{"text": "step 2"}]
+    assert not has_thinking(long.messages)
+    assert [m["content"] for m in long.messages if m["role"] == "assistant"] == [[{"text": f"did {n}"}] for n in (2, 3, 4)]
+
+    assert isinstance(build_agent("us.anthropic.claude-sonnet-5", quiet=True).conversation_manager, ThinkingSafeWindow)

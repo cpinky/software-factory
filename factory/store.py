@@ -175,6 +175,26 @@ def delete_project(project_id: str) -> None:
     table().delete_item(Key={"pk": "PROJECT", "sk": project_id})
 
 
+# ---- usage -----------------------------------------------------------------
+
+def _month(ts: float | None = None) -> str:
+    return time.strftime("%Y-%m", time.gmtime(ts))
+
+
+def add_usage(project_id: str, input_tokens: int, output_tokens: int, month: str | None = None) -> None:
+    """Add one run's tokens to the project's total for the month."""
+    if input_tokens or output_tokens:
+        _update({"pk": f"USAGE#{project_id}", "sk": month or _month()}, {"updated_at": _iso()},
+                adds={"input_tokens": int(input_tokens), "output_tokens": int(output_tokens), "runs": 1})
+
+
+def get_usage(project_id: str, month: str | None = None) -> dict:
+    month = month or _month()
+    found = _plain(table().get_item(Key={"pk": f"USAGE#{project_id}", "sk": month}).get("Item") or {})
+    return {"month": month, "input_tokens": int(found.get("input_tokens") or 0),
+            "output_tokens": int(found.get("output_tokens") or 0), "runs": int(found.get("runs") or 0)}
+
+
 # ---- work items ------------------------------------------------------------
 
 def _item_key(project_id: str, item_id: str) -> dict:

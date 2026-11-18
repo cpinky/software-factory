@@ -108,7 +108,7 @@ def cmd_project_add(args) -> None:
     if args.check:
         project["checks"] = [{"name": c.split("=", 1)[0], "command": c.split("=", 1)[1]} for c in args.check if "=" in c]
         project["setup"] = args.setup or []
-    store.put_project({k: v for k, v in project.items() if k not in ("pk", "sk")})
+    store.put_project({k: v for k, v in project.items() if k not in ("pk", "sk")}, new=not existing)
     print(f"{'updated' if existing else 'added'} project '{args.id}' -> {args.repo} ({args.tracker} issues, "
           f"label '{args.label}', up to {args.max_agents} agents)")
 

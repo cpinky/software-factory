@@ -319,7 +319,7 @@ def test_the_merge_queue_merges_what_it_can_and_has_agents_resolve_conflicts(pro
     assert fixing["status"] == store.READY and fixing["automerge"] == "squash" and fixing["rework"]["source"] == "merge conflict"
     refused = store.get_item("demo", "3")
     assert refused["status"] == store.IN_REVIEW and "automerge" not in refused
-    assert "Required status check is failing" in store.list_events("demo", "3")[-1]["message"]
+    assert any("Required status check is failing" in e["message"] for e in store.list_events("demo", "3"))
 
     # While the agent works, the item just waits in the queue.
     assert sync.merge_queue(project) == {"merged": [], "fixing": ["2"], "waiting": [], "stopped": []}

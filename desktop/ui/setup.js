@@ -13,12 +13,13 @@
     { key: "github", title: "GitHub", sub: "How agents reach your repos" },
     { key: "deploy", title: "Deploy", sub: "Create it in your account" },
   ];
-  const TOKEN_URL = "https://github.com/settings/tokens/new?scopes=repo&description=AWS%20Startup%20Factory";
+  const TOKEN_URL = "https://github.com/settings/tokens/new?scopes=repo&description=AWS%20Software%20Factory";
 
   const W = {
     open: false, step: "account", state: null,
     identity: null,       // setup_use_account() result once the account is confirmed
-    checks: null, token: null, deploy: null,
+    checks: null, deploy: null,
+    accounts: null,       // setup_github_accounts(): the GitHub tokens stored in this AWS account, by whose they are
     models: null,         // setup_models(): the Claude models this account can use, for the picker
     customModel: false,   // "Other model id" chosen in the picker
     lines: [], logOpen: false, timer: null, busy: false, done: false,
@@ -33,7 +34,7 @@
   const complete = {
     account: () => !!W.identity,
     requirements: () => !!W.checks && W.checks.every((c) => c.ok || !c.blocking),
-    github: () => !!W.token?.stored && W.token.valid !== false,
+    github: () => !!W.accounts?.accounts?.some((a) => a.default && a.valid),
     deploy: () => W.done,
   };
 
@@ -136,11 +137,12 @@
     const chosen = M.models.find((m) => m.id === current);
     return `
       <div class="su-model">
-        <label class="field"><span>Model agents use</span>
+        <label class="field"><span>Default model</span>
           <select id="su-model-pick">${options}<option value="__other" ${custom ? "selected" : ""}>Other model id…</option></select>
           <small>${M.error ? `Couldn't list the models (${esc(M.error)}). Enter a model id instead.`
             : custom ? "Any Bedrock model id or inference profile your account can call."
-            : `${esc(chosen ? FAMILY_NOTE[chosen.family] || "" : "")}. Inference profile <code>${esc(current)}</code>. The check above confirms your account can call it. You can change this later by running setup again.`}</small>
+            : `${esc(chosen ? FAMILY_NOTE[chosen.family] || "" : "")}. Inference profile <code>${esc(current)}</code>. The check above confirms your account can call it.`}</small>
+          <small>Agents use this model unless their project chooses another: each project can override it when you connect it or in its Configuration tab. You can change the default at any time in Settings, without redeploying.</small>
         </label>
         ${custom || M.error ? `<label class="field"><span>Model id</span><input id="su-model" class="code" value="${esc(current)}" spellcheck="false" placeholder="us.anthropic.claude-sonnet-5-5"></label>` : ""}
       </div>`;
@@ -151,31 +153,46 @@
     if (W.step === "requirements") render();
   }
 
+/** One connected GitHub account: whose the token is, what it is, and what can be done with it. */
+  function accountRowHtml(a) {
+    const facts = a.valid
+      ? [a.kind && `${a.kind} token`, a.scopes?.length && a.scopes.join(", "), a.projects ? `${a.projects} project${a.projects === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")
+      : a.error || "The stored token doesn't work.";
+    return `
+      <div class="set-account${a.valid ? "" : " bad"}">
+        <b>${esc(a.login || "Unknown account")}</b>
+        ${a.default ? '<span class="tag-default">Default</span>' : ""}
+        <span class="muted">${esc(facts)}</span><span class="spacer"></span>
+        ${a.default || !a.valid ? "" : `<button class="btn btn-ghost btn-sm" data-su="default-account" data-login="${esc(a.login)}">Make default</button>`}
+        ${a.default || a.projects ? "" : `<button class="btn btn-ghost btn-sm" data-su="remove-account" data-login="${esc(a.login)}">Remove</button>`}
+      </div>`;
+  }
+
   function githubHtml() {
-    const t = W.token;
-    let status = `<div class="loading" style="justify-content:flex-start">${spinner}Looking for a stored token…</div>`;
-    if (t) {
-      status = t.stored && t.valid !== false
-        ? `<div class="conn-result ok"><dl><dt>Stored token</dt><dd>${esc(t.login)} · ${esc(t.kind)}${t.scopes?.length ? ` · ${esc(t.scopes.join(", "))}` : ""}</dd></dl></div>`
-        : t.stored ? `<div class="conn-result bad">${esc(t.error || "The stored token doesn't work.")} Paste a new one below.</div>`
-        : t.error ? `<div class="conn-result bad">${esc(t.error)}</div>` : "";
+    const A = W.accounts;
+    const rows = A?.accounts || [];
+    let list = `<div class="loading" style="justify-content:flex-start">${spinner}Looking for stored tokens…</div>`;
+    if (A) {
+      list = (A.failed ? `<div class="conn-result bad">${esc(A.failed)}</div>` : "")
+        + (rows.length ? `
+          <div class="su-accounts">${rows.map(accountRowHtml).join("")}</div>
+          <p class="su-note">New projects use the default account. Any project can use another one of these instead: choose it when you connect the project, or later in its Configuration tab.</p>` : "");
     }
-    const have = complete.github();
     return `
       <h1>Give agents access to GitHub</h1>
-      <p class="setup-lede">Agents clone your repos, push branches and open pull requests with a GitHub token. It's stored in AWS Secrets Manager in your account, and this app never shows it again.</p>
+      <p class="setup-lede">Agents clone your repos, push branches and open pull requests with a GitHub token. You can add one for each GitHub account you work in. They're stored in AWS Secrets Manager in your account, and this app never shows them again.</p>
       <div class="setup-card">
-        ${status}
+        ${list}
         <ol class="su-how">
-          <li><button class="linkish" data-su="open-token-page">Create a token on GitHub</button> with the <code>repo</code> scope ticked (the link fills that in). It can reach every repo your account can, create new ones, and manage webhooks.</li>
+          <li><button class="linkish" data-su="open-token-page">Create a token on GitHub</button> with the <code>repo</code> scope ticked (the link fills that in), while signed in to the account it's for. It can reach every repo that account can, create new ones, and manage webhooks.</li>
           <li>Copy the token and paste it here.</li>
         </ol>
-        <label class="field"><span>${have ? "Replace the token" : "GitHub token"}</span>
+        <label class="field"><span>${rows.length ? "Add another GitHub token" : "GitHub token"}</span>
           <input id="su-token" type="password" class="code" placeholder="ghp_… or github_pat_…" autocomplete="off" spellcheck="false">
-          <small>A fine-grained token also works if it covers all repositories with read and write access to Contents, Issues, Pull requests, Webhooks and Administration.</small></label>
-        <div class="f-row-actions"><button class="btn btn-secondary" data-su="save-token">${W.busy ? spinner : ""}Check and store it</button></div>
+          <small>A fine-grained token also works if it covers all repositories with read and write access to Contents, Issues, Pull requests, Webhooks and Administration.${rows.length ? " A token for an account already listed replaces that account's token." : ""}</small></label>
+        <div class="f-row-actions"><button class="btn btn-secondary" data-su="save-token">${W.busy ? spinner : ""}Check and add it</button></div>
       </div>
-      ${foot("deploy", { enabled: have })}`;
+      ${foot("deploy", { enabled: complete.github() })}`;
   }
 
   function deployHtml() {
@@ -216,14 +233,17 @@
         ${d.running ? "" : foot(null)}`;
     }
     const existing = id?.existing?.runtime_arn;
-    // A different model only reaches the agents by updating the deployment.
+    // A deployment that reads its model from the factory's settings switches without an update;
+    // an older one only gets a different model by being updated.
+    const live = !!id?.existing?.model_live;
     const deployedModel = id?.existing?.model_id;
     const modelChange = existing && deployedModel && deployedModel !== W.state.model_id;
     const modelName = (mid) => W.models?.models.find((m) => m.id === mid)?.name || mid;
     return `
       <h1>${existing ? "AWS Software Factory is already deployed here" : "Ready to deploy"}</h1>
       <p class="setup-lede">${existing
-        ? `Account ${esc(id.account)} already has a deployment in ${esc(id.region)}. Use it as it is, which changes nothing in your account, or update it: that rebuilds the agents and the factory from this version of the app and takes a few minutes.${modelChange ? ` Its agents use <b>${esc(modelName(deployedModel))}</b>; update it to switch them to <b>${esc(modelName(W.state.model_id))}</b>.` : ""}`
+        ? `Account ${esc(id.account)} already has a deployment in ${esc(id.region)}. Use it as it is, which changes nothing in your account, or update it: that rebuilds the agents and the factory from this version of the app and takes a few minutes.${modelChange ? (live ? ` Either way its agents switch from <b>${esc(modelName(deployedModel))}</b> to <b>${esc(modelName(W.state.model_id))}</b>, from their next run.`
+          : ` Its agents use <b>${esc(modelName(deployedModel))}</b>; update it to switch them to <b>${esc(modelName(W.state.model_id))}</b>.`) : ""}`
         : `This creates everything AWS Software Factory needs in account ${esc(id?.account || "")}, region ${esc(id?.region || W.state.region)}.`}</p>
       <div class="setup-card">
         <ul class="su-creates">
@@ -237,7 +257,7 @@
       </div>
       <div class="setup-foot">
         <button class="btn btn-ghost" data-go="github">Back</button><span class="spacer"></span>
-        ${existing && modelChange ? `<button class="btn btn-secondary btn-lg" data-su="adopt" title="Changes nothing in your account; keeps ${esc(modelName(deployedModel))}">Use it as it is</button><button class="btn btn-primary btn-lg" data-su="deploy">Update the deployment</button>`
+        ${existing && modelChange && !live ? `<button class="btn btn-secondary btn-lg" data-su="adopt" title="Changes nothing in your account; keeps ${esc(modelName(deployedModel))}">Use it as it is</button><button class="btn btn-primary btn-lg" data-su="deploy">Update the deployment</button>`
           : existing ? '<button class="btn btn-secondary btn-lg" data-su="deploy" title="Rebuilds the agents and the factory from this version of the app">Update the deployment</button><button class="btn btn-primary btn-lg" data-su="adopt" title="Changes nothing in your account">Use it as it is</button>'
           : '<button class="btn btn-primary btn-lg" data-su="deploy">Deploy to my account</button>'}
       </div>`;
@@ -261,7 +281,7 @@
     render();
     if (step === "requirements" && !W.checks) loadChecks();
     if (step === "requirements" && !W.models) loadModels();
-    if (step === "github" && !W.token) loadToken();
+    if (step === "github" && !W.accounts) loadAccounts();
   }
 
   // Setup is complete. Projects live in the account, not the deploy, so look for existing ones
@@ -279,8 +299,8 @@
     if (W.step === "requirements") render();
   }
 
-  async function loadToken() {
-    try { W.token = await api().setup_token_status(); } catch (e) { W.token = { stored: false, error: errMsg(e) }; }
+  async function loadAccounts() {
+    try { W.accounts = await api().setup_github_accounts(); } catch (e) { W.accounts = { accounts: [], failed: errMsg(e) }; }
     if (W.step === "github") render();
   }
 
@@ -292,7 +312,7 @@
     try {
       W.identity = await call("setup_use_account", profile, region);
       W.state.model_id = W.identity.model_id;
-      W.checks = W.token = W.models = null;   // they describe the previous account
+      W.checks = W.accounts = W.models = null;   // they describe the previous account
       W.customModel = false;
       W.done = false;
     } catch { W.identity = null; } finally { W.busy = false; render(); }
@@ -304,8 +324,19 @@
     if (!token.trim()) { toast("Paste the token first.", "error"); return; }
     W.busy = true; render();
     try {
-      W.token = await call("setup_save_token", token);
-      toast(`Stored the token for ${W.token.login}`, "success");
+      const { added, ...accounts } = await call("setup_add_github_account", token);
+      W.accounts = accounts;
+      toast(`Stored the token for ${added.login}${added.default ? ", the default account" : ""}`, "success");
+    } catch { /* shown */ } finally { W.busy = false; render(); }
+  }
+
+  /** "Make default" or "Remove" on a listed account. */
+  async function accountAction(method, login, done) {
+    if (W.busy) return;
+    W.busy = true;
+    try {
+      W.accounts = await call(method, login);
+      toast(done, "success");
     } catch { /* shown */ } finally { W.busy = false; render(); }
   }
 
@@ -344,17 +375,23 @@
     }, 1000);
   }
 
-  async function action(name) {
+  async function action(name, el) {
     if (name === "check-account") return void checkAccount();
     if (name === "reload") { W.state = await api().setup_state(); return void render(); }
     if (name === "recheck") { W.state.model_id = $("#su-model")?.value.trim() || W.state.model_id; return void loadChecks(); }
     if (name === "open-token-page") return void api().open_url(TOKEN_URL);
     if (name === "save-token") return void saveToken();
+    if (name === "default-account") return void accountAction("setup_default_github_account", el.dataset.login, `${el.dataset.login} is now the default for new projects`);
+    if (name === "remove-account") {
+      const ok = await window.CA.confirmDialog({ title: `Remove the GitHub account ${el.dataset.login}?`, body: "Its token is deleted from your AWS account. Nothing on GitHub changes.", ok: "Remove account" });
+      if (!ok) return;
+    }
+    if (name === "remove-account") return void accountAction("setup_remove_github_account", el.dataset.login, `Removed ${el.dataset.login}`);
     if (name === "deploy") return void startDeploy();
     if (name === "cancel-deploy") return void call("setup_cancel_deploy");
     if (name === "toggle-log") { W.logOpen = !W.logOpen; return void render(); }
     if (name === "adopt") {
-      try { await call("setup_adopt", W.identity.existing.runtime_arn); } catch { return; }
+      try { await call("setup_adopt", W.identity.existing.runtime_arn, W.state.model_id); } catch { return; }
       W.adopted = true;
       await finished();
       return void render();
@@ -382,7 +419,7 @@
     const step = e.target.closest("[data-step], [data-go]");
     if (step) return void go(step.dataset.step || step.dataset.go);
     const a = e.target.closest("[data-su]");
-    if (a) return void action(a.dataset.su);
+    if (a) return void action(a.dataset.su, a);
   });
   // Picking a model re-runs the checks, which include a real call to it.
   $("#setup").addEventListener("change", (e) => {

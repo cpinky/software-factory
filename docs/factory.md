@@ -192,7 +192,7 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   how to test.
 - **Spend**: the project header shows the tokens its agents used this
   calendar month (UTC). Set **Monthly token budget** in Configuration (under
-  Checks, model and limits) and queued work waits once it is spent; agents
+  Checks and limits) and queued work waits once it is spent; agents
   already running finish. Enter your model's input and output prices there
   and token counts also show an estimated cost. The estimate uses the prices
   you typed, not your AWS bill.
@@ -212,6 +212,37 @@ review with a "review the diff" chip. Open it and:
   with its description and check results.
 - **Request changes** sends it back to an agent on the same branch; the gate
   holds again when that agent finishes.
+
+### The model agents use
+
+The default model is saved in the factory's settings record in DynamoDB
+(`model_id`), and every run reads it as it starts, so changing it under
+**Default model** in the app's Settings applies from the next run without a
+redeploy. The app makes a one-token call to the model first and refuses one
+Bedrock won't run. A project's own model (Configuration tab) still wins over
+the default. Deploying from setup saves the model chosen there as the
+default; a runtime with no saved default, such as one deployed before this
+existed, uses the `BEDROCK_MODEL_ID` it was deployed with, and its model can
+only be changed by updating the deployment.
+
+### More than one GitHub account
+
+The factory can hold a token for each GitHub account you work in. Setup's
+GitHub step lists them, labeled by whose they are, and takes more: each token
+is checked with GitHub and stored in Secrets Manager as
+`cloudagent/github-token/<login>`, a name the roles the deploy created can
+already read. One account is the **default**: its token is also kept in
+`cloudagent/github-token`, and new projects use it. The first token added is
+the default; **Make default** on another account changes it for new projects
+only, since projects that were on the old default are kept on it.
+
+A project can use any of the accounts: in the connect dialog or the project's
+Configuration tab, choose it under **GitHub account** (or **Add another GitHub
+account…** to paste a token there). The project records it as
+`github_secret_id`, and everything done for that project uses it: syncing
+issues, the agents' clone and push, pull requests, merges and the webhook.
+The app's Settings lists the accounts too; one that isn't the default and
+that no project uses can be removed, which deletes its token from AWS.
 
 ### Merge conflicts between agents
 

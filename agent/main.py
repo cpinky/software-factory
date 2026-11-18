@@ -67,6 +67,8 @@ import threading
 
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 
+from factory import store
+
 from . import factory_run, preview, terminal, workspace
 from .coding_agent import build_agent
 from .events import client_events as _client_events
@@ -75,7 +77,8 @@ from .tools import github
 from .workspace import ensure_repo
 
 app = BedrockAgentCoreApp()
-agent = build_agent(os.environ.get("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-5"))
+# Each session is a fresh sandbox, so this reads the model saved in the factory's settings as it starts.
+agent = build_agent(store.default_model())
 
 _repo_ready = False
 _agent_busy = False  # a model turn is in progress; user commands wait for it

@@ -27,6 +27,7 @@ lists items by status in the order they should be worked.
 """
 
 import datetime
+import os
 import time
 import uuid
 from decimal import Decimal
@@ -154,8 +155,23 @@ def set_paused(paused: bool) -> None:
     _update({"pk": "FACTORY", "sk": "SETTINGS"}, {"paused": paused, "updated_at": _iso()})
 
 
-def put_project(project: dict) -> None:
-    item = _stored({**project, "pk": "PROJECT", "sk": project["id"], "updated_at": _iso()})
+def set_default_model(model_id: str) -> None:
+    _update({"pk": "FACTORY", "sk": "SETTINGS"}, {"model_id": model_id, "updated_at": _iso()})
+
+
+def default_model() -> str:
+    """The model agents use unless their project names one: the one saved in the factory's
+    settings, which can change at any time, else the one the runtime was deployed with."""
+    try:
+        saved = get_settings().get("model_id")
+    except Exception:  # noqa: BLE001 - no table (a runtime deployed without the factory), or it can't be read
+        saved = None
+    return saved or os.environ.get("BEDROCK_MODEL_ID") or "us.anthropic.claude-sonnet-5"
+
+
+def put_project(project: dict, new: bool = False) -> None:
+    """Save a whole project. `new` says it is being connected now, which stamps created_at."""
+    item = _stored({**({"created_at": _iso()} if new else {}), **project, "pk": "PROJECT", "sk": project["id"], "updated_at": _iso()})
     table().put_item(Item=item)
 
 

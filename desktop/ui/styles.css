@@ -934,6 +934,16 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .col { flex: 1 0 146px; max-width: 340px; min-height: 0; display: flex; flex-direction: column; border-radius: 16px; background: color-mix(in srgb, var(--ink) 4%, var(--panel)); }
 .col-head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; font: 650 13px var(--display); }
 .col-head .n { min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--bg-active); color: var(--muted); font: 700 11px/18px var(--font); text-align: center; }
+.f-account-add { display: flex; gap: 8px; margin-top: 6px; }
+.f-account-add input { flex: 1; min-width: 0; }
+.set-account { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 13px; }
+.set-account .muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.set-account.bad .muted { color: var(--red); }
+.tag-default { padding: 1px 7px; border-radius: 999px; background: var(--accent-soft, rgba(255, 153, 0, 0.16)); color: var(--accent-ink); font: 600 11px var(--font); }
+.su-accounts { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius); }
+.su-accounts .set-account { padding: 6px 8px 6px 12px; min-height: 40px; }
+.su-accounts .set-account + .set-account { border-top: 1px solid var(--line); }
+.su-note { margin: -4px 0 0; font-size: 12.5px; color: var(--text-muted); line-height: 1.5; }
 .col-head .col-act { margin-left: auto; height: 24px; padding: 0 9px; font: 600 12px var(--font); }
 .col-head .mark { width: 9px; height: 9px; border-radius: 3px; background: var(--text-faint); }
 .col.c-working .mark { background: var(--accent); }

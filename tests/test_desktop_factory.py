@@ -440,3 +440,137 @@ def test_merge_all_queues_every_open_pull_request_and_can_be_stopped(api, tracke
     assert api.factory_merge_all("demo")["queued"] == 0                      # already queued
     assert api.factory_stop_merge_all("demo") == 2
     assert "automerge" not in store.get_item("demo", "1")
+
+
+def test_projects_can_be_connected_through_more_than_one_github_account(api, tracker, monkeypatch):
+    import boto3
+
+    from agent import secrets as agent_secrets
+    from desktop import factory_api, setup_api
+    from factory import secrets
+
+    monkeypatch.setenv("GITHUB_TOKEN_SECRET_ID", "cloudagent/github-token")
+    monkeypatch.setattr(setup_api.SetupApi, "_account_cache", {})
+    monkeypatch.setattr(setup_api.SetupApi, "_just_added", {})
+    logins = {"default_token_0123456789": "dana", "second_token_0123456789": "dana-work", "newer_token_0123456789": "dana"}
+    monkeypatch.setattr(setup_api.SetupApi, "_github_account",
+                        staticmethod(lambda token: {"login": logins[token], "kind": "fine-grained", "scopes": []}))
+
+    class Hub:
+        def __init__(self, repo, token):
+            self.token = token
+
+        def call(self, method, url, body=None, absolute=False):
+            return {"login": logins[self.token]}, {}
+
+        def pages(self, *a, **k):
+            return []
+
+    monkeypatch.setattr(factory_api, "GitHub", Hub)
+    client = boto3.client("secretsmanager", region_name="us-west-2")
+    stored = lambda name: client.get_secret_value(SecretId=name)["SecretString"]  # noqa: E731
+    listed = lambda: [(a["login"], a["default"], a["projects"]) for a in api.factory_github_accounts()["accounts"]]  # noqa: E731
+    # A deployment from before accounts had names: only the default secret exists.
+    client.create_secret(Name="cloudagent/github-token", SecretString="default_token_0123456789")
+    secrets.get.cache_clear()
+
+    accounts = api.factory_github_accounts()
+    assert accounts["default"] == "dana" and listed() == [("dana", True, 1)]       # the demo project uses the default
+    assert accounts["accounts"][0]["valid"] and "token" not in str(accounts)
+    added = api.factory_add_github_account(" second_token_0123456789 ")
+    assert added["login"] == "dana-work" and added["default"] is False
+    assert stored("cloudagent/github-token/dana-work") == "second_token_0123456789"
+    assert listed() == [("dana", True, 1), ("dana-work", False, 0)]
+    assert api.factory_github_owners("dana-work")["user"] == "dana-work" and api.factory_github_owners()["user"] == "dana"
+    assert api.factory_github_owners("dana")["user"] == "dana"                     # the default has no secret of its own yet
+
+    # Adding the default account again replaces its token, in its own secret and the default one.
+    assert api.factory_add_github_account("newer_token_0123456789")["default"] is True
+    assert stored("cloudagent/github-token") == stored("cloudagent/github-token/dana") == "newer_token_0123456789"
+
+    # A project picks its account; everything the factory does for it then uses that token.
+    form = {"id": "work", "repo_url": "https://github.com/dana-work/app", "new": True}
+    with pytest.raises(ValueError, match="isn't connected"):
+        api.factory_save_project({**form, "github_account": "stranger"})
+    saved = api.factory_save_project({**form, "github_account": "dana-work"})["project"]
+    assert saved["github_account"] == "dana-work"
+    project = store.get_project("work")
+    assert project["github_secret_id"] == "cloudagent/github-token/dana-work"
+    assert secrets.github_token(project) == "second_token_0123456789" and secrets.github_token(store.get_project("demo")) == "newer_token_0123456789"
+    assert listed() == [("dana", True, 1), ("dana-work", False, 1)]
+    # ...and so does the agent's sandbox, which the run points at the project's secret.
+    agent_secrets.use_secret(project["github_secret_id"])
+    assert agent_secrets.get_github_token() == "second_token_0123456789"
+    agent_secrets.use_secret(None)
+    assert agent_secrets.get_github_token() == "newer_token_0123456789"
+
+    # Saving without the field keeps the account; choosing the default one clears it.
+    api.factory_save_project({"id": "work", "repo_url": "https://github.com/dana-work/app"})
+    assert store.get_project("work")["github_secret_id"] == "cloudagent/github-token/dana-work"
+    with pytest.raises(RuntimeError, match="still used by work"):
+        api.factory_remove_github_account("dana-work")
+    with pytest.raises(ValueError, match="is the default"):
+        api.factory_remove_github_account("dana")
+    api.factory_save_project({"id": "work", "repo_url": "https://github.com/dana-work/app", "github_account": "dana"})
+    assert "github_secret_id" not in store.get_project("work")
+
+    # A new default is for new projects: the ones on the old default stay on it.
+    with pytest.raises(ValueError, match="isn't connected"):
+        api.factory_default_github_account("stranger")
+    api.factory_default_github_account("dana-work")
+    assert stored("cloudagent/github-token") == "second_token_0123456789"
+    assert listed() == [("dana-work", True, 0), ("dana", False, 2)]
+    assert {store.get_project(p)["github_secret_id"] for p in ("demo", "work")} == {"cloudagent/github-token/dana"}
+    secrets.get.cache_clear()
+    assert secrets.github_token(store.get_project("demo")) == "newer_token_0123456789"
+    assert secrets.github_token() == "second_token_0123456789"
+    fresh = api.factory_save_project({"id": "fresh", "repo_url": "https://github.com/dana-work/fresh", "new": True, "github_account": ""})
+    assert fresh["project"]["github_account"] == "" and "github_secret_id" not in store.get_project("fresh")
+
+    for name in ("demo", "work"):
+        api.factory_save_project({"id": name, "repo_url": store.get_project(name)["repo_url"], "github_account": "dana-work"})
+    api.factory_remove_github_account("dana")
+    assert listed() == [("dana-work", True, 3)]
+
+
+def test_the_default_model_is_saved_in_the_factory_and_read_by_each_run(api, monkeypatch):
+    from agent import factory_run
+    from desktop import setup_api
+
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-5")
+    checked = []
+
+    def require(region, model_id):
+        checked.append(model_id)
+        if "broken" in model_id:
+            raise RuntimeError(f"Bedrock wouldn't run {model_id}")
+    monkeypatch.setattr(setup_api.SetupApi, "_require_model", staticmethod(require))
+    run_model = lambda project: factory_run.Run({"project": project, "item": {"item_id": "1"}, "lock": {"owner": "o", "fence": 1}}).model_id  # noqa: E731
+
+    # A deployment from before the setting existed: runs use the model it was deployed with, and it can't be changed here.
+    assert api.factory_default_model()["live"] is False and store.default_model() == "us.anthropic.claude-sonnet-5"
+    with pytest.raises(RuntimeError, match="Update the deployment"):
+        api.factory_set_default_model("us.anthropic.claude-opus-5-5")
+
+    store.set_default_model("us.anthropic.claude-sonnet-5")       # what a deploy from this version does
+    assert api.factory_default_model() == {"model_id": "us.anthropic.claude-sonnet-5", "live": True}
+    with pytest.raises(RuntimeError, match="wouldn't run"):
+        api.factory_set_default_model("us.broken-model")
+    assert api.factory_set_default_model(" us.anthropic.claude-opus-5-5 ")["model_id"] == "us.anthropic.claude-opus-5-5"
+    assert checked == ["us.broken-model", "us.anthropic.claude-opus-5-5"]
+
+    # The next run uses it, with no redeploy; a project's own model still wins.
+    assert run_model({"id": "demo"}) == "us.anthropic.claude-opus-5-5"
+    assert run_model({"id": "demo", "model_id": "us.anthropic.claude-haiku-5-5"}) == "us.anthropic.claude-haiku-5-5"
+    assert store.get_settings().get("paused") in (None, False)   # the pause switch shares the record and is untouched
+
+
+def test_projects_are_listed_in_the_order_they_were_connected(api, monkeypatch):
+    real = store._iso
+    for name, stamp in (("zebra", "2031-03-01T00:00:00Z"), ("apple", "2031-04-01T00:00:00Z")):     # connected in this order
+        monkeypatch.setattr(store, "_iso", lambda ts=None, stamp=stamp: stamp)
+        api.factory_save_project({"id": name, "repo_url": f"https://github.com/acme/{name}", "new": True, "webhook": False})
+        monkeypatch.setattr(store, "_iso", real)
+    api.factory_save_project({"id": "zebra", "repo_url": "https://github.com/acme/zebra", "trigger_label": "go"})   # an edit doesn't move it
+    assert store.get_project("zebra")["created_at"] == "2031-03-01T00:00:00Z"
+    assert [p["id"] for p in api.factory_overview()["projects"]] == ["apple", "zebra", "demo"]      # newest first

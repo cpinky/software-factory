@@ -98,6 +98,56 @@ def test_token_is_checked_with_github_then_stored(api, monkeypatch):
     assert client.get_secret_value(SecretId="cloudagent/github-token")["SecretString"].startswith("github_pat_")
 
 
+def _lagging(client, paginator):
+    client.get_paginator = lambda name: paginator()
+    return client
+
+
+def test_setup_keeps_several_github_accounts_and_one_default(api, monkeypatch):
+    api.setup_use_account("", "us-west-2")
+    monkeypatch.setattr(SetupApi, "_account_cache", {})
+    monkeypatch.setattr(SetupApi, "_just_added", {})
+    accounts = {"ghp_" + "a" * 36: {"login": "octo", "kind": "classic", "scopes": ["repo"]},
+                "ghp_" + "b" * 36: {"login": "octo-work", "kind": "classic", "scopes": ["repo", "workflow"]}}
+
+    def account(token):
+        if token not in accounts:
+            raise http.HttpError(401, "Bad credentials", "https://api.github.com/user")
+        return accounts[token]
+    monkeypatch.setattr(SetupApi, "_github_account", staticmethod(account))
+    client = boto3.client("secretsmanager", region_name="us-west-2")
+    stored = lambda name: client.get_secret_value(SecretId=name)["SecretString"]  # noqa: E731
+
+    assert api.setup_github_accounts() == {"default": "", "error": "", "accounts": []}
+    first = api.setup_add_github_account("ghp_" + "a" * 36)       # the first account is the default
+    assert first["added"]["default"] is True and first["default"] == "octo"
+    # Secrets Manager's listing can lag behind a new secret; the account is listed straight away regardless.
+    stale = type("Stale", (), {"paginate": lambda self, **kw: [{"SecretList": [{"Name": "cloudagent/github-token/octo"}]}]})
+    monkeypatch.setattr(SetupApi, "_secrets_client", staticmethod(lambda region: _lagging(boto3.client("secretsmanager", region_name=region), stale)))
+    second = api.setup_add_github_account("ghp_" + "b" * 36)
+    monkeypatch.setattr(SetupApi, "_secrets_client", staticmethod(lambda region: boto3.client("secretsmanager", region_name=region)))
+    assert second["added"]["default"] is False
+    assert [(a["login"], a["default"], a["kind"], a["scopes"], a["valid"]) for a in second["accounts"]] == [
+        ("octo", True, "classic", ["repo"], True), ("octo-work", False, "classic", ["repo", "workflow"], True)]
+    assert "ghp_" not in json.dumps(second)                        # tokens never come back
+    assert stored("cloudagent/github-token") == stored("cloudagent/github-token/octo") == "ghp_" + "a" * 36
+
+    changed = api.setup_default_github_account("octo-work")
+    assert changed["default"] == "octo-work" and stored("cloudagent/github-token") == "ghp_" + "b" * 36
+    assert api.setup_token_status()["login"] == "octo-work"
+    with pytest.raises(ValueError, match="is the default"):
+        api.setup_remove_github_account("octo-work")
+    assert [a["login"] for a in api.setup_remove_github_account("octo")["accounts"]] == ["octo-work"]
+
+    # A token GitHub no longer accepts is listed as such, and the next one added takes over as default.
+    del accounts["ghp_" + "b" * 36]
+    SetupApi._account_cache.clear()
+    broken = api.setup_github_accounts()["accounts"][0]
+    assert broken["login"] == "octo-work" and broken["valid"] is False and "rejected" in broken["error"]
+    client.delete_secret(SecretId="cloudagent/github-token/octo-work", ForceDeleteWithoutRecovery=True)
+    assert api.setup_add_github_account("ghp_" + "a" * 36)["default"] == "octo"
+
+
 def _wait(api):
     for _ in range(100):
         status = api.setup_deploy_status()

@@ -139,6 +139,8 @@ class FactoryApi:
             "model_id": project.get("model_id") or "", "checks": project.get("checks") or [],
             "setup": project.get("setup") or [], "related_repos": project.get("related_repos") or [],
             "instructions": project.get("instructions") or "",
+            # The GitHub account this project is connected through; "" is the deployment's default one.
+            "github_account": (project.get("github_secret_id") or "").rpartition("/")[2],
             "has_backlog": tracker.get("type", "github") in ("github", "jira", "linear"),   # trackers that can list and close
             "price_in": float(project.get("price_in") or 0), "price_out": float(project.get("price_out") or 0),
             **{key: project_setting(project, key) for key in (
@@ -215,14 +217,17 @@ class FactoryApi:
                 projects, working, needs = [], [], []
                 for project in store.list_projects():
                     items = store.list_items(project["id"])
-                    projects.append(self._project_view(project, items))
+                    # Projects connected before created_at was recorded are placed by their first item.
+                    created = project.get("created_at") or min((i["created_at"] for i in items if i.get("created_at")),
+                                                               default=project.get("updated_at") or "")
+                    projects.append({**self._project_view(project, items), "created_at": created})
                     needs += self._needs(project["id"], items)
                     working += [{"project": project["id"], **self._item_view(i)} for i in items if i["status"] in store.ACTIVE]
         except (RuntimeError, ClientError, BotoCoreError) as exc:
             return {"connected": False, "error": _aws_message(exc), "projects": [], "working": [], "needs": []}
         region, stack = self._factory_config()
         return {
-            "connected": True, "paused": paused, "projects": sorted(projects, key=lambda p: p["id"]),
+            "connected": True, "paused": paused, "projects": sorted(sorted(projects, key=lambda p: p["id"]), key=lambda p: p["created_at"], reverse=True),   # newest first
             "working": sorted(working, key=lambda i: i.get("claimed_at") or 0),
             "needs": sorted(needs, key=lambda n: n["at"] or 0, reverse=True),
             "webhook_base": outputs.get("WebhookUrl", ""), "dashboard_url": outputs.get("DashboardUrl", ""),
@@ -537,8 +542,19 @@ class FactoryApi:
                    "review": form.get("review") is not False,
                    "approve_before_pr": bool(form.get("approve_before_pr")),
                    "resolve_conflicts": form.get("resolve_conflicts") is not False}
+        if "github_account" in form:      # absent: keep whatever the project already uses
+            account = text("github_account")
+            chosen = None
+            if account:
+                from desktop.setup_api import SetupApi
+
+                chosen = next((a for a in self.factory_github_accounts()["accounts"] if a["login"].lower() == account.lower()), None)
+                if not chosen:
+                    raise ValueError(f"The GitHub account '{account}' isn't connected. Add it first, then choose it.")
+            # The default account is "no choice": the project uses whatever token is the default one.
+            project["github_secret_id"] = SetupApi._account_secret_id(chosen["login"]) if chosen and not chosen["default"] else None
         if "related_repos" in form:
-            project["related_repos"] = self._related_repos(form.get("related_repos"), repo, existing.get("related_repos") or [])
+            project["related_repos"] = self._related_repos(form.get("related_repos"), repo, existing.get("related_repos") or [], project)
         for key, (low, high) in _LIMITS.items():
             raw = form.get(key)
             if raw in (None, ""):
@@ -573,9 +589,10 @@ class FactoryApi:
         created_repo = None
         if new_repo:   # last, so a form that doesn't validate never leaves a repo behind
             created_repo = self._create_repo(text("repo_owner"), text("repo_name"), text("repo_description"),
-                                             form.get("repo_private") is not False)
+                                             form.get("repo_private") is not False,
+                                             **({"project": project} if project.get("github_secret_id") else {}))
             project.update(repo_url=created_repo["url"], base_branch=created_repo["default_branch"])
-        store.put_project({k: v for k, v in project.items() if k not in ("pk", "sk") and v is not None})
+        store.put_project({k: v for k, v in project.items() if k not in ("pk", "sk") and v is not None}, new=not existing)
         project = store.get_project(project_id)
 
         result = {"project": self._project_view(project), "created": not existing, "waiting": None, "tracker_error": None,
@@ -590,7 +607,7 @@ class FactoryApi:
     # ---- GitHub repositories -----------------------------------------------
 
     @staticmethod
-    def _related_repos(raw, main_repo: str, before: list) -> list[dict]:
+    def _related_repos(raw, main_repo: str, before: list, project: dict | None = None) -> list[dict]:
         """Validate the related-repositories list from the form. Each newly added repo is
         checked with the factory's token, since agents can only read what the token can."""
         if isinstance(raw, str):
@@ -610,7 +627,7 @@ class FactoryApi:
             was = next((r for r in before if r.get("url") == url), None)
             if was is None or (writable and not was.get("writable")):
                 try:
-                    found, _ = GitHub(repo_from_url(url), secrets.github_token()).call("GET", "")
+                    found, _ = GitHub(repo_from_url(url), secrets.github_token(project)).call("GET", "")
                 except http.HttpError as exc:
                     raise ValueError(f"The factory's GitHub token can't read {repo_from_url(url)} (HTTP {exc.status}). "
                                      "Give the token access to it, or leave it out.") from None
@@ -652,11 +669,12 @@ class FactoryApi:
         suggested = [{**by_name[name], "reason": f"referenced in {path}"} for name, path in found.items()]
         return {"candidates": candidates, "suggested": suggested}
 
-    def factory_github_owners(self) -> dict:
-        """Where the factory's GitHub token can create a repository: the
-        account it belongs to, and that account's organizations."""
+    def factory_github_owners(self, account: str = "") -> dict:
+        """Where a GitHub account's token can create a repository: the account
+        itself and its organizations. `account` is a connected account's login;
+        empty means the deployment's default one."""
         self._factory()
-        client = GitHub("", secrets.github_token())
+        client = GitHub("", self._account_token(account))
         user, _ = client.call("GET", f"{GITHUB_API}/user", absolute=True)
         try:
             orgs = client.pages(f"{GITHUB_API}/user/orgs?per_page=100", limit=100, absolute=True)
@@ -664,8 +682,8 @@ class FactoryApi:
             orgs = []
         return {"user": user["login"], "orgs": sorted(o["login"] for o in orgs)}
 
-    def _create_repo(self, owner: str, name: str, description: str, private: bool) -> dict:
-        client = GitHub("", secrets.github_token())
+    def _create_repo(self, owner: str, name: str, description: str, private: bool, project: dict | None = None) -> dict:
+        client = GitHub("", secrets.github_token(project))
         user, _ = client.call("GET", f"{GITHUB_API}/user", absolute=True)
         path = "/user/repos" if owner.lower() == user["login"].lower() else f"/orgs/{owner}/repos"
         try:
@@ -684,6 +702,51 @@ class FactoryApi:
             raise
         return {"url": repo["html_url"], "full_name": repo["full_name"], "default_branch": repo.get("default_branch") or "main",
                 "private": repo.get("private", private)}
+
+    # ---- GitHub accounts ---------------------------------------------------
+    #
+    # A deployment can hold tokens for several GitHub accounts; one is the default, and a
+    # project chooses any of them (its github_secret_id). desktop/setup_api.py owns how they
+    # are stored; these are the same operations for the app once the factory is deployed.
+
+    def _account_token(self, login: str = "") -> str:
+        from desktop.setup_api import SetupApi
+
+        token = SetupApi._read_token(SetupApi._secrets_client(self._factory_config()[0]), SetupApi._account_secret_id(login)) if login else None
+        return token or secrets.github_token()      # the default account may have no secret of its own
+
+    def factory_github_accounts(self) -> dict:
+        """The GitHub accounts projects can be connected through, the default first."""
+        from desktop.setup_api import SetupApi
+
+        self._factory()
+        return SetupApi._list_accounts(self._factory_config()[0], store.list_projects())
+
+    @_locked
+    def factory_add_github_account(self, token: str) -> dict:
+        """Check a token with GitHub and store it as an account projects can be
+        connected through. Adding an account again replaces its token."""
+        from desktop.setup_api import SetupApi
+
+        self._factory()
+        return SetupApi._add_account(self._factory_config()[0], token)
+
+    @_locked
+    def factory_default_github_account(self, login: str) -> None:
+        """Make an account the default for new projects. Projects on the previous default keep it."""
+        from desktop.setup_api import SetupApi
+
+        self._factory()
+        SetupApi._set_default_account(self._factory_config()[0], login, store.list_projects(),
+                                      lambda project_id, secret_id: store.update_project(project_id, github_secret_id=secret_id))
+
+    @_locked
+    def factory_remove_github_account(self, login: str) -> None:
+        """Forget a GitHub account and delete its token from AWS."""
+        from desktop.setup_api import SetupApi
+
+        self._factory()
+        SetupApi._remove_account(self._factory_config()[0], login, store.list_projects())
 
     # ---- backlog -----------------------------------------------------------
 
@@ -888,6 +951,31 @@ class FactoryApi:
         if only is not None and not only:
             raise ValueError("Choose at least one sub-task to release.")
         return sync.approve_plan(project, item, only)
+
+    def factory_default_model(self) -> dict:
+        """The model agents use unless their project names one. `live` says whether this
+        deployment reads it at the start of each run, so it can be changed without a redeploy."""
+        self._factory()
+        saved = store.get_settings().get("model_id") or ""
+        deployed = (self._config().get("model_id") if hasattr(self, "_config") else "") or ""
+        return {"model_id": saved or deployed, "live": bool(saved)}
+
+    @_locked
+    def factory_set_default_model(self, model_id: str) -> dict:
+        """Change the model agents use by default. Takes effect on the next run."""
+        from desktop.setup_api import SetupApi
+
+        self._factory()
+        model_id = str(model_id or "").strip()
+        if not store.get_settings().get("model_id"):
+            # Set by the deploy that also ships the agents which read it.
+            raise RuntimeError("This deployment was made before the model could be changed here. "
+                               "Run setup and choose Update the deployment once; after that it can.")
+        SetupApi._require_model(self._factory_config()[0], model_id)
+        store.set_default_model(model_id)
+        if hasattr(self, "_save_config"):
+            self._save_config(model_id=model_id)
+        return self.factory_default_model()
 
     @_locked
     def factory_pause(self, project_id: str | None, paused: bool) -> None:

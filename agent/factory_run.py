@@ -41,6 +41,7 @@ from factory.config import project_setting
 from factory.trackers.github import GitHub, repo_from_url
 
 from . import checks, context, review, steer, workspace
+from . import secrets as agent_secrets
 from .coding_agent import build_agent
 from .events import client_events
 from .tools import factory as factory_tools
@@ -136,7 +137,7 @@ class Run:
         lock = payload["lock"]
         self.pid, self.item_id = self.project["id"], str(self.item["item_id"])
         self.owner, self.fence, self.slot = lock["owner"], int(lock["fence"]), lock.get("slot")
-        self.model_id = self.project.get("model_id") or os.environ.get("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-5")
+        self.model_id = self.project.get("model_id") or store.default_model()
         self.tokens = {"input_tokens": 0, "output_tokens": 0}
         self.transcript: list[dict] = []
         self.artifacts: dict[str, str] = {}
@@ -593,6 +594,8 @@ async def run(payload: dict) -> None:
     global busy, repo_ready
     busy = True
     task = Run(payload)
+    # Clone, push and open pull requests as the GitHub account this project is connected through.
+    agent_secrets.use_secret(task.project.get("github_secret_id"))
     beat = threading.Thread(target=task.heartbeat, daemon=True)
     beat.start()
     threading.Thread(target=task.live, daemon=True).start()

@@ -1202,6 +1202,40 @@
     $("#conn-result").innerHTML = "";
     renderMotionSeg();
     openModal("#settings-modal");
+    window.Factory?.accounts($("#set-accounts"));
+    renderModelSetting();
+  }
+
+  /** The Settings dialog's "Default model": the default for every project, changed in place. */
+  async function renderModelSetting() {
+    const sel = $("#set-model"), note = $("#set-model-note");
+    sel.disabled = true;
+    sel.innerHTML = "<option>Loading…</option>";
+    note.textContent = "";
+    let cur, listed;
+    try { [cur, listed] = await Promise.all([api().factory_default_model(), api().setup_models()]); } catch (e) {
+      sel.innerHTML = "<option>Unavailable</option>";
+      note.textContent = errMsg(e);
+      return;
+    }
+    const models = listed.models || [];
+    const option = (id, name) => `<option value="${esc(id)}" ${id === cur.model_id ? "selected" : ""}>${esc(name)}</option>`;
+    sel.innerHTML = (models.some((m) => m.id === cur.model_id) || !cur.model_id ? "" : option(cur.model_id, cur.model_id))
+      + models.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("");
+    sel.disabled = !cur.live;
+    note.textContent = cur.live
+      ? "Used by every project that doesn't set its own in its Configuration tab, and by Tasks. A change applies from the next run; nothing is redeployed."
+      : "This deployment was made before the model could be changed here. Run setup and choose Update the deployment once; after that, a change here applies from the next run.";
+    sel.onchange = async () => {
+      const picked = sel.value, name = sel.selectedOptions[0].textContent;
+      sel.disabled = true;
+      try {
+        cur = await call("factory_set_default_model", picked);
+        toast(`Agents now use ${name}, from their next run`, "success");
+      } catch { /* shown */ }
+      sel.value = cur.model_id;
+      sel.disabled = false;
+    };
   }
 
   function renderMotionSeg() {
@@ -1222,6 +1256,7 @@
     c.title = title || "";
   }
 
+  let connRetry = 0;   // the pending re-check while the runtime is settling
   async function checkConnection({ show } = {}) {
     const box = $("#conn-result");
     if (show) { box.className = "conn-result"; box.innerHTML = `<div class="loading" style="justify-content:flex-start"><span class="spinner"></span>Checking…</div>`; }
@@ -1229,7 +1264,12 @@
       const r = await api().check_connection();
       const rt = r.runtime;
       const ready = rt && rt.status === "READY";
-      setConn(ready, ready ? `Runtime ${rt.platformVersion || ""}`.trim() : rt ? rt.status : "No runtime set", `AWS account ${r.account}`);
+      // Right after a deploy the runtime is still UPDATING for a little while. That isn't a fault
+      // (no red dot), and it's looked at again until it settles instead of being left on screen.
+      const settling = rt && /^(CREATING|UPDATING)$/.test(rt.status);
+      setConn(ready ? true : settling ? null : false, ready ? `Runtime ${rt.platformVersion || ""}`.trim() : rt ? rt.status : "No runtime set", `AWS account ${r.account}`);
+      clearTimeout(connRetry);
+      if (settling) connRetry = setTimeout(() => checkConnection(), 5000);
       if (show) {
         box.className = `conn-result ${ready ? "ok" : ""}`;
         box.innerHTML = `<dl>

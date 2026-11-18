@@ -20,6 +20,10 @@
     backlog: null,         // factory_backlog(project): open issues not yet handed to agents
     repoMode: "existing",  // connect form: use an existing GitHub repo, or create one
     owners: null,          // factory_github_owners(), for the "create a repo" form
+    accounts: null,        // factory_github_accounts(): the GitHub accounts a project can be connected through
+    addingAccount: false,  // the "add another GitHub account" token field is showing
+    models: null,          // { default: factory_default_model(), models: setup_models().models }, for a project's model picker
+    customModel: false,    // "Other model id…" chosen in a project form: a text box replaces the list
     backlogItem: null,     // id of the backlog issue open in the drawer (not yet a work item)
     item: null,            // id of the item open in the drawer
     itemProject: null,
@@ -670,6 +674,7 @@
       <div class="f-grid">
         <label class="field"><span>Name</span><input name="id" placeholder="web" value="${v("id")}" ${isNew ? "required" : "disabled"} spellcheck="false"></label>
         <label class="field"><span>Base branch</span><input name="base_branch" value="${v("base_branch", d.base_branch || "main")}" spellcheck="false"></label>
+        <div class="field wide" data-role="account">${accountFieldHtml(p?.github_account || "")}</div>
         ${isNew ? `<div class="field wide"><span>Repository</span><div class="seg" role="radiogroup">
           <button type="button" role="radio" data-repo-mode="existing" aria-checked="${F.repoMode === "existing"}">Use an existing repo</button>
           <button type="button" role="radio" data-repo-mode="new" aria-checked="${F.repoMode === "new"}">Create a new repo</button></div></div>` : ""}
@@ -680,6 +685,7 @@
           <label class="field wide"><span>Description <em>(optional)</em></span><input name="repo_description" placeholder="What this project is"></label>
           <div class="wide f-toggles">${toggle("repo_private", true, "Private repository", "Created on GitHub with a first commit, so agents have a branch to start from.")}</div>`
           : `<label class="field wide"><span>${isNew ? "Repository URL" : "Repository"}</span><input name="repo_url" placeholder="https://github.com/owner/repo" value="${v("repo_url")}" required spellcheck="false"></label>`}
+        <div class="field wide" data-role="model">${modelFieldHtml(p?.model_id || "")}</div>
       </div>
       <div class="field"><span>Issues come from</span><div class="seg" data-role="tracker-seg" role="radiogroup">${seg}</div></div>
       <div class="f-grid">${trackerFields}</div>
@@ -700,14 +706,12 @@
         ${isNew ? toggle("webhook", true, "Create the GitHub webhook", "So the factory hears about reviews, CI failures and merges right away. Needs webhook admin rights on the token.") : ""}
       </div>
       <details class="f-more">
-        <summary>Checks, model and limits</summary>
+        <summary>Checks and limits</summary>
         <div class="f-grid">
           <label class="field wide"><span>Checks <em>(one per line, name=command; leave empty to detect from the repo)</em></span>
             <textarea name="checks" class="code" rows="3" placeholder="lint=npm run lint&#10;test=npm test" spellcheck="false">${esc((p?.checks || []).map((c) => `${c.name}=${c.command}`).join("\n"))}</textarea></label>
           <label class="field wide"><span>Setup commands <em>(run before the checks)</em></span>
             <textarea name="setup" class="code" rows="2" placeholder="npm ci" spellcheck="false">${esc((p?.setup || []).join("\n"))}</textarea></label>
-          <label class="field wide"><span>Model <em>(Bedrock model id; empty uses the runtime's default)</em></span>
-            <input name="model_id" class="code" value="${v("model_id")}" spellcheck="false"></label>
           ${num("max_attempts", "Attempts", "Fresh sandboxes tried before an item fails.")}
           ${num("max_fix_iterations", "Fix rounds", "Check-and-fix loops inside one sandbox.")}
           ${num("max_review_rounds", "Review rounds", "Reviewer-and-fix loops.")}
@@ -727,6 +731,148 @@
       </div>`;
   }
 
+  // ---------------------------------------------------------------- model
+  /** The "Model" picker in a project form. `selected` is a model id; "" means the factory's default model. */
+  function modelFieldHtml(selected) {
+    const M = F.models;
+    const list = M?.models || [];
+    const name = (id) => { const m = list.find((x) => x.id === id); return m ? m.name : id; };
+    const fallback = M?.default?.model_id ? `Default model (${name(M.default.model_id)})` : "Default model";
+    const custom = F.customModel || (!!selected && !!M && !list.some((m) => m.id === selected));
+    const option = (value, label) => `<option value="${esc(value)}" ${!custom && value === selected ? "selected" : ""}>${esc(label)}</option>`;
+    return `
+      <span>Model</span>
+      <select ${custom ? "data-model-pick" : 'name="model_id" data-model-pick'}>
+        ${option("", fallback)}
+        ${list.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("")}
+        ${!M && selected ? option(selected, selected) : ""}
+        <option value="__other" ${custom ? "selected" : ""}>Other model id…</option>
+      </select>
+      ${custom ? `<input name="model_id" class="code" value="${esc(selected)}" placeholder="us.anthropic.claude-sonnet-5-5" spellcheck="false" style="margin-top:6px">` : ""}
+      <small>${custom ? "Any Bedrock model id or inference profile your account can call."
+        : "The model this project's agents think with. The default is the one set in Settings, and follows it when that changes."}</small>`;
+  }
+
+  function refreshModelField(form, selected) {
+    const box = form && $('[data-role="model"]', form);
+    if (box) box.innerHTML = modelFieldHtml(selected ?? form.elements.model_id?.value ?? "");
+  }
+
+  async function loadModels() {
+    try {
+      const [chosen, listed] = await Promise.all([api().factory_default_model(), api().setup_models()]);
+      F.models = { default: chosen, models: listed.models || [] };
+    } catch { return; }
+    accountForms().forEach((form) => refreshModelField(form));
+  }
+
+  /** The model list changed: "Other model id…" swaps in a text box, anything else swaps it back out. */
+  function modelPicked(select) {
+    const form = select.closest("form");
+    F.customModel = select.value === "__other";
+    refreshModelField(form, F.customModel ? "" : select.value);
+    if (F.customModel) form.elements.model_id?.focus();
+  }
+
+  // ---------------------------------------------------------------- GitHub accounts
+  /** The "GitHub account" picker in a project form. `selected` is a login; "" is the default account. */
+  function accountFieldHtml(selected) {
+    const A = F.accounts;
+    if (A && selected.toLowerCase() === (A.default || "").toLowerCase()) selected = "";   // pinned to what is now the default
+    const others = A ? A.accounts.filter((a) => !a.default).map((a) => a.login) : (selected ? [selected] : []);
+    const option = (value, label) => `<option value="${esc(value)}" ${value === selected ? "selected" : ""}>${esc(label)}</option>`;
+    return `
+      <span>GitHub account</span>
+      <select name="github_account" data-prev="${esc(selected)}">
+        ${option("", A?.default ? `${A.default} (default)` : "Default account")}
+        ${others.map((login) => option(login, login)).join("")}
+        <option value="__add">Add another GitHub account…</option>
+      </select>
+      <small>Agents clone, push and open pull requests for this project as this account.</small>
+      ${F.addingAccount ? `
+        <div class="f-account-add">
+          <input id="f-account-token" type="password" placeholder="Token for the other account: ghp_… or github_pat_…" spellcheck="false" autocomplete="off">
+          <button type="button" class="btn btn-secondary" data-account="add">Add account</button>
+          <button type="button" class="btn btn-ghost" data-account="cancel">Cancel</button>
+        </div>
+        <small>Create the token while signed in to that GitHub account, with access to the repos you'll connect (a classic token needs the <code>repo</code> scope). It is checked with GitHub and stored in your AWS account, like the first one.</small>` : ""}`;
+  }
+
+  function refreshAccountField(form, selected) {
+    const box = form && $('[data-role="account"]', form);
+    if (!box) return;
+    box.innerHTML = accountFieldHtml(selected ?? form.elements.github_account?.value ?? "");
+  }
+
+  const accountForms = () => [$("#f-project-form"), $("#f-settings-form")].filter(Boolean);
+
+  async function loadAccounts() {
+    try { F.accounts = await api().factory_github_accounts(); } catch { return; }
+    accountForms().forEach((form) => refreshAccountField(form));
+  }
+
+  /** A different account was picked: the owners a new repo can be created under are that account's. */
+  function accountChanged(select) {
+    const form = select.closest("form");
+    if (select.value === "__add") {
+      F.addingAccount = true;
+      refreshAccountField(form, select.dataset.prev || "");
+      return void $("#f-account-token", form)?.focus();
+    }
+    select.dataset.prev = select.value;
+    F.owners = null;
+    if (form.dataset.new === "1" && F.repoMode === "new") setRepoMode(form, "new");
+  }
+
+  async function accountAction(action, el) {
+    const form = el.closest("form");
+    if (action === "cancel") { F.addingAccount = false; return void refreshAccountField(form); }
+    const token = $("#f-account-token", form)?.value.trim();
+    if (!token) return void toast("Paste a token for the other GitHub account.", "error");
+    el.disabled = true;
+    el.innerHTML = '<span class="spinner"></span>Checking…';
+    let added;
+    try { added = await call("factory_add_github_account", token); } catch { return void refreshAccountField(form); }
+    F.addingAccount = false;
+    F.owners = null;
+    await loadAccounts();
+    refreshAccountField(form, added.login);
+    toast(`Added the GitHub account ${added.login}`, "success");
+    if (form.dataset.new === "1" && F.repoMode === "new") setRepoMode(form, "new");
+  }
+
+  /** The app Settings dialog's list of GitHub accounts: which is the default, and what each is used by. */
+  async function renderAccountList(el) {
+    if (!el) return;
+    el.innerHTML = '<div class="loading" style="justify-content:flex-start"><span class="spinner"></span>Loading…</div>';
+    let A;
+    try { A = F.accounts = await api().factory_github_accounts(); } catch (e) { el.innerHTML = `<small>${esc(errMsg(e))}</small>`; return; }
+    el.innerHTML = A.accounts.map((a) => `
+      <div class="set-account${a.valid ? "" : " bad"}">
+        <b>${esc(a.login || "Unknown account")}</b>
+        ${a.default ? '<span class="tag-default">Default</span>' : ""}
+        <span class="muted">${esc(a.valid ? (a.projects ? plural(a.projects, "project") : "not used by any project") : (a.error || "The stored token doesn't work."))}</span><span class="spacer"></span>
+        ${a.default || !a.valid ? "" : `<button type="button" class="btn btn-ghost btn-sm" data-default-account="${esc(a.login)}">Make default</button>`}
+        ${a.default || a.projects ? "" : `<button type="button" class="btn btn-ghost btn-sm" data-remove-account="${esc(a.login)}">Remove</button>`}
+      </div>`).join("") || "<small>No GitHub account yet. Add one in setup.</small>";
+    el.onclick = async (e) => {
+      const make = e.target.closest("[data-default-account]");
+      const remove = e.target.closest("[data-remove-account]");
+      if (make) {
+        const login = make.dataset.defaultAccount;
+        try { await call("factory_default_github_account", login); } catch { return; }
+        toast(`${login} is now the default for new projects`, "success");
+      } else if (remove) {
+        const login = remove.dataset.removeAccount;
+        const ok = await confirmDialog({ title: `Remove the GitHub account ${login}?`, body: "Its token is deleted from your AWS account. Nothing on GitHub changes.", ok: "Remove account" });
+        if (!ok) return;
+        try { await call("factory_remove_github_account", login); } catch { return; }
+        toast(`Removed ${login}`);
+      } else return;
+      renderAccountList(el);
+    };
+  }
+
   function readForm(form) {
     const data = {};
     for (const el of form.elements) {
@@ -742,8 +888,13 @@
     F.repoMode = "existing";
     const form = $("#f-project-form");
     delete form.dataset.named;
+    F.addingAccount = false;
+    F.owners = null;
+    F.customModel = false;
     form.innerHTML = projectFormHtml(null, true);
     openModal("#f-project-modal");
+    loadAccounts();
+    loadModels();
   }
 
   /** Re-render a project form (tracker or repo mode changed), keeping what was typed. */
@@ -756,6 +907,8 @@
       if (!el || name === "tracker_type" || name === "repo_mode") continue;
       if (el.type === "checkbox") el.checked = value; else if (value) el.value = value;
     }
+    const account = form.elements.github_account;
+    if (account) account.dataset.prev = account.value;
   }
 
   async function setRepoMode(form, mode) {
@@ -764,7 +917,7 @@
     if (mode !== "new") return;
     form.elements.repo_name?.focus();
     if (F.owners) return;
-    try { F.owners = await call("factory_github_owners"); } catch { F.repoMode = "existing"; }
+    try { F.owners = await call("factory_github_owners", form.elements.github_account?.value || ""); } catch { F.repoMode = "existing"; }
     if (!$("#f-project-modal").hidden) rerenderForm(form);
   }
 
@@ -845,7 +998,11 @@
     // Don't repaint a form someone is typing in.
     if (F.sig.body !== undefined && $("#f-settings-form") && F.settingsFor === p.id) return;
     F.settingsFor = p.id;
+    F.addingAccount = false;
+    F.customModel = false;
     paint(body, html, "body");
+    loadAccounts();
+    loadModels();
     F.related = { for: p.id, list: (p.related_repos || []).map((r) => ({ ...r })), candidates: null, suggested: [], error: "" };
     renderRelated();
     loadRelated(p.id);
@@ -1793,6 +1950,13 @@
     });
     $("#f-issue-queue").onchange = () => setIssueKind(F.issueKind);
     $("#f-project-form").onsubmit = (e) => { e.preventDefault(); submitProject(e.target); };
+    // The GitHub account picker lives in both project forms (the connect dialog and the Configuration tab).
+    document.addEventListener("change", (e) => { if (e.target.name === "github_account") accountChanged(e.target); });
+    document.addEventListener("change", (e) => { if (e.target.matches?.("select[data-model-pick]")) modelPicked(e.target); });
+    document.addEventListener("click", (e) => { const b = e.target.closest("[data-account]"); if (b) accountAction(b.dataset.account, b); });
+    document.addEventListener("keydown", (e) => {   // Enter in the token box adds the account; it must not submit the form
+      if (e.key === "Enter" && e.target.id === "f-account-token") { e.preventDefault(); accountAction("add", $('[data-account="add"]', e.target.closest("form"))); }
+    });
     $("#f-issue-kind").onclick = (e) => { const b = e.target.closest("[data-kind]"); if (b) setIssueKind(b.dataset.kind); };
     $("#f-issue-form").onsubmit = submitIssue;
     $("#f-issue-body").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitIssue(e); });
@@ -1839,6 +2003,8 @@
       if (k === "r") { e.preventDefault(); refresh(); return true; }
       return false;
     },
+    /** Fill the Settings dialog's GitHub accounts list. */
+    accounts(el) { return renderAccountList(el); },
     /** Keep the sidebar badge fresh while the Tasks side is showing. */
     async peek() {
       try {

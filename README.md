@@ -98,8 +98,10 @@ setup wizard walks through four steps:
    choose the model agents use: every Claude model from 4.5 on (Fable,
    Mythos, Opus, Sonnet, Haiku) that Bedrock offers your account in that
    region, listed live, or any other model id. The check makes a real call to
-   it. To switch models later, run setup again and choose **Update it**; a
-   project can also override the model in its own Configuration tab.
+   it. To switch models later, choose another under **Default model** in the
+   app's Settings: it is saved in the factory and used from the next run,
+   with nothing redeployed. A project can also override the model in its own
+   Configuration tab.
 3. **GitHub** - paste a token; it is checked with GitHub and stored in
    Secrets Manager in your account (`cloudagent/github-token`).
 4. **Deploy** - runs `deploy/deploy.sh` against that account and shows its

@@ -10,6 +10,7 @@ app itself holds no cloud state beyond ~/.cloudagent/config.json.
 Nothing here imports pywebview, so it can be tested without a window.
 """
 
+import collections
 import json
 import os
 import re
@@ -185,6 +186,10 @@ class SetupApi:
 
         existing = self._setup_existing(region)
         self._save_config(profile=profile, region=region)
+        # The model saved in the factory's settings is the one in use; a deployment that has one
+        # reads it at the start of each run, so it can change without a redeploy ("model_live").
+        saved = self._saved_model()
+        existing = {**existing, "model_id": saved or existing.get("model_id"), "model_live": bool(saved)}
         # A different account means the saved runtime isn't this one's.
         account_in_arn = (previous.get("arn") or "").split(":")[4:5]
         if previous.get("arn") and (account_in_arn != [identity["Account"]] or f":{region}:" not in previous["arn"]):
@@ -216,13 +221,45 @@ class SetupApi:
             pass
         return found
 
-    def setup_adopt(self, runtime_arn: str) -> None:
-        """Use a deployment that already exists in the account instead of deploying."""
+    def setup_adopt(self, runtime_arn: str, model_id: str = "") -> None:
+        """Use a deployment that already exists in the account instead of deploying.
+        It keeps its model, unless it can switch without a redeploy and `model_id` asks for another."""
         if not runtime_arn.startswith("arn:aws:bedrock-agentcore:"):
             raise ValueError("That isn't an AgentCore runtime ARN.")
         region = runtime_arn.split(":")[3]
-        deployed = self._setup_existing(region).get("model_id")     # it keeps the model it was deployed with
-        self._save_config(arn=runtime_arn, **({"model_id": deployed} if deployed else {}))
+        self._save_config(arn=runtime_arn)
+        saved = self._saved_model()
+        model_id = (model_id or "").strip()
+        if saved and model_id and model_id != saved:
+            self._require_model(region, model_id)
+            store.set_default_model(model_id)
+            saved = model_id
+        deployed = saved or self._setup_existing(region).get("model_id")
+        if deployed:
+            self._save_config(model_id=deployed)
+
+    def _saved_model(self) -> str | None:
+        """The default model in the factory's settings, when there is a factory that has one."""
+        factory = getattr(self, "_factory", None)
+        if not factory:
+            return None
+        try:
+            factory()
+            return store.get_settings().get("model_id") or None
+        except Exception:  # noqa: BLE001 - not deployed yet, or unreachable
+            return None
+
+    @staticmethod
+    def _require_model(region: str, model_id: str) -> None:
+        """Raise unless Bedrock runs `model_id` for this account, by making a one-token call to it."""
+        if not re.fullmatch(r"[A-Za-z0-9.:/_-]{3,200}", model_id or ""):
+            raise ValueError("That isn't a Bedrock model id.")
+        try:
+            boto3.client("bedrock-runtime", region_name=region).converse(
+                modelId=model_id, messages=[{"role": "user", "content": [{"text": "hi"}]}], inferenceConfig={"maxTokens": 1})
+        except (ClientError, BotoCoreError) as exc:
+            raise RuntimeError(f"Bedrock wouldn't run {model_id} in {region}: {_aws_message(exc)[:200]} "
+                               "Enable access to it in the Bedrock console, or choose another model.") from None
 
     def _save_config(self, **fields) -> None:
         try:
@@ -309,41 +346,13 @@ class SetupApi:
     # ---- GitHub token ------------------------------------------------------
 
     @staticmethod
-    def _github_account(token: str) -> dict:
-        user, headers = GitHub("", token).call("GET", f"{GITHUB_API}/user", absolute=True)
-        scopes = headers.get("X-OAuth-Scopes") or headers.get("x-oauth-scopes")
-        return {"login": user["login"], "kind": "classic" if scopes is not None else "fine-grained",
-                "scopes": [s.strip() for s in (scopes or "").split(",") if s.strip()]}
-
-    def setup_token_status(self) -> dict:
-        """Whether a GitHub token is stored in this account, and whose it is.
-        The token itself never leaves this process."""
-        region = self._config().get("region") or "us-west-2"
-        try:
-            raw = boto3.client("secretsmanager", region_name=region).get_secret_value(SecretId=TOKEN_SECRET_ID)["SecretString"]
-        except ClientError as exc:
-            if exc.response["Error"]["Code"] == "ResourceNotFoundException":
-                return {"stored": False}
-            return {"stored": False, "error": _aws_message(exc)}
-        except BotoCoreError as exc:
-            return {"stored": False, "error": str(exc)}
-        # The secret is a bare token, or JSON with a "token" field (factory/secrets.py reads both).
-        token = json.loads(raw).get("token", "") if raw.strip().startswith("{") else raw.strip()
-        try:
-            return {"stored": True, "valid": True, **self._github_account(token)}
-        except http.HttpError as exc:
-            return {"stored": True, "valid": False, "error": "GitHub rejected the stored token (expired or revoked)." if exc.status == 401 else str(exc)[:200]}
-        except Exception as exc:  # noqa: BLE001 - offline, DNS
-            return {"stored": True, "valid": False, "error": f"Couldn't reach GitHub: {exc}"[:200]}
-
-    def setup_save_token(self, token: str) -> dict:
-        """Check a GitHub token with GitHub, then store it in Secrets Manager
-        where the agents and the factory read it."""
+    def _checked_github_token(token: str) -> tuple[str, dict]:
+        """A pasted token, verified with GitHub: (token, whose it is). Raises with what's wrong."""
         token = (token or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9_]{20,255}", token):
             raise ValueError("That doesn't look like a GitHub token (it starts with ghp_ or github_pat_).")
         try:
-            account = self._github_account(token)
+            account = SetupApi._github_account(token)
         except http.HttpError as exc:
             if exc.status == 401:
                 raise ValueError("GitHub rejected that token. Check that you copied all of it and that it hasn't expired.") from None
@@ -351,20 +360,246 @@ class SetupApi:
         if account["kind"] == "classic" and "repo" not in account["scopes"]:
             raise ValueError("That token is missing the 'repo' scope, which agents need to push branches and open "
                              "pull requests. Create one with 'repo' ticked.")
-        region = self._config().get("region") or "us-west-2"
-        client = boto3.client("secretsmanager", region_name=region)
+        return token, account
+
+    @staticmethod
+    def _store_secret(client, secret_id: str, value: str, description: str) -> None:
         try:
-            client.put_secret_value(SecretId=TOKEN_SECRET_ID, SecretString=token)
+            client.put_secret_value(SecretId=secret_id, SecretString=value)
         except ClientError as exc:
             if exc.response["Error"]["Code"] != "ResourceNotFoundException":
                 raise RuntimeError(f"Couldn't store the token: {_aws_message(exc)}") from None
             try:
-                client.create_secret(Name=TOKEN_SECRET_ID, SecretString=token,
-                                     Description="GitHub token AWS Software Factory uses to clone, push and open pull requests")
+                client.create_secret(Name=secret_id, SecretString=value, Description=description)
             except ClientError as inner:
                 raise RuntimeError(f"Couldn't store the token: {_aws_message(inner)}") from None
+
+    @staticmethod
+    def _github_account(token: str) -> dict:
+        user, headers = GitHub("", token).call("GET", f"{GITHUB_API}/user", absolute=True)
+        scopes = headers.get("X-OAuth-Scopes") or headers.get("x-oauth-scopes")
+        return {"login": user["login"], "kind": "classic" if scopes is not None else "fine-grained",
+                "scopes": [s.strip() for s in (scopes or "").split(",") if s.strip()]}
+
+    def setup_token_status(self) -> dict:
+        """Whether a default GitHub token is stored in this account, and whose it is.
+        The token itself never leaves this process."""
+        try:
+            token = self._read_token(self._secrets_client(self._github_region()), self._account_secret_id())
+        except RuntimeError as exc:
+            return {"stored": False, "error": str(exc)}
+        if token is None:
+            return {"stored": False}
+        return {"stored": True, **self._whose(token)}
+
+    def setup_save_token(self, token: str) -> dict:
+        """Check a GitHub token with GitHub, then store it in Secrets Manager
+        where the agents and the factory read it. Same as adding an account."""
+        return {"stored": True, "valid": True, **self._add_account(self._github_region(), token)}
+
+    # ---- GitHub accounts ---------------------------------------------------
+    #
+    # Each connected GitHub account's token is its own secret, named <default secret>/<login>.
+    # The default secret itself holds a copy of the default account's token: it is what a
+    # project that hasn't chosen an account uses, and what Tasks and the CLI use. The names sit
+    # under the default secret's, so the roles the deploy creates, which may read
+    # "<default secret>*", can read all of them. A project chooses one with its github_secret_id.
+    #
+    # The helpers are static and take the region, so FactoryApi can use them on its own.
+
+    _account_cache: dict = {}          # token -> (expires, account): spares GitHub a lookup per listing
+    # Secrets Manager's listing lags behind a secret it has just created, by seconds to minutes.
+    # Accounts added from this app are remembered here meanwhile, so they are listed at once.
+    _just_added: dict = {}             # login -> when to stop vouching for it
+
+    @staticmethod
+    def _account_secret_id(login: str = "") -> str:
+        base = os.environ.get("GITHUB_TOKEN_SECRET_ID") or TOKEN_SECRET_ID
+        return f"{base}/{login}" if login else base
+
+    @staticmethod
+    def _secrets_client(region: str):
+        return boto3.client("secretsmanager", region_name=region)
+
+    @staticmethod
+    def _read_token(client, secret_id: str) -> str | None:
+        """The token in a secret, or None when there is no such secret."""
+        try:
+            raw = client.get_secret_value(SecretId=secret_id)["SecretString"]
+        except ClientError as exc:
+            # A secret that was just removed answers InvalidRequestException until AWS finishes deleting it.
+            if exc.response["Error"]["Code"] in ("ResourceNotFoundException", "InvalidRequestException"):
+                return None
+            raise RuntimeError(f"Couldn't read the GitHub token: {_aws_message(exc)}") from None
+        except BotoCoreError as exc:
+            raise RuntimeError(f"Couldn't read the GitHub token: {exc}") from None
+        # The secret is a bare token, or JSON with a "token" field (factory/secrets.py reads both).
+        return (json.loads(raw).get("token", "") if raw.strip().startswith("{") else raw.strip()) or None
+
+    @staticmethod
+    def _whose(token: str) -> dict:
+        """Who a stored token belongs to, asked of GitHub: login, kind and scopes with
+        valid=True, or valid=False and what's wrong with it."""
+        cached = SetupApi._account_cache.get(token)
+        if cached and cached[0] > time.time():
+            return {**cached[1], "valid": True}
+        try:
+            account = SetupApi._github_account(token)
+        except http.HttpError as exc:
+            return {"valid": False, "error": "GitHub rejected the stored token (expired or revoked)." if exc.status == 401 else str(exc)[:200]}
+        except Exception as exc:  # noqa: BLE001 - offline, DNS
+            return {"valid": False, "error": f"Couldn't reach GitHub: {exc}"[:200]}
+        SetupApi._account_cache[token] = (time.time() + 300, account)
+        return {**account, "valid": True}
+
+    @staticmethod
+    def _list_accounts(region: str, projects=()) -> dict:
+        """The connected GitHub accounts, the default one first. Logins only; tokens stay in AWS."""
+        client = SetupApi._secrets_client(region)
+        base = SetupApi._account_secret_id()
+        prefix = base + "/"
+        try:
+            pages = client.get_paginator("list_secrets").paginate(Filters=[{"Key": "name", "Values": [prefix]}])
+            logins = sorted({s["Name"][len(prefix):] for page in pages for s in page["SecretList"]
+                             if s["Name"].startswith(prefix) and "DeletedDate" not in s}, key=str.lower)
+        except (ClientError, BotoCoreError) as exc:
+            raise RuntimeError(f"Couldn't list the GitHub accounts: {_aws_message(exc)}") from None
+        recent = [login for login, until in SetupApi._just_added.items() if until > time.time()]
+        logins = sorted({*logins, *(r for r in recent if r.lower() not in {x.lower() for x in logins})}, key=str.lower)
+        default_token = SetupApi._read_token(client, base)
+        rows = []
+        for login in logins:
+            token = SetupApi._read_token(client, prefix + login)
+            if token:
+                rows.append({"kind": "", "scopes": [], **SetupApi._whose(token), "login": login, "default": token == default_token})
+        if default_token and not any(row["default"] for row in rows):
+            # The default token has no secret of its own: stored before accounts had names, or its
+            # account's own secret holds a different token. GitHub says whose it is.
+            owner = SetupApi._whose(default_token)
+            same = next((row for row in rows if row["login"].lower() == owner.get("login", "").lower()), None)
+            if same:
+                same["default"] = True
+            else:
+                rows.append({"login": "", "kind": "", "scopes": [], **owner, "default": True})
+        in_use = collections.Counter(p.get("github_secret_id") or "" for p in projects)
+        for row in rows:
+            row["projects"] = in_use[prefix + row["login"]] + (in_use[""] if row["default"] else 0)
+        rows.sort(key=lambda row: (not row["default"], row["login"].lower()))
+        default = next((row for row in rows if row["default"]), None)
+        return {"default": default["login"] if default else "", "error": (default or {}).get("error", ""), "accounts": rows}
+
+    @staticmethod
+    def _add_account(region: str, token: str) -> dict:
+        """Check a token with GitHub and store it as a connected account. The first one becomes
+        the default; adding an account that's already connected replaces its token."""
+        token, account = SetupApi._checked_github_token(token)
+        client = SetupApi._secrets_client(region)
+        base, named = SetupApi._account_secret_id(), SetupApi._account_secret_id(account["login"])
+        default_token = SetupApi._read_token(client, base)
+        if default_token is None:
+            is_default = True
+        elif (current := SetupApi._read_token(client, named)) is not None:
+            is_default = current == default_token
+        else:
+            # Also the default when the default token is this account's, or no longer works at all.
+            owner = SetupApi._whose(default_token)
+            is_default = not owner["valid"] or owner["login"].lower() == account["login"].lower()
+        SetupApi._store_secret(client, named, token,
+                               f"GitHub token for {account['login']}, used by AWS Software Factory projects connected through that account")
+        if is_default:
+            SetupApi._store_secret(client, base, token,
+                                   "GitHub token AWS Software Factory uses by default to clone, push and open pull requests")
         secrets.get.cache_clear()
-        return {"stored": True, "valid": True, **account}
+        SetupApi._just_added[account["login"]] = time.time() + 600
+        return {**account, "default": is_default}
+
+    @staticmethod
+    def _set_default_account(region: str, login: str, projects=(), pin=None) -> None:
+        """Make a connected account the default for new projects. Projects that were on the
+        previous default stay on it: `pin(project_id, secret_id)` records that for each."""
+        client = SetupApi._secrets_client(region)
+        base = SetupApi._account_secret_id()
+        token = SetupApi._read_token(client, SetupApi._account_secret_id(SetupApi._login(login)))
+        if token is None:
+            raise ValueError(f"The GitHub account '{login}' isn't connected. Add its token first.")
+        previous = SetupApi._read_token(client, base)
+        if previous == token:
+            return
+        following = [p for p in projects if not p.get("github_secret_id")]
+        if previous and following and pin:
+            was = SetupApi._list_accounts(region)["default"]
+            if was:      # unknown when GitHub rejects the old token; those projects move to the new default
+                keep = SetupApi._account_secret_id(was)
+                if SetupApi._read_token(client, keep) is None:
+                    SetupApi._store_secret(client, keep, previous, f"GitHub token for {was}, used by AWS Software Factory "
+                                                                   "projects connected through that account")
+                for project in following:
+                    pin(project["id"], keep)
+        SetupApi._store_secret(client, base, token,
+                               "GitHub token AWS Software Factory uses by default to clone, push and open pull requests")
+        secrets.get.cache_clear()
+
+    @staticmethod
+    def _remove_account(region: str, login: str, projects=()) -> None:
+        """Forget a connected account and delete its token from AWS."""
+        login = SetupApi._login(login)
+        secret_id = SetupApi._account_secret_id(login)
+        if any(row["default"] and row["login"].lower() == login.lower() for row in SetupApi._list_accounts(region)["accounts"]):
+            raise ValueError(f"{login} is the default GitHub account. Make another account the default first.")
+        using = sorted(p["id"] for p in projects if p.get("github_secret_id") == secret_id)
+        if using:
+            raise RuntimeError(f"{login} is still used by {', '.join(using)}. Move those projects to another account first.")
+        try:
+            SetupApi._secrets_client(region).delete_secret(SecretId=secret_id, ForceDeleteWithoutRecovery=True)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+                raise RuntimeError(f"Couldn't remove the account: {_aws_message(exc)}") from None
+        SetupApi._just_added.pop(login, None)
+        secrets.get.cache_clear()
+
+    @staticmethod
+    def _login(login: str) -> str:
+        login = str(login or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login):
+            raise ValueError("That isn't a GitHub account name.")
+        return login
+
+    def _github_region(self) -> str:
+        return self._config().get("region") or "us-west-2"
+
+    def _github_projects(self, strict: bool = False) -> list:
+        """The factory's projects, for what each account is used by. Setup runs before the
+        factory exists, so no factory means no projects; `strict` raises on any other failure."""
+        factory = getattr(self, "_factory", None)
+        if not factory:
+            return []
+        try:
+            factory()
+            return store.list_projects()
+        except Exception as exc:  # noqa: BLE001
+            if strict and "isn't deployed" not in str(exc):
+                raise
+            return []
+
+    def setup_github_accounts(self) -> dict:
+        """The GitHub accounts stored in this AWS account: whose each token is, whether it
+        still works, which is the default, and how many projects use it."""
+        return self._list_accounts(self._github_region(), self._github_projects())
+
+    def setup_add_github_account(self, token: str) -> dict:
+        """Check a token with GitHub and store it. Returns the account and the new list."""
+        added = self._add_account(self._github_region(), token)
+        return {"added": added, **self.setup_github_accounts()}
+
+    def setup_default_github_account(self, login: str) -> dict:
+        """Make an account the default for new projects; existing projects keep theirs."""
+        self._set_default_account(self._github_region(), login, self._github_projects(strict=True),
+                                  lambda project_id, secret_id: store.update_project(project_id, github_secret_id=secret_id))
+        return self.setup_github_accounts()
+
+    def setup_remove_github_account(self, login: str) -> dict:
+        self._remove_account(self._github_region(), login, self._github_projects(strict=True))
+        return self.setup_github_accounts()
 
     # ---- deploy ------------------------------------------------------------
 
@@ -420,6 +655,13 @@ class SetupApi:
             self._save_config(arn=run["runtime_arn"])
             from desktop.factory_api import FactoryApi
             FactoryApi._factory_stack = None
+            # The model just deployed becomes the saved default, which is what runs read from now on.
+            try:
+                if getattr(self, "_factory", None) and self._config().get("model_id"):
+                    self._factory()
+                    store.set_default_model(self._config()["model_id"])
+            except Exception as exc:  # noqa: BLE001 - the deploy itself succeeded; agents fall back to the deployed model
+                run["lines"].append(f"(couldn't save the default model in the factory's settings: {exc})")
             run["ok"] = True
         else:
             run["ok"] = False

@@ -305,6 +305,11 @@
         <div id="set-accounts"></div>
         <small>New projects use the default; each project can choose another in its Configuration tab. Add accounts in setup's GitHub step, or from a project's GitHub account menu.</small>
       </div>
+      <div class="field">
+        <span>Claude Code</span>
+        <div class="set-copy"><code id="set-mcp"></code><button type="button" class="btn btn-secondary btn-sm" id="set-mcp-copy">Copy</button></div>
+        <small>Run this once in Terminal. Claude Code can then read the board, file issues and send instructions to the agents from any folder. It can't change a project's code through this; that stays with the agents.</small>
+      </div>
       <div id="conn-result" class="conn-result"></div>
       <div class="modal-actions">
         <button type="button" id="test-conn" class="btn btn-secondary">Test connection</button>
@@ -346,6 +351,21 @@
 </div>
 
 <!-- Factory: new issue -->
+<div id="as-issues-modal" class="modal" hidden>
+  <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="as-issues-title">
+    <h3 id="as-issues-title">Issues from this conversation</h3>
+    <p class="muted" id="as-issues-lede"></p>
+    <form id="as-issues-form" autocomplete="off">
+      <div id="as-issues-list" class="as-drafts"></div>
+      <div class="modal-actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary" id="as-issues-submit" disabled>Hand to agents</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div id="f-issue-modal" class="modal" hidden>
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="f-issue-title">
     <h3 id="f-issue-title">New issue</h3>

@@ -136,6 +136,30 @@ unspecified, leave the choice to the agent. Choose "task" unless the work clearl
 {context}"""
 
 
+MAX_DRAFTS = 8                 # issues one conversation is turned into at a time
+MAX_TRANSCRIPT_CHARS = 80_000  # how much of the conversation the drafting call reads (the most recent part)
+
+DRAFTS_TOOL = _tool("draft_issues", "The issues to file from this conversation.", {
+    "issues": {"type": "array", "maxItems": MAX_DRAFTS, "items": {
+        "type": "object", "properties": DRAFT_TOOL["toolSpec"]["inputSchema"]["json"]["properties"], "required": ["title", "body", "kind"]}},
+}, ["issues"])
+
+DRAFTS_SYSTEM = """You read a conversation between a person and their assistant about the project "{project}" \
+({repo}) and turn what the person decided they want done into issues for autonomous coding agents.
+
+- One issue per change that can ship as its own pull request. Combine points that belong to one change; split \
+unrelated ones. At most {limit} issues, the most important first.
+- Only work the person asked for or agreed to. Leave out ideas they rejected or only wondered about, and anything \
+the conversation shows was already filed or sent to an agent.
+- The agent that picks an issue up sees only that issue and the repository, never this conversation. Make each one \
+self-contained: a short imperative title, then a body saying what should change, why, and how to tell it works \
+(acceptance criteria as a short list). Keep the concrete details from the conversation: file names, behavior, numbers.
+- Do not invent requirements. Where something was left open, leave the choice to the agent.
+- Choose "task" unless the work clearly needs several pull requests ("prd").
+- If the conversation holds no such work, return an empty list.
+{context}"""
+
+
 def _clip(text: str, limit: int = MAX_TOOL_CHARS, tail: bool = False) -> str:
     if len(text) <= limit:
         return text
@@ -231,6 +255,7 @@ class Chat:
 
 class AssistantApi:
     _assistant_chats: dict[str, Chat] = {}
+    _assistant_unforced: set[str] = set()      # models that reject a forced tool choice
     _assistant_lock = threading.Lock()
 
     # ---- state -------------------------------------------------------------
@@ -421,16 +446,36 @@ class AssistantApi:
             raise state["error"]
         return {"role": "assistant", "content": state["content"]}, state["reason"]
 
-    def _assistant_complete(self, model_id: str, system: str, messages: list[dict], tools: list[dict], tool_name: str) -> dict:
+    def _assistant_complete(self, model_id: str, system: str, messages: list[dict], tools: list[dict], tool_name: str,
+                            max_tokens: int = 2000) -> dict:
         """One short, non-streamed model call that must answer with `tool_name`; returns that tool's input."""
         region = self._assistant_settings().get("region") or "us-west-2"
         client = boto3.client("bedrock-runtime", region_name=region, config=Config(read_timeout=120, retries={"max_attempts": 3}))
-        response = client.converse(modelId=model_id, system=[{"text": system}], messages=messages,
-                                   toolConfig={"tools": tools, "toolChoice": {"tool": {"name": tool_name}}},
-                                   inferenceConfig={"maxTokens": 2000})
-        for block in response["output"]["message"]["content"]:
-            if "toolUse" in block:
-                return block["toolUse"].get("input") or {}
+
+        def ask(forced: bool) -> dict | None:
+            choice = {"tool": {"name": tool_name}} if forced else {"auto": {}}
+            told = system if forced else f"{system}\n\nAnswer only by calling the {tool_name} tool. Do not reply in text."
+            response = client.converse(modelId=model_id, system=[{"text": told}], messages=messages,
+                                       toolConfig={"tools": tools, "toolChoice": choice},
+                                       inferenceConfig={"maxTokens": max_tokens})
+            return next((block["toolUse"].get("input") or {} for block in response["output"]["message"]["content"]
+                         if block.get("toolUse", {}).get("name") == tool_name), None)
+
+        # Some models (Claude Fable 5.2 among them) refuse a forced tool choice. They are asked to
+        # call the tool instead, which they do; the model is remembered so the refused call isn't repeated.
+        if model_id not in AssistantApi._assistant_unforced:
+            try:
+                answer = ask(forced=True)
+                if answer is not None:
+                    return answer
+            except ClientError as exc:
+                if "tool_choice" not in str(exc) and "toolChoice" not in str(exc):
+                    raise
+                AssistantApi._assistant_unforced.add(model_id)
+        for _ in range(2):
+            answer = ask(forced=False)
+            if answer is not None:
+                return answer
         raise RuntimeError("The model didn't return a draft.")
 
     def assistant_draft_issue(self, project_id: str, description: str) -> dict:
@@ -440,14 +485,7 @@ class AssistantApi:
             raise ValueError("Describe what you want done first.")
         project = self._assistant_project(project_id)
         workspace = self._assistant_workspace(project_id)
-        context = []
-        try:
-            open_items = [f"- {i['title']}" for i in self.factory_board(project_id)["items"]
-                          if i["status"] not in ("DONE", "CANCELLED") and i.get("title")][:30]
-            if open_items:
-                context.append("Work already filed (do not duplicate it):\n" + "\n".join(open_items))
-        except Exception:  # noqa: BLE001 - context is a nicety
-            pass
+        context = self._assistant_filed(project_id)
         if (workspace / ".git").exists():
             try:
                 context.append("Files in the repository:\n" + _clip(self._tool_list_files(None, project, workspace, {}, None), 4000))
@@ -467,6 +505,84 @@ class AssistantApi:
             raise RuntimeError("The model didn't return a draft.")
         return {"title": title, "body": str(draft.get("body", "")).strip(), "kind": "prd" if draft.get("kind") == "prd" else "task",
                 "model_id": self._assistant_model()}
+
+    def _assistant_filed(self, project_id: str) -> list[str]:
+        """Context for a drafting call: the work already on the board, so it isn't filed twice."""
+        try:
+            open_items = [f"- {i['title']}" for i in self.factory_board(project_id)["items"]
+                          if i["status"] not in ("DONE", "CANCELLED") and i.get("title")][:30]
+        except Exception:  # noqa: BLE001 - context is a nicety
+            return []
+        return ["Work already filed (do not duplicate it):\n" + "\n".join(open_items)] if open_items else []
+
+    @staticmethod
+    def _assistant_transcript(chat: Chat) -> str:
+        """The conversation as plain text: what was said, and what was already handed to the agents."""
+        lines = []
+        for message in chat.messages:
+            who = "Person" if message["role"] == "user" else "Assistant"
+            for block in message["content"]:
+                if block.get("text", "").strip():
+                    lines.append(f"{who}: {block['text'].strip()}")
+                elif "toolUse" in block:
+                    name, args = block["toolUse"]["name"], block["toolUse"].get("input") or {}
+                    if name == "create_issue":
+                        lines.append(f"[The assistant asked to file an issue: {args.get('title', '')}]")
+                    elif name == "tell_agent":
+                        lines.append(f"[The assistant asked to send this to the agent on item {args.get('item_id') or chat.item_id}: "
+                                     f"{str(args.get('instructions', ''))[:400]}]")
+        return "\n\n".join(lines)
+
+    def assistant_draft_issues(self, project_id: str, item_id: str = "") -> dict:
+        """Read the chat and draft the issues it adds up to, for the person to check before any is filed."""
+        project = self._assistant_project(project_id)
+        chat = self._assistant_chat(project_id, item_id)
+        with chat.lock:
+            if chat.running:
+                raise RuntimeError("The assistant is still answering. Wait for it to finish, then try again.")
+            transcript = self._assistant_transcript(chat)
+        if "Person: " not in transcript:
+            raise ValueError("There's no conversation to draw on yet. Talk through what you want first.")
+        system = DRAFTS_SYSTEM.format(project=project_id, repo=project.get("repo_url", ""), limit=MAX_DRAFTS,
+                                      context="\n\n".join(self._assistant_filed(project_id)))
+        ask = "The conversation:\n\n" + _clip(transcript, MAX_TRANSCRIPT_CHARS, tail=True) + "\n\nDraft the issues."
+        try:
+            drafted = self._assistant_complete(self._assistant_model(), system, [{"role": "user", "content": [{"text": ask}]}],
+                                               [DRAFTS_TOOL], "draft_issues", max_tokens=8000)
+        except (ClientError, BotoCoreError) as exc:
+            raise RuntimeError(self._assistant_error(exc)) from None
+        issues = []
+        for draft in (drafted.get("issues") or [])[:MAX_DRAFTS]:
+            title = " ".join(str((draft or {}).get("title", "")).split())[:120]
+            if title:
+                issues.append({"title": title, "body": str(draft.get("body", "")).strip(), "kind": "prd" if draft.get("kind") == "prd" else "task"})
+        return {"issues": issues, "model_id": self._assistant_model()}
+
+    def assistant_file_issues(self, project_id: str, issues: list[dict], item_id: str = "") -> dict:
+        """File the drafts the person kept, hand them to the agents, and note it in the chat
+        so the assistant knows they exist."""
+        chat = self._assistant_chat(project_id, item_id)
+        wanted = [(" ".join(str(i.get("title", "")).split()), str(i.get("body", "")).strip(), i.get("kind") == "prd") for i in issues or []]
+        wanted = [w for w in wanted if w[0]][:MAX_DRAFTS]
+        if not wanted:
+            raise ValueError("Choose at least one issue to file.")
+        with chat.lock:
+            if chat.running:
+                raise RuntimeError("The assistant is still answering. Wait for it to finish, then try again.")
+        filed, failed = [], []
+        for title, body, prd in wanted:
+            try:
+                made = self.factory_create_issue(project_id, title, body, prd, True)
+                filed.append({"item_id": made.get("item_id"), "title": title, "url": made.get("url") or ""})
+            except Exception as exc:  # noqa: BLE001 - the rest are still worth filing
+                failed.append({"title": title, "error": str(exc)[:300]})
+        if filed:
+            listed = "; ".join(f"#{f['item_id']} {f['title']}" for f in filed)
+            with chat.lock:
+                chat.emit("note", text=f"Filed from this conversation and handed to the agents: {listed}")
+                chat.add_user_text(f"(I filed these issues from our conversation; they are with the agents now, so don't file them again: {listed})")
+            chat.save()
+        return {"filed": filed, "failed": failed}
 
     def _assistant_run(self, chat: Chat) -> None:
         try:

@@ -1204,6 +1204,8 @@
     openModal("#settings-modal");
     window.Factory?.accounts($("#set-accounts"));
     renderModelSetting();
+    api().factory_mcp_command().then((r) => { $("#set-mcp").textContent = r.command; }).catch(() => { $("#set-mcp").textContent = "Unavailable"; });
+    $("#set-mcp-copy").onclick = async () => { await copyText($("#set-mcp").textContent); toast("Copied. Paste it into Terminal.", "success"); };
   }
 
   /** The Settings dialog's "Default model": the default for every project, changed in place. */

@@ -393,3 +393,45 @@ def test_a_cut_off_tool_call_is_reported_instead_of_run(origin):
     # The same failure over and over ends the turn instead of running to the step limit.
     assert len([e for e in events if e["type"] == "tool"]) == assistant_api.MAX_FAILED_ROUNDS
     assert events[-1]["type"] == "note" and "all failed" in events[-1]["text"]
+
+
+def test_a_conversation_is_turned_into_issues_the_person_checks_before_filing(origin):
+    api = Api(origin, [[{"text": "The board needs a dark theme and the score should persist."}]])
+    asked, filed = [], []
+
+    def complete(model_id, system, messages, tools, tool_name, max_tokens=2000):
+        asked.append((system, messages[0]["content"][0]["text"], tool_name))
+        return {"issues": [{"title": "Add a  dark theme", "body": "Follow the system setting.", "kind": "task"},
+                           {"title": "Persist the score", "body": "Keep it across reloads.", "kind": "prd"},
+                           {"title": " ", "body": "no title"}]}
+    api._assistant_complete = complete
+
+    def create(project_id, title, body, prd, queue):
+        if "score" in title:
+            raise RuntimeError("GitHub said no")
+        filed.append((project_id, title, body, prd, queue))
+        return {"item_id": "12", "url": "https://github.com/acme/demo/issues/12"}
+    api.factory_create_issue = create
+
+    with pytest.raises(ValueError, match="no conversation"):
+        api.assistant_draft_issues("demo")
+    api.assistant_send("demo", "I want a dark theme, and keep my score between games.")
+    finish(api)
+
+    drafted = api.assistant_draft_issues("demo")
+    assert [(d["title"], d["kind"]) for d in drafted["issues"]] == [("Add a dark theme", "task"), ("Persist the score", "prd")]
+    system, transcript, tool = asked[0]
+    assert tool == "draft_issues" and "Tetris" in system                      # the board, so nothing is filed twice
+    assert "Person: I want a dark theme" in transcript and "Assistant: The board needs a dark theme" in transcript
+    assert filed == []                                                        # drafting files nothing
+
+    with pytest.raises(ValueError, match="at least one"):
+        api.assistant_file_issues("demo", [])
+    result = api.assistant_file_issues("demo", drafted["issues"])
+    assert filed == [("demo", "Add a dark theme", "Follow the system setting.", False, True)]
+    assert [f["item_id"] for f in result["filed"]] == ["12"] and result["failed"] == [{"title": "Persist the score", "error": "GitHub said no"}]
+    # The chat records it, and the assistant is told, so it doesn't file the same work again.
+    events = api.assistant_poll("demo")["events"]
+    assert events[-1]["type"] == "note" and "#12 Add a dark theme" in events[-1]["text"]
+    chat = api._assistant_chat("demo")
+    assert "don't file them again: #12 Add a dark theme" in chat.messages[-1]["content"][-1]["text"]

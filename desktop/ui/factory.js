@@ -2005,6 +2005,8 @@
     },
     /** Fill the Settings dialog's GitHub accounts list. */
     accounts(el) { return renderAccountList(el); },
+    /** Something outside the board filed or changed work: reload it now. */
+    refresh() { return F.active ? refresh() : undefined; },
     /** Keep the sidebar badge fresh while the Tasks side is showing. */
     async peek() {
       try {

@@ -4,7 +4,7 @@
 (() => {
   "use strict";
 
-  const { $, esc, api, call, toast, errMsg, ICONS, autosize } = window.CA;
+  const { $, $$, esc, api, call, toast, errMsg, ICONS, autosize, openModal, closeModals } = window.CA;
 
   const TOOL = {
     factory_items: { label: "Read the board", icon: "tool" },
@@ -147,6 +147,7 @@
           </label>
           <button class="meta-link" id="as-ws" hidden title="Show the local checkout in Finder"></button>
           <span class="spacer"></span>
+          <button class="btn btn-secondary btn-sm" id="as-issues" title="Draft issues from what you've discussed here. You check them before any is filed.">Turn into issues</button>
           <button class="btn btn-ghost btn-sm" id="as-reset">New chat</button>
         </div>
         <div class="conversation" id="as-convo"><div class="loading"><span class="spinner"></span>Loading…</div></div>
@@ -170,6 +171,7 @@
     });
     $("#as-ws").onclick = () => call("assistant_reveal", A.project).catch(() => {});
     $("#as-reset").onclick = reset;
+    $("#as-issues").onclick = draftIssues;
     $("#as-convo").addEventListener("click", (e) => {
       const approve = e.target.closest("[data-approve]");
       if (approve) {
@@ -232,6 +234,78 @@
     merge(update);
     renderConvo(true);
     schedule();
+  }
+
+  // ---------------------------------------------------------------- conversation -> issues
+  /** Draft the issues this conversation adds up to and show them for checking. Nothing is filed yet. */
+  async function draftIssues() {
+    if (A.running) return void toast("Wait for the assistant to finish answering first.", "error");
+    if (!A.events.some((e) => e.type === "user")) return void toast("Talk through what you want first, then turn it into issues.", "error");
+    const key = chatKey();
+    const [list, lede, submit] = [$("#as-issues-list"), $("#as-issues-lede"), $("#as-issues-submit")];
+    lede.textContent = "";
+    list.innerHTML = '<div class="loading" style="justify-content:flex-start"><span class="spinner"></span>Reading the conversation…</div>';
+    submit.disabled = true;
+    submit.textContent = "Hand to agents";
+    openModal("#as-issues-modal");
+    let drafted;
+    try { drafted = await api().assistant_draft_issues(A.project, A.item); } catch (e) {
+      list.innerHTML = `<div class="dr-note bad">${esc(errMsg(e))}</div>`;
+      return;
+    }
+    if (key !== chatKey()) return;
+    if (!drafted.issues.length) {
+      list.innerHTML = '<p class="muted">Nothing in this conversation reads as work to hand off yet. Say what you want changed, then try again.</p>';
+      return;
+    }
+    lede.textContent = `Drafted by ${drafted.model_id}. Untick any you don't want and edit the rest; the agents see only what's written here, not the conversation.`;
+    list.innerHTML = drafted.issues.map((d, n) => `
+      <div class="as-draft" data-draft="${n}">
+        <div class="as-draft-head">
+          <input type="checkbox" checked aria-label="File this issue">
+          <input class="as-draft-title" value="${esc(d.title)}" spellcheck="false" aria-label="Title">
+          <select aria-label="Kind" title="Task: one agent, one pull request. PRD: planned into sub-tasks first.">
+            <option value="task" ${d.kind === "prd" ? "" : "selected"}>Task</option><option value="prd" ${d.kind === "prd" ? "selected" : ""}>PRD</option>
+          </select>
+        </div>
+        <textarea rows="6" aria-label="Description">${esc(d.body)}</textarea>
+      </div>`).join("");
+    const count = () => {
+      const n = $$("#as-issues-list .as-draft-head input[type=checkbox]:checked").length;
+      submit.disabled = !n;
+      submit.textContent = n ? `Hand ${n} issue${n === 1 ? "" : "s"} to agents` : "Hand to agents";
+    };
+    list.onchange = count;
+    count();
+  }
+
+  async function fileIssues(e) {
+    e.preventDefault();
+    const submit = $("#as-issues-submit");
+    const issues = $$("#as-issues-list .as-draft").filter((d) => $("input[type=checkbox]", d).checked).map((d) => ({
+      title: $(".as-draft-title", d).value, body: $("textarea", d).value, kind: $("select", d).value }));
+    if (!issues.length || submit.disabled) return;
+    submit.disabled = true;
+    submit.innerHTML = '<span class="spinner"></span>Filing…';
+    let result;
+    try { result = await call("assistant_file_issues", A.project, issues, A.item); } catch { submit.disabled = false; submit.textContent = "Try again"; return; }
+    const n = result.filed.length;
+    if (result.failed.length) {
+      // Keep the ones that didn't go through on screen, with the reason.
+      const failed = new Map(result.failed.map((f) => [f.title.trim(), f.error]));
+      for (const d of $$("#as-issues-list .as-draft")) {
+        const why = failed.get($(".as-draft-title", d).value.trim().replace(/\s+/g, " "));
+        if (why && $("input[type=checkbox]", d).checked) d.insertAdjacentHTML("beforeend", `<div class="dr-note bad">${esc(why)}</div>`); else d.remove();
+      }
+      submit.disabled = false;
+      submit.textContent = "Try the rest again";
+      toast(n ? `Filed ${n}; ${result.failed.length} couldn't be filed` : "None could be filed", "error");
+    } else {
+      closeModals();
+      toast(`Handed ${n} issue${n === 1 ? "" : "s"} to the agents`, "success");
+    }
+    poll();
+    window.Factory?.refresh?.();
   }
 
   async function reset() {
@@ -300,6 +374,9 @@
     const input = $("#as-input");
     if (input && A.shown && chatKey(project, item) === chatKey()) { input.value = text; autosize(input); input.focus(); }
   }
+
+  document.addEventListener("DOMContentLoaded", () => $("#as-issues-form")?.addEventListener("submit", fileIssues));
+  if (document.readyState !== "loading") $("#as-issues-form")?.addEventListener("submit", fileIssues);
 
   window.Assistant = { show, hide, prefill };
 })();

@@ -14,6 +14,8 @@ import calendar
 import json
 import os
 import re
+import shlex
+import sys
 import threading
 import time
 from decimal import Decimal
@@ -951,6 +953,10 @@ class FactoryApi:
         if only is not None and not only:
             raise ValueError("Choose at least one sub-task to release.")
         return sync.approve_plan(project, item, only)
+
+    def factory_mcp_command(self) -> dict:
+        """The command that connects Claude Code to this factory (desktop/mcp_server.py)."""
+        return {"command": f"claude mcp add --scope user software-factory -- {shlex.quote(sys.executable)} -m desktop.mcp_server"}
 
     def factory_default_model(self) -> dict:
         """The model agents use unless their project names one. `live` says whether this

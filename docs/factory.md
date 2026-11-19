@@ -367,6 +367,31 @@ also stopped when the app quits. Conversations are kept in
 chats share one checkout, so let one finish before starting another that
 switches branches.
 
+**Turn into issues**, at the top of the chat, reads the conversation and drafts
+the issues it adds up to: one per change that can ship as its own pull request,
+leaving out ideas you rejected and work already on the board. Nothing is filed
+until you have checked them: untick the ones you don't want, edit the rest, and
+hand them to the agents together. The chat notes what was filed, so the
+assistant doesn't file the same work again.
+
+### From Claude Code
+
+If you work in Claude Code, it can hand work to the factory from your own
+terminal. The app's Settings shows a command under **Claude Code**; run it once:
+
+```
+claude mcp add --scope user software-factory -- /path/to/.venv/bin/python -m desktop.mcp_server
+```
+
+That registers `desktop/mcp_server.py`, a small MCP server that uses the same
+AWS account, region and stack as the app. It gives Claude Code five tools:
+`list_projects`, `list_items` and `get_item` to read the board, `create_issue`
+to file an issue and queue it, and `tell_agent` to send instructions about an
+existing item to its agent. There is deliberately no tool that changes a
+project's code: that stays with the agents, behind the checks and the reviewer.
+Claude Code asks before it calls a tool, which is the confirmation step for the
+two that start agent work.
+
 ### Other trackers
 
 The code always lives on GitHub (that's where agents push and open pull

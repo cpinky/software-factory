@@ -1203,6 +1203,24 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-approve { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 14px; padding: 14px 16px; border: 2px solid var(--accent); border-radius: 14px; background: var(--panel); box-shadow: 0 3px 0 color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .as-approve pre { margin: 0; padding: 9px 11px; border-radius: 8px; background: var(--code-bg); font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
 .as-note { margin: 0 0 12px; color: var(--text-faint); font-size: 12.5px; }
+.modal-card.wide { width: min(720px, 100% - 40px); }
+.as-drafts { display: flex; flex-direction: column; gap: 12px; max-height: min(58vh, 560px); overflow-y: auto; padding-right: 2px; }
+.as-draft { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); }
+.as-draft-head { display: flex; align-items: center; gap: 10px; }
+.as-draft-head .as-draft-title { flex: 1; min-width: 0; font-weight: 600; }
+.as-draft-head select { width: auto; }
+.as-draft .as-draft-title, .as-draft select, .as-draft textarea {
+  border: 1.5px solid var(--line); border-radius: var(--radius); background: var(--paper); color: inherit; font: inherit; outline: 0;
+}
+.as-draft .as-draft-title, .as-draft select { height: 34px; padding: 0 10px; }
+.as-draft textarea { padding: 9px 11px; }
+.as-draft .as-draft-title:focus, .as-draft select:focus, .as-draft textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.as-draft-head input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
+.as-draft textarea { width: 100%; font-size: 12.5px; line-height: 1.5; resize: vertical; }
+.as-draft:has(.as-draft-head input[type=checkbox]:not(:checked)) > textarea,
+.as-draft:has(.as-draft-head input[type=checkbox]:not(:checked)) .as-draft-title { opacity: 0.45; }
+.set-copy { display: flex; align-items: center; gap: 8px; }
+.set-copy code { flex: 1; min-width: 0; padding: 7px 10px; border-radius: var(--radius); background: var(--bg-subtle); font: 12px var(--mono); overflow-x: auto; white-space: nowrap; user-select: text; -webkit-user-select: text; }
 .as-declined { font-size: 11px; font-weight: 650; color: var(--text-faint); }
 .as .md, .as .msg-user, .as .tool-body pre { user-select: text; -webkit-user-select: text; }
 .as .conversation { scroll-behavior: auto; }

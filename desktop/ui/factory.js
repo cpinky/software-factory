@@ -15,6 +15,7 @@
     project: null,         // selected project id, or null for the overview
     tab: "board",
     board: null,           // factory_board(project)
+    done: null,            // factory_done(project): every finished item, for the "See all" view
     queueAt: 0,            // when the merge queue was last given a pass from here
     activity: null,
     backlog: null,         // factory_backlog(project): open issues not yet handed to agents
@@ -41,6 +42,8 @@
     planPick: null,        // { key, ids:Set }: proposed sub-tasks ticked for release
     needSeen: null,        // keys of "needs you" entries already announced
     shots: {},             // screenshot key -> data URL
+    drawerWidth: undefined, // px the drawer was dragged to; null is the default width, undefined is "not read from the saved preferences yet"
+    drawerSave: null,      // timer: the dragged width is saved once it settles
   };
   // The review screen: one item's diff, your comments on its lines, and what to do with it.
   const R = { pid: null, id: null, item: null, data: null, files: [], comments: [], draft: null, confirmMerge: false, busy: false };
@@ -55,6 +58,7 @@
     clock: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 5v3.2l2 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
     dot: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="3" fill="currentColor"/></svg>',
     lock: '<svg viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+    back: '<svg viewBox="0 0 16 16"><path d="M9.5 3.5 5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     eye: '<svg viewBox="0 0 16 16"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
   };
 
@@ -143,6 +147,16 @@
     if (F.tab === "board") renderBoard();
   }
 
+  async function loadDone() {
+    if (!F.project) return;
+    const id = F.project;
+    let done;
+    try { done = await api().factory_done(id); } catch { return; }
+    if (F.project !== id) return;
+    F.done = done;
+    if (F.tab === "done") renderDone();
+  }
+
   async function loadActivity() {
     if (!F.project) return;
     const id = F.project;
@@ -223,6 +237,7 @@
     await runMergeQueue();
     const jobs = [];
     if (F.project && F.tab === "board") jobs.push(loadBoard(), loadBacklog());
+    if (F.project && F.tab === "done") jobs.push(loadDone());
     if (F.project && F.tab === "activity") jobs.push(loadActivity());
     if (F.item) jobs.push(loadItem());
     await Promise.all(jobs);
@@ -367,7 +382,7 @@
       <span class="meta-sep">·</span>
       <span class="tag-chip">${esc(TRACKER_LABEL[p.tracker_type] || p.tracker_type)} · label “${esc(p.trigger_label)}”</span>
       <span class="meta-sep">·</span>${slotsHtml(p)}${usageHtml(p)}`, "meta");
-    const tab = (key, label, n) => `<button role="tab" class="tab" data-ftab="${key}" aria-selected="${F.tab === key}">${label} <kbd>⌘${n}</kbd></button>`;
+    const tab = (key, label, n) => `<button role="tab" class="tab" data-ftab="${key}" aria-selected="${F.tab === key || (key === "board" && F.tab === "done")}">${label} <kbd>⌘${n}</kbd></button>`;
     paint($("#f-tabs"), `
       ${tab("board", "Board", 1)}${tab("assistant", "Assistant", 2)}${tab("activity", "Activity", 3)}${tab("settings", "Configuration", 4)}
       <span class="spacer"></span>
@@ -513,11 +528,13 @@
       if (c.key === "queued") items.sort((x, y) => (x.blocked_by.length - y.blocked_by.length) || (x.priority ?? 5) - (y.priority ?? 5) || (x.created_at || 0) - (y.created_at || 0));
       else if (c.key === "working") items.sort((x, y) => (order[x.status] - order[y.status]) || (x.claimed_at || 0) - (y.claimed_at || 0));
       else items.sort((x, y) => (y.updated_at || 0) - (x.updated_at || 0));
-      const more = c.key === "done" && b.hidden_done ? `<div class="col-empty">+ ${b.hidden_done} older</div>` : "";
+      // The Done column holds only the newest few (factory_board caps it); the rest are behind "See all".
+      const total = items.length + (c.key === "done" ? b.hidden_done || 0 : 0);
+      const more = c.key === "done" && b.hidden_done ? `<button class="btn btn-secondary btn-sm col-more" data-ftab="done" title="Every finished item in this project">See all ${total}</button>` : "";
       return `
         <section class="col c-${c.key}">
-          <div class="col-head"><span class="mark"></span>${c.title}<span class="n">${items.length}</span>${c.key === "review" ? mergeAllHtml(b.items) : ""}</div>
-          <div class="col-body">${items.map((i) => cardHtml(i, !first && !known.has(`${i.item_id}:${c.key}`))).join("") || `<div class="col-empty">${c.empty}</div>`}${more}</div>
+          <div class="col-head"><span class="mark"></span>${c.title}<span class="n">${total}</span>${c.key === "review" ? mergeAllHtml(b.items) : ""}</div>
+          <div class="col-body">${items.map((i) => cardHtml(i, !first && !known.has(`${i.item_id}:${c.key}`))).join("") || `<div class="col-empty">${c.empty}</div>`}</div>${more}
         </section>`;
     }).join("");
     // Keep each column's scroll position across a re-render.
@@ -528,6 +545,33 @@
       $(".board", body).scrollLeft = left;
     }
     F.boardKnown = new Set(b.items.map((i) => `${i.item_id}:${COLUMNS.find((c) => c.statuses.includes(i.status))?.key}`));
+  }
+
+  // ---------------------------------------------------------------- done
+  /** Every finished item of the project, newest first: what the Done column's "See all" opens
+   *  in place of the board. The column itself only holds the newest few. */
+  function renderDone() {
+    const body = $("#f-body");
+    const d = F.done;
+    const head = `
+      <div class="f-done-head">
+        <button class="btn btn-secondary btn-sm" data-ftab="board">${IC.back}Back to board</button>
+        <h3>Done</h3>${d ? `<span class="n">${d.length}</span>` : ""}
+      </div>`;
+    if (!d) { paint(body, `<div class="f-done">${head}<div class="loading"><span class="spinner"></span>Loading finished items…</div></div>`, "body"); return; }
+    const row = (i) => `
+      <button class="f-done-row${i.item_id === F.item ? " active" : ""}" data-item="${esc(i.item_id)}">
+        <span class="f-id">${esc(ref(i.item_id))}</span>
+        <span class="t">${esc(i.title || "(untitled)")}</span>
+        <span class="pr">${i.pr_number ? `<span class="f-chip pr">${ICONS.pr}PR #${i.pr_number}</span>` : ""}</span>
+        <span class="st">${i.status === "DONE" ? `<span class="f-chip ok">${ICONS.check}merged</span>` : '<span class="f-chip">cancelled</span>'}</span>
+        <span class="a" title="${i.updated_at ? esc(new Date(i.updated_at * 1000).toLocaleString()) : ""}">${timeAgo(i.updated_at)}</span>
+      </button>`;
+    const top = $(".f-done-list", body)?.scrollTop || 0;   // keep the place in the list across a refresh
+    const rows = d.map(row).join("") || '<div class="col-empty">Nothing has finished yet.</div>';
+    if (paint(body, `<div class="f-done">${head}<div class="f-done-list"><div class="f-done-rows">${rows}</div></div></div>`, "body")) {
+      $(".f-done-list", body).scrollTop = top;
+    }
   }
 
   // ---------------------------------------------------------------- backlog
@@ -606,7 +650,7 @@
       toast(prd || issue.prd ? `${ref(id)} is queued for planning` : `${ref(id)} handed to the agents`, "success");
       F.backlog.issues = F.backlog.issues.filter((i) => i.id !== id);
       if (F.backlogItem === id) closeDrawer();
-      renderBoard();
+      if (F.tab === "board") renderBoard();
       await loadBoard();
       loadOverview();
     });
@@ -1082,7 +1126,7 @@
     $("#f-drawer").hidden = false;
     $("#view-factory").classList.add("has-drawer");   // the board narrows to make room
     paint($("#f-drawer"), `<div class="loading"><span class="spinner"></span>Loading…</div>`, "drawer");
-    $$(".f-card").forEach((c) => c.classList.toggle("active", c.dataset.item === F.item));
+    $$(".f-card, .f-done-row").forEach((c) => c.classList.toggle("active", c.dataset.item === F.item));
     requestAnimationFrame(() => $(".f-card.active")?.scrollIntoView({ block: "nearest", inline: "nearest" }));
     loadItem();
   }
@@ -1097,8 +1141,72 @@
     $("#view-factory").classList.remove("has-drawer");
     delete F.sig.drawer;
     delete F.sig.drawerHead;
-    $$(".f-card.active").forEach((c) => c.classList.remove("active"));
+    $$(".f-card.active, .f-done-row.active").forEach((c) => c.classList.remove("active"));
     return true;
+  }
+
+  // The drawer's left edge drags. The chosen width lives in --drawer-w on the view, where styles.css
+  // clamps it again, so a width picked in a wide window can't crowd the board out of a narrow one.
+  /** The narrowest and widest the drawer may be in this window, in px: the limits styles.css sets. */
+  function drawerBounds() {
+    const view = $("#view-factory"), css = getComputedStyle(view);
+    const px = (name) => parseFloat(css.getPropertyValue(name)) || 0;
+    const min = px("--drawer-min");
+    return { min, max: Math.max(min, view.clientWidth - px("--board-min") - 24) };   // 24: the margins around the two panels
+  }
+
+  /** Tell assistive tech where the edge is; called when it takes focus and after every move. */
+  function describeResizer() {
+    const handle = $("#f-resizer"), { min, max } = drawerBounds();
+    handle.setAttribute("aria-valuemin", Math.round(min));
+    handle.setAttribute("aria-valuemax", Math.round(max));
+    handle.setAttribute("aria-valuenow", Math.round($("#f-drawer").getBoundingClientRect().width));
+  }
+
+  /** Use `width` px for the drawer (anything that isn't a positive number: the default width). */
+  function setDrawerWidth(width) {
+    F.drawerWidth = width > 0 ? Math.round(width) : null;
+    const style = $("#view-factory").style;
+    if (F.drawerWidth) style.setProperty("--drawer-w", `${F.drawerWidth}px`);
+    else style.removeProperty("--drawer-w");
+  }
+
+  /** The user moved the edge (or reset it with null): apply it within the limits and remember it across launches. */
+  function resizeDrawer(width) {
+    const { min, max } = drawerBounds();
+    setDrawerWidth(width === null ? null : Math.min(max, Math.max(min, width)));
+    describeResizer();
+    clearTimeout(F.drawerSave);
+    F.drawerSave = setTimeout(() => api().save_ui_pref("drawer_width", F.drawerWidth).catch(() => { /* not critical */ }), 400);
+  }
+
+  function wireResizer() {
+    const handle = $("#f-resizer"), view = $("#view-factory");
+    const width = () => $("#f-drawer").getBoundingClientRect().width;
+    let drag = null;   // { x, width, moved }: where the pointer went down and how wide the drawer was then
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();   // a drag across the panels must not select their text
+      drag = { x: e.clientX, width: width() };
+      handle.setPointerCapture(e.pointerId);
+      view.classList.add("resizing");
+    });
+    handle.addEventListener("pointermove", (e) => {
+      if (!drag || (!drag.moved && e.clientX === drag.x)) return;   // a plain click (or the first half of a double-click) changes nothing
+      drag.moved = true;
+      resizeDrawer(drag.width + drag.x - e.clientX);   // the drawer is on the right: dragging left widens it
+    });
+    const end = () => { drag = null; view.classList.remove("resizing"); };
+    handle.addEventListener("pointerup", end);
+    handle.addEventListener("pointercancel", end);
+    handle.addEventListener("dblclick", () => resizeDrawer(null));
+    handle.addEventListener("focus", describeResizer);
+    handle.addEventListener("keydown", (e) => {
+      const dir = { ArrowLeft: 1, ArrowRight: -1 }[e.key];
+      if (!dir || e.metaKey || e.ctrlKey || e.altKey) return;
+      e.preventDefault();
+      resizeDrawer(width() + dir * (e.shiftKey ? 64 : 16));
+    });
   }
 
   function stepperHtml(i) {
@@ -1228,10 +1336,10 @@
         ${i.linked_prs?.length ? `<div class="dr-note"><b>This change spans repositories.</b> ${i.linked_prs.map(linkedHtml).join(" ")} ${i.awaiting_approval ? "Their pull requests open together with this one." : "Review and merge them on GitHub together with this one."}</div>` : ""}
         ${i.status === "IN_REVIEW" && i.rework_exhausted ? `<div class="dr-note warn">The factory has reworked this pull request as many times as the project allows. A person should take it from here.</div>` : ""}
         ${facts.length ? `<dl class="dr-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}
+        ${i.body ? `<section class="dr-section"><h5>Description</h5><div class="dr-desc md">${window.renderMarkdown(i.body)}</div></section>` : ""}
         ${liveHtml(i)}
         ${i.plan?.length ? planHtml(i) : i.plan_detail.length ? `<section class="dr-section"><h5>Sub-tasks</h5><div class="dr-links">${i.plan_detail.map(linkRow).join("")}</div></section>` : ""}
         ${i.deps_detail.length ? `<section class="dr-section"><h5>Depends on</h5><div class="dr-links">${i.deps_detail.map((s) => linkRow({ ...s, status: s.status || "" })).join("")}</div></section>` : ""}
-        ${i.body ? `<section class="dr-section"><h5>Description</h5><div class="dr-desc md">${window.renderMarkdown(i.body)}</div></section>` : ""}
         ${shotCount ? `<section class="dr-section"><h5>Screenshots</h5><button class="chip" data-item-action="review">${ICONS.file}${plural(shotCount, "screenshot")} from the agent’s last run</button></section>` : ""}
         <section class="dr-section"><h5>History</h5><div class="timeline">${timeline || '<div class="muted">Nothing yet.</div>'}</div></section>
         ${artifacts ? `<section class="dr-section"><h5>Run artifacts</h5>${artifacts}</section>` : ""}
@@ -1357,7 +1465,7 @@
       else toast(`Closed ${ref(id)}${r.pr_closed ? ` and pull request #${prNumber}` : ""}`);
       closeDrawer();
       if (F.backlog) F.backlog.issues = F.backlog.issues.filter((x) => x.id !== id);
-      renderBoard();
+      if (F.tab === "board") renderBoard();
       await Promise.all([refresh(), loadBacklog(true)]);
     });
   }
@@ -1733,7 +1841,7 @@
     closeDrawer();
     F.project = id || null;
     F.tab = tab;
-    F.board = F.activity = F.backlog = null;
+    F.board = F.done = F.activity = F.backlog = null;
     F.backlogSettled = false;
     F.boardKnown = null;
     F.settingsFor = null;
@@ -1752,6 +1860,7 @@
     if (tab !== "assistant" && !(F.item && F.drawerTab === "chat")) window.Assistant?.hide();
     if (tab === "assistant") { closeDrawer(); window.Assistant?.show(F.project, $("#f-body")); }
     else if (tab === "board") { renderBoard(); loadBoard(); loadBacklog(); }
+    else if (tab === "done") { renderDone(); loadDone(); }   // the board's "See all" view, not a tab of its own
     else if (tab === "activity") { renderActivity(); loadActivity(); }
     else { closeDrawer(); renderSettings(); }
   }
@@ -1938,7 +2047,7 @@
       const proj = e.target.closest(".f-project[data-project]");
       if (proj) return void selectProject(proj.dataset.project);
       // A click on the board's empty space closes the drawer.
-      if ((F.item || F.backlogItem) && !e.target.closest(".f-drawer") && e.target.closest(".board, .f-feed")) closeDrawer();
+      if ((F.item || F.backlogItem) && !e.target.closest(".f-drawer") && e.target.closest(".board, .f-feed, .f-done")) closeDrawer();
     });
     $("#view-factory").addEventListener("change", (e) => {
       const w = e.target.dataset?.relatedWrite;
@@ -2006,12 +2115,14 @@
     $("#f-fix-form").onsubmit = submitFix;
     $("#f-fix-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitFix(e); });
     document.addEventListener("visibilitychange", () => { if (F.active && !document.hidden) refresh(); });
+    wireResizer();
   }
 
   window.Factory = {
     /** The sidebar switched to Factory. */
     async enter() {
       F.active = true;
+      if (F.drawerWidth === undefined) setDrawerWidth(Number(window.CA.S.settings?.ui?.drawer_width));   // the width it was left at last time
       if (!F.overview) {
         $("#f-offline").hidden = $("#f-onboard").hidden = $("#f-main").hidden = true;
         $("#f-loading").hidden = false;

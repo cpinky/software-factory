@@ -42,8 +42,8 @@
     planPick: null,        // { key, ids:Set }: proposed sub-tasks ticked for release
     needSeen: null,        // keys of "needs you" entries already announced
     shots: {},             // screenshot key -> data URL
-    drawerWidth: undefined, // px the drawer was dragged to; null is the default width, undefined is "not read from the saved preferences yet"
-    drawerSave: null,      // timer: the dragged width is saved once it settles
+    drawerWidth: null,     // px the open drawer was dragged to; null is the default width, which every open starts from
+    hiddenCols: null,      // keys of the board columns switched off with their toggles; null is "not read from the saved preferences yet"
   };
   // The review screen: one item's diff, your comments on its lines, and what to do with it.
   const R = { pid: null, id: null, item: null, data: null, files: [], comments: [], draft: null, confirmMerge: false, busy: false };
@@ -65,8 +65,7 @@
   // Columns of the board, left to right.
   const COLUMNS = [
     { key: "plans", title: "Plans", statuses: ["PLANNED"], empty: "", optional: true },
-    // Usually empty (agents start within a minute), so it only shows while something is actually waiting.
-    { key: "queued", title: "Queued", statuses: ["READY"], empty: "", optional: true },
+    { key: "queued", title: "Queued", statuses: ["READY"], empty: "Nothing is waiting for an agent." },
     { key: "working", title: "Working", statuses: ["CLAIMED", "RUNNING"], empty: "No agents at work." },
     { key: "review", title: "In review", statuses: ["IN_REVIEW"], empty: "Finished work waiting for you shows up here." },
     { key: "attention", title: "Needs attention", statuses: ["FAILED"], empty: "", optional: true },   // shows only when something failed
@@ -349,10 +348,13 @@
     const u = p.usage;
     if (!u) return "";
     const spent = u.input_tokens + u.output_tokens;
-    if (!spent && !p.monthly_token_budget) return "";
+    const limit = p.monthly_token_budget ?? null;      // null: this project has no monthly limit
+    if (!spent && limit === null) return "";
     const cost = costOf(u, p);
-    const cap = p.monthly_token_budget ? ` of ${fmtTokens(p.monthly_token_budget)}` : "";
-    return `<span class="meta-sep">·</span><span class="${p.over_budget ? "tag-chip over" : ""}" title="${p.over_budget ? "The monthly token budget is spent, so queued work is waiting. Raise it in the Configuration tab, or wait for next month." : `Tokens used by this project's agents in ${u.month} (UTC)`}">${p.over_budget ? "Budget reached: " : ""}${fmtTokens(spent)}${cap} tokens this month${cost ? ` · ≈ ${cost}` : ""}</span>`;
+    const cap = limit === null ? "" : ` of ${fmtTokens(limit)}`;
+    const title = p.over_budget ? "The monthly token budget is spent, so queued work is waiting. Raise it or set it to no limit in the Configuration tab, or wait for next month."
+      : `Tokens used by this project's agents in ${u.month} (UTC)${limit === null ? ". No monthly limit is set, so work never waits because of tokens used" : ""}`;
+    return `<span class="meta-sep">·</span><span class="${p.over_budget ? "tag-chip over" : ""}" title="${title}">${p.over_budget ? "Budget reached: " : ""}${fmtTokens(spent)}${cap} tokens this month${limit === null ? " (no limit)" : ""}${cost ? ` · ≈ ${cost}` : ""}</span>`;
   }
 
   function renderHeader() {
@@ -522,9 +524,16 @@
     const order = { CLAIMED: 0, RUNNING: 0 };
     // A cancelled item whose issue is back in the Backlog column is shown there, not twice.
     const inBacklog = new Set(F.backlog?.supported ? F.backlog.issues.map((i) => i.id) : []);
-    const cols = backlogColumnHtml() + COLUMNS.map((c) => {
+    // Every column the board has right now gets a toggle, whether it is switched off or not.
+    const hidden = F.hiddenCols || new Set();
+    const present = [];
+    const backlog = backlogColumnHtml();
+    if (backlog) present.push(["backlog", "Backlog"]);
+    const cols = (hidden.has("backlog") ? "" : backlog) + COLUMNS.map((c) => {
       let items = b.items.filter((i) => c.statuses.includes(i.status) && !(i.status === "CANCELLED" && (inBacklog.has(i.item_id) || p.has_backlog)));
       if (c.optional && !items.length) return "";
+      present.push([c.key, c.title]);
+      if (hidden.has(c.key)) return "";
       if (c.key === "queued") items.sort((x, y) => (x.blocked_by.length - y.blocked_by.length) || (x.priority ?? 5) - (y.priority ?? 5) || (x.created_at || 0) - (y.created_at || 0));
       else if (c.key === "working") items.sort((x, y) => (order[x.status] - order[y.status]) || (x.claimed_at || 0) - (y.claimed_at || 0));
       else items.sort((x, y) => (y.updated_at || 0) - (x.updated_at || 0));
@@ -540,11 +549,22 @@
     // Keep each column's scroll position across a re-render.
     const scroll = $$(".col", body).map((c) => [c.className, $(".col-body", c).scrollTop]);
     const left = $(".board", body)?.scrollLeft || 0;
-    if (paint(body, `<div class="board">${cols}</div>`, "board")) {
+    const toggles = present.map(([key, title]) => `<button class="col-toggle t-${key}" role="switch" aria-checked="${!hidden.has(key)}" data-col-toggle="${key}" title="${hidden.has(key) ? "Show" : "Hide"} the ${title} column"><span class="mark"></span>${title}</button>`).join("");
+    const none = '<div class="board-empty">Every column is hidden. Switch one back on above.</div>';
+    if (paint(body, `<div class="col-toggles" role="group" aria-label="Columns shown on the board">${toggles}</div><div class="board">${cols || none}</div>`, "board")) {
       for (const [cls, top] of scroll) { const col = $$(".col", body).find((c) => c.className === cls); if (col) $(".col-body", col).scrollTop = top; }
       $(".board", body).scrollLeft = left;
     }
     F.boardKnown = new Set(b.items.map((i) => `${i.item_id}:${COLUMNS.find((c) => c.statuses.includes(i.status))?.key}`));
+  }
+
+  /** A column's toggle was clicked: hide the column or show it again, and remember that across launches. */
+  function toggleColumn(key) {
+    const hidden = F.hiddenCols || (F.hiddenCols = new Set());
+    if (!hidden.delete(key)) hidden.add(key);
+    renderBoard();
+    $(`[data-col-toggle="${key}"]`)?.focus();   // the board was repainted: keep the keyboard where it was
+    api().save_ui_pref("hidden_columns", [...hidden]).catch(() => { /* not critical */ });
   }
 
   // ---------------------------------------------------------------- done
@@ -604,7 +624,9 @@
   }
 
   function openBacklogIssue(id) {
+    const width = F.drawerWidth;
     closeDrawer();
+    setDrawerWidth(width);   // going from one issue straight to another isn't a reopen: the panel keeps its width
     F.backlogItem = String(id);
     $("#f-drawer").hidden = false;
     $("#view-factory").classList.add("has-drawer");
@@ -737,6 +759,7 @@
       <label class="f-toggle"><input type="checkbox" name="${name}" ${on ? "checked" : ""}><div><b>${title}</b><span>${text}</span></div></label>`;
     const num = (name, label, hint) => `
       <label class="field"><span>${label}</span><input name="${name}" type="number" value="${v(name, d[name])}"><small>${hint}</small></label>`;
+    const budget = (p ? p.monthly_token_budget : d.monthly_token_budget) ?? null;      // null: no limit
     return `
       <div class="f-grid">
         <label class="field"><span>Name</span><input name="id" placeholder="web" value="${v("id")}" ${isNew ? "required" : "disabled"} spellcheck="false"></label>
@@ -784,7 +807,10 @@
           ${num("max_review_rounds", "Review rounds", "Reviewer-and-fix loops.")}
           ${num("max_rework_rounds", "Rework rounds", "Times a PR is reworked after review or CI.")}
           ${num("max_tokens", "Token budget", "Model tokens per attempt.")}
-          ${num("monthly_token_budget", "Monthly token budget", "Across all agents, per calendar month (UTC). 0 means no cap. When it is spent, queued work waits.")}
+          <div class="field"><span>Monthly token budget</span>
+            <input name="monthly_token_budget" type="number" value="${esc(budget ?? "")}" placeholder="No limit" aria-label="Monthly token budget">
+            <label class="f-check"><input type="checkbox" name="monthly_token_unlimited" ${budget === null ? "checked" : ""}>No limit</label>
+            <small>Across all agents, per calendar month (UTC). When it is spent, queued work waits. With no limit, work never waits because of tokens used.</small></div>
           ${isNew ? "" : `<label class="field"><span>Input price <em>($ per million tokens)</em></span><input name="price_in" type="number" step="any" min="0" value="${p?.price_in || ""}" placeholder="not set"><small>Optional. With both prices set, token counts also show an estimated cost.</small></label>
           <label class="field"><span>Output price <em>($ per million tokens)</em></span><input name="price_out" type="number" step="any" min="0" value="${p?.price_out || ""}" placeholder="not set"><small>Use your model's Bedrock on-demand rates.</small></label>`}
         </div>
@@ -1002,6 +1028,13 @@
   async function submitProject(form) {
     const isNew = form.dataset.new === "1";
     const data = { ...readForm(form), new: isNew };
+    const budget = form.elements.monthly_token_budget, unlimited = form.elements.monthly_token_unlimited;
+    if (budget && unlimited && (unlimited.checked || !budget.value.trim())) {      // "No limit" is sent as null, never as 0
+      unlimited.checked = true;
+      budget.value = "";
+      data.monthly_token_budget = null;
+    }
+    delete data.monthly_token_unlimited;
     if (!isNew) { data.id = F.project; data.related_repos = F.related.list.map((r) => ({ url: r.url, note: r.note || "", writable: !!r.writable })); }
     const button = $('button[type="submit"]', form);
     button.disabled = true;
@@ -1162,6 +1195,7 @@
     if (F.drawerTab === "chat") window.Assistant?.hide();
     F.drawerTab = "details";
     $("#view-factory").classList.remove("has-drawer");
+    setDrawerWidth(null);              // a dragged width lasts while the drawer is open: the next open starts from the default
     delete F.sig.drawer;
     delete F.sig.drawerHead;
     $$(".f-card.active, .f-done-row.active").forEach((c) => c.classList.remove("active"));
@@ -1194,13 +1228,12 @@
     else style.removeProperty("--drawer-w");
   }
 
-  /** The user moved the edge (or reset it with null): apply it within the limits and remember it across launches. */
+  /** The user moved the edge (or reset it with null): apply it within the limits. It holds until the drawer closes. */
   function resizeDrawer(width) {
+    if ($("#f-drawer").hidden) return;   // closed mid-drag: nothing to size, and nothing to carry into the next open
     const { min, max } = drawerBounds();
     setDrawerWidth(width === null ? null : Math.min(max, Math.max(min, width)));
     describeResizer();
-    clearTimeout(F.drawerSave);
-    F.drawerSave = setTimeout(() => api().save_ui_pref("drawer_width", F.drawerWidth).catch(() => { /* not critical */ }), 400);
   }
 
   function wireResizer() {
@@ -1837,6 +1870,34 @@
     if (draft) { draft.focus(); draft.setSelectionRange(draft.value.length, draft.value.length); }
   }
 
+  /** Left/right arrow on the review screen, once a screenshot has been clicked open: show the
+   *  one before or after it. Like the strip itself, it stops at either end. Returns true when
+   *  the key was used. */
+  function stepShot(e) {
+    const dir = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!dir || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
+    if ($("#f-review-modal").hidden || !R.data || !R.shot) return false;
+    if ($$(".modal").some((m) => !m.hidden && m.id !== "f-review-modal")) return false;   // a dialog on top of the review has the keyboard
+    if (e.target.closest?.("textarea, input, select, [contenteditable]")) return false;   // the arrows move the caret there
+    const keys = latestShots(R.item).map((a) => a.key);
+    const at = keys.indexOf(R.shot);
+    if (at < 0) return false;
+    e.preventDefault();
+    const next = keys[at + dir];
+    if (!next) return true;   // already at the first or the last one
+    const scrolled = $("#f-review-body .shots")?.scrollLeft || 0;
+    R.shot = next;
+    renderReviewBody();
+    // The repaint rebuilt the strip: put it back where it was, then bring the new one into view.
+    const strip = $("#f-review-body .shots"), on = strip && $(".shot.on", strip);
+    if (!on) return true;
+    strip.scrollLeft = scrolled;
+    const a = strip.getBoundingClientRect(), b = on.getBoundingClientRect();
+    if (b.left < a.left) strip.scrollLeft -= a.left - b.left;
+    else if (b.right > a.right) strip.scrollLeft += b.right - a.right;
+    return true;
+  }
+
   function renderReviewFoot() {
     const i = R.item, d = R.data;
     if (!d) return;
@@ -2092,6 +2153,8 @@
     $("#view-factory").addEventListener("click", (e) => {
       if (e.target.closest("[data-merge-all]")) return void mergeAll();
       if (e.target.closest("[data-stop-merge-all]")) return void stopMergeAll();
+      const colToggle = e.target.closest("[data-col-toggle]");
+      if (colToggle) return void toggleColumn(colToggle.dataset.colToggle);
       const drawerBtn = e.target.closest("[data-item-action]");
       if (drawerBtn) return void itemAction(drawerBtn.dataset.itemAction);
       const drawerTab = e.target.closest("[data-drawer-tab]");
@@ -2190,6 +2253,16 @@
     // The GitHub account picker lives in both project forms (the connect dialog and the Configuration tab).
     document.addEventListener("change", (e) => { if (e.target.name === "github_account") accountChanged(e.target); });
     document.addEventListener("change", (e) => { if (e.target.matches?.("select[data-model-pick]")) modelPicked(e.target); });
+    // "No limit" and the monthly token budget are one setting: ticking the box empties the number, typing a number unticks it.
+    document.addEventListener("change", (e) => {
+      const number = e.target.name === "monthly_token_unlimited" && e.target.form?.elements.monthly_token_budget;
+      if (!number) return;
+      if (e.target.checked) number.value = ""; else number.focus();
+    });
+    document.addEventListener("input", (e) => {
+      const box = e.target.name === "monthly_token_budget" && e.target.form?.elements.monthly_token_unlimited;
+      if (box) box.checked = !e.target.value;
+    });
     document.addEventListener("click", (e) => { const b = e.target.closest("[data-account]"); if (b) accountAction(b.dataset.account, b); });
     document.addEventListener("keydown", (e) => {   // Enter in the token box adds the account; it must not submit the form
       if (e.key === "Enter" && e.target.id === "f-account-token") { e.preventDefault(); accountAction("add", $('[data-account="add"]', e.target.closest("form"))); }
@@ -2216,7 +2289,7 @@
     /** The sidebar switched to Factory. */
     async enter() {
       F.active = true;
-      if (F.drawerWidth === undefined) setDrawerWidth(Number(window.CA.S.settings?.ui?.drawer_width));   // the width it was left at last time
+      if (!F.hiddenCols) { const saved = window.CA.S.settings?.ui?.hidden_columns; F.hiddenCols = new Set(Array.isArray(saved) ? saved : []); }   // the columns left switched off last time
       if (!F.overview) {
         $("#f-offline").hidden = $("#f-onboard").hidden = $("#f-main").hidden = true;
         $("#f-loading").hidden = false;
@@ -2235,6 +2308,7 @@
     escape() { return closeDrawer(); },
     /** Keyboard shortcuts while the Factory is showing. Returns true when handled. */
     key(e, mod) {
+      if (stepShot(e)) return true;   // the review screen: ← and → step through the screenshots
       if (!mod || e.shiftKey) return false;
       const k = e.key.toLowerCase();
       if (["1", "2", "3", "4", "5"].includes(k)) {   // never let these reach the hidden Tasks tabs

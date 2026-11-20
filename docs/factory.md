@@ -131,12 +131,14 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   permission to create repositories: the `repo` scope on a classic token, or
   Administration write on a fine-grained one that covers all repositories.
 - **Board** shows the whole life of an issue, left to right: Backlog, Queued,
-  Working, In review, Needs attention and Done. Queued and Needs attention appear
-  only while they hold something (agents usually start within a minute, and
-  failures are also listed on Home). Backlog holds the tracker's
+  Working, In review, Needs attention and Done. Needs attention appears
+  only while it holds something (failures are also listed on Home). Backlog holds the tracker's
   open issues that haven't been handed to the agents; **Hand to agents** on
   a card queues it. Cards under Working show
   the pipeline step an agent is on, and queued cards say what they wait for.
+  The row of small switches above the columns has one per column: click a
+  column's name to hide it, and again to bring it back. The choice is kept
+  across launches and applies to every project's board.
 - **Done** keeps only the 5 most recently finished items, newest first; the
   number in its header is the total. When there are more, **See all** at the
   bottom of the column opens the full list in place of the board: every
@@ -158,7 +160,9 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
 - **Review and merge** on an item in review opens the review screen: the diff
   as GitHub has it now, the factory's check results, the reviewer agent's
   verdict, the state of the pull request's CI checks, whether it merges
-  cleanly, and the screenshots the agent took. Click a line number to comment
+  cleanly, and the screenshots the agent took. Click a screenshot to see it
+  full size; the left and right arrow keys then step through the others
+  (stopping at the first and the last). Click a line number to comment
   on that line. **Request changes** sends your comments (with the file, line
   and code each is about) to an agent, which reworks the branch. **Merge pull
   request** merges it (squash by default) and marks the item done. On a
@@ -210,7 +214,9 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
 - **Spend**: the project header shows the tokens its agents used this
   calendar month (UTC). Set **Monthly token budget** in Configuration (under
   Checks and limits) and queued work waits once it is spent; agents
-  already running finish. Enter your model's input and output prices there
+  already running finish. Tick **No limit** (the default, stored as no
+  `monthly_token_budget` at all) and work never waits because of the tokens
+  used; they are still counted and shown. Enter your model's input and output prices there
   and token counts also show an estimated cost. The estimate uses the prices
   you typed, not your AWS bill.
 
@@ -503,6 +509,7 @@ Per project, all adjustable in its config (`factory/config.py:DEFAULTS`):
 | `max_review_rounds` | 2 | reviewer-and-fix rounds |
 | `max_rework_rounds` | 3 | times a PR is automatically reworked after review or CI |
 | `max_tokens` | 4,000,000 | model tokens per attempt |
+| `monthly_token_budget` | no limit | model tokens per calendar month, across all of the project's agents |
 
 - **Who can start an agent.** Only issues carrying the trigger label are
   picked up, and only people with triage rights can label. Treat the label

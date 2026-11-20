@@ -63,10 +63,15 @@ def test_claude_code_can_read_the_board_and_hand_work_to_the_agents():
     assert "GET /health" in call(api, "get_item", item_id="7")[0]
 
     text, failed = call(api, "create_issue", title="Add rate limiting", body="Per IP.", kind="prd")
-    assert not failed and "Filed issue 8 in demo" in text and "issues/8" in text
+    assert failed and "Ask the person which" in text and api.calls == []         # queue or backlog is the person's choice
+    text, failed = call(api, "create_issue", title="Add rate limiting", body="Per IP.", kind="prd", queue=True)
+    assert not failed and "Filed issue 8 in demo and queued it" in text and "issues/8" in text
+    text, failed = call(api, "create_issue", title="Tidy the logs", body="Less noise.", queue=False)
+    assert not failed and "demo's backlog" in text and "No agent is working on it" in text
     text, failed = call(api, "tell_agent", item_id="7", instructions="Return JSON, not text.")
     assert not failed and "queued for an agent to rework" in text
-    assert api.calls == [("create", "demo", "Add rate limiting", "Per IP.", True, True), ("tell", "demo", "7", "Return JSON, not text.")]
+    assert api.calls == [("create", "demo", "Add rate limiting", "Per IP.", True, True), ("create", "demo", "Tidy the logs", "Less noise.", False, False),
+                         ("tell", "demo", "7", "Return JSON, not text.")]
 
 
 def test_problems_come_back_as_tool_errors_the_model_can_read():

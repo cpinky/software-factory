@@ -447,3 +447,50 @@ def test_trimming_the_conversation_also_drops_the_thinking_bound_to_it():
     assert [m["content"] for m in long.messages if m["role"] == "assistant"] == [[{"text": f"did {n}"}] for n in (2, 3, 4)]
 
     assert isinstance(build_agent("us.anthropic.claude-sonnet-5", quiet=True).conversation_manager, ThinkingSafeWindow)
+
+
+def test_every_model_gets_an_output_limit_and_a_cut_off_response_does_not_fail_the_run(monkeypatch):
+    """A model the agent library has no data on was sent without an output limit, so Bedrock
+    applied a small one and any long tool call ended the attempt with MaxTokensReachedException."""
+    import asyncio
+
+    from strands.types.exceptions import MaxTokensReachedException
+
+    from agent.coding_agent import FALLBACK_MAX_TOKENS, bedrock_model
+
+    assert bedrock_model("us.anthropic.claude-fable-5-2").get_config()["max_tokens"] == FALLBACK_MAX_TOKENS
+    assert bedrock_model("us.anthropic.claude-sonnet-5").get_config()["max_tokens"] > FALLBACK_MAX_TOKENS   # a known model keeps its own
+
+    class CutOff:
+        def __init__(self, cutoffs):
+            self.cutoffs, self.prompts = cutoffs, []
+
+        async def stream_async(self, prompt):
+            self.prompts.append(prompt)
+            if len(self.prompts) <= self.cutoffs:
+                raise MaxTokensReachedException("Model stopped generating due to maximum token limit.")
+            yield {"event": {"contentBlockDelta": {"delta": {"text": "done in smaller steps"}}}}
+
+    monkeypatch.setattr(factory_run.store, "add_event", lambda *a, **k: None)
+    run = factory_run.Run({"project": {"id": "demo", "model_id": "m"}, "item": {"item_id": "1"}, "lock": {"owner": "o", "fence": 1}})
+    agent = CutOff(cutoffs=2)
+    assert asyncio.run(run.ask(agent, "do the task")) == "done in smaller steps"
+    assert agent.prompts == ["do the task", factory_run.CUTOFF_PROMPT, factory_run.CUTOFF_PROMPT]
+    assert [e["kind"] for e in run.transcript if e.get("type") == "status"] == ["cutoff", "cutoff"]
+    with pytest.raises(MaxTokensReachedException):                 # but not forever
+        asyncio.run(run.ask(CutOff(cutoffs=99), "do the task"))
+
+
+def test_the_agent_edits_part_of_a_file_instead_of_rewriting_it(tmp_path, monkeypatch):
+    from agent.tools import files
+
+    monkeypatch.setattr(workspace, "WORKSPACE_ROOT", tmp_path)
+    (tmp_path / "app.js").write_text("const A = 1;\nconst B = 2;\nconst C = 2;\n")
+    assert files.edit_file("app.js", "const B = 2;", "const B = 20;").startswith("edited app.js")
+    assert (tmp_path / "app.js").read_text() == "const A = 1;\nconst B = 20;\nconst C = 2;\n"
+    assert "appears 2 times" in files.edit_file("app.js", " = 2", " = 3")           # ambiguous: nothing changes
+    assert "was not found" in files.edit_file("app.js", "const D", "x")
+    assert "does not exist" in files.edit_file("new.js", "a", "b")
+    assert (tmp_path / "app.js").read_text() == "const A = 1;\nconst B = 20;\nconst C = 2;\n"
+    with pytest.raises(ValueError, match="escapes"):
+        files.edit_file("../outside.txt", "a", "b")

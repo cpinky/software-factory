@@ -56,6 +56,31 @@ def write_file(path: str, content: str) -> str:
 
 
 @tool
+def edit_file(path: str, old_text: str, new_text: str) -> str:
+    """Change part of an existing text file: replace one exact piece of text with
+    another. Prefer this to rewriting a file. Keep each edit small: enough lines of
+    old_text to be unique in the file, and only the lines that change.
+
+    Args:
+        path: File path relative to the repo root, e.g. "src/main.py".
+        old_text: The exact text to replace, including indentation. It must appear
+            exactly once in the file.
+        new_text: What to put in its place. Empty removes old_text.
+    """
+    p = _resolve(path)
+    if not p.is_file():
+        return f"error: {path} does not exist; create it with write_file"
+    content = p.read_text(errors="replace")
+    count = content.count(old_text) if old_text else 0
+    if count == 0:
+        return f"error: old_text was not found in {path}. Read the file again and copy the text exactly, including indentation."
+    if count > 1:
+        return f"error: old_text appears {count} times in {path}. Include more of the surrounding lines so it is unique."
+    p.write_text(content.replace(old_text, new_text, 1))
+    return steer.attach(f"edited {path}: replaced {len(old_text)} chars with {len(new_text)}")
+
+
+@tool
 def list_dir(path: str = ".") -> str:
     """List files and directories at a path relative to the repo root.
 

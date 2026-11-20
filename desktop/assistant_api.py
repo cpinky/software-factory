@@ -58,8 +58,9 @@ to change files or git history. Your tools:
 - tell_agent sends instructions about an item to its agent, after the person confirms. If the item is in review or \
 failed, an agent picks the same branch up again, makes the change, re-runs the checks and updates the pull request. \
 If an agent is working on it right now, or it is queued, the instructions reach that agent as a note mid-run.
-- create_issue files a new issue and hands it to the agents, after the person confirms. Use it for work that is not \
-part of an existing item.
+- create_issue files a new issue, after the person confirms. They choose there whether it goes straight to the \
+agents or only into the backlog, to hand over later; the result tells you which. Use it for work that is not part of \
+an existing item.
 - checkout clones the repository onto this Mac (a read-only copy for looking and running) and switches it to a branch \
 or a pull request.
 - list_files, read_file and search look at the checked-out code. Paths are relative to the checkout.
@@ -116,7 +117,8 @@ TOOLS = [
                         "In review or failed: an agent reworks the same branch and updates the pull request. "
                         "Working or queued: the agent gets it as a note mid-run.",
           {"item_id": {"type": "string", "description": "Default: the item this chat is about."}, "instructions": {"type": "string"}}, ["instructions"]),
-    _tool("create_issue", "File an issue in the project's tracker and queue it for the agents, after the person confirms.",
+    _tool("create_issue", "File an issue in the project's tracker, after the person confirms. They choose whether it is "
+                          "handed to the agents now or only added to the backlog.",
           {"title": {"type": "string"}, "body": {"type": "string", "description": "Markdown."},
            "kind": {"type": "string", "enum": ["task", "prd"]}}, ["title", "body"]),
 ]
@@ -349,7 +351,7 @@ class AssistantApi:
         """Answer something waiting for approval: "once", "always" (commands, for the rest of this chat) or "deny"."""
         chat = self._assistant_chat(project_id, item_id)
         waiting = chat.waiting.get(approval_id)
-        if not waiting or decision not in ("once", "always", "deny"):
+        if not waiting or decision not in ("once", "always", "alt", "deny"):
             return
         if decision == "always":
             chat.allow_all = True
@@ -558,9 +560,9 @@ class AssistantApi:
                 issues.append({"title": title, "body": str(draft.get("body", "")).strip(), "kind": "prd" if draft.get("kind") == "prd" else "task"})
         return {"issues": issues, "model_id": self._assistant_model()}
 
-    def assistant_file_issues(self, project_id: str, issues: list[dict], item_id: str = "") -> dict:
-        """File the drafts the person kept, hand them to the agents, and note it in the chat
-        so the assistant knows they exist."""
+    def assistant_file_issues(self, project_id: str, issues: list[dict], item_id: str = "", queue: bool = True) -> dict:
+        """File the drafts the person kept, handing them to the agents (`queue`) or only adding them
+        to the backlog, and note it in the chat so the assistant knows they exist."""
         chat = self._assistant_chat(project_id, item_id)
         wanted = [(" ".join(str(i.get("title", "")).split()), str(i.get("body", "")).strip(), i.get("kind") == "prd") for i in issues or []]
         wanted = [w for w in wanted if w[0]][:MAX_DRAFTS]
@@ -572,15 +574,17 @@ class AssistantApi:
         filed, failed = [], []
         for title, body, prd in wanted:
             try:
-                made = self.factory_create_issue(project_id, title, body, prd, True)
+                made = self.factory_create_issue(project_id, title, body, prd, bool(queue))
                 filed.append({"item_id": made.get("item_id"), "title": title, "url": made.get("url") or ""})
             except Exception as exc:  # noqa: BLE001 - the rest are still worth filing
                 failed.append({"title": title, "error": str(exc)[:300]})
         if filed:
             listed = "; ".join(f"#{f['item_id']} {f['title']}" for f in filed)
             with chat.lock:
-                chat.emit("note", text=f"Filed from this conversation and handed to the agents: {listed}")
-                chat.add_user_text(f"(I filed these issues from our conversation; they are with the agents now, so don't file them again: {listed})")
+                where = "handed to the agents" if queue else "added to the backlog"
+                chat.emit("note", text=f"Filed from this conversation and {where}: {listed}")
+                chat.add_user_text(f"(I filed these issues from our conversation; they are "
+                                   f"{'with the agents now' if queue else 'in the backlog, not yet with the agents'}, so don't file them again: {listed})")
             chat.save()
         return {"filed": filed, "failed": failed}
 
@@ -849,11 +853,12 @@ class AssistantApi:
         lines = [line.replace(root, "", 1)[:300] for line in done.stdout.splitlines()]
         return "\n".join(lines[:120]) + (f"\n[{len(lines) - 120} more matches]" if len(lines) > 120 else "") if lines else "No matches."
 
-    def _assistant_approval(self, chat: Chat, event: dict, ask: dict, always_ask: bool = False) -> None:
+    def _assistant_approval(self, chat: Chat, event: dict, ask: dict, always_ask: bool = False) -> str:
         """Wait for the person to confirm. `ask` is the card the chat shows: title, ok label,
-        and any of heading / markdown / code / note. Commands can be approved for the whole chat."""
+        and any of heading / markdown / code / note. Commands can be approved for the whole chat.
+        An `alt` label adds a second way to say yes; returns "alt" when that one was chosen, else "once"."""
         if chat.allow_all and not always_ask:
-            return
+            return "once"
         waiting = {"done": threading.Event(), "decision": "deny"}
         chat.waiting[event["id"]] = waiting
         chat.touch(event, state="pending", ask={**ask, "always": not always_ask})
@@ -866,6 +871,7 @@ class AssistantApi:
         if chat.stop or waiting["decision"] == "deny":
             raise PermissionError("The person declined this.")
         chat.touch(event, state="running")
+        return "alt" if waiting["decision"] == "alt" and ask.get("alt") else "once"
 
     def _tool_run_command(self, chat, project, workspace, args, event) -> str:
         command = str(args.get("command", "")).strip()
@@ -936,11 +942,20 @@ class AssistantApi:
         if not title:
             raise ValueError("The issue needs a title.")
         prd = args.get("kind") == "prd"
-        # Filing work spends money, so "run everything in this chat" doesn't cover it.
-        self._assistant_approval(chat, event, {"title": f"File this {'PRD' if prd else 'issue'} and hand it to the agents?", "heading": title,
-                                               "markdown": body[:4000], "ok": "File it", "no": "Don't file"}, always_ask=True)
-        made = self.factory_create_issue(chat.project_id, title, body, args.get("kind") == "prd", True)
-        return f"Filed issue {made['item_id']} and queued it for the agents." + (f" {made['url']}" if made.get("url") else "")
+        # Filing work spends money, so "run everything in this chat" doesn't cover it. The person also
+        # chooses here whether agents start on it now or it only joins the backlog.
+        how = self._assistant_approval(chat, event, {
+            "title": f"File this {'PRD' if prd else 'issue'}?", "heading": title, "markdown": body[:4000],
+            "ok": "File and hand to agents", "alt": "File to backlog only", "no": "Don't file",
+            "note": "Handed to agents, work on it starts right away. In the backlog it waits until you hand it over from the board."},
+            always_ask=True)
+        queue = how != "alt"
+        made = self.factory_create_issue(chat.project_id, title, body, prd, queue)
+        link = f" {made['url']}" if made.get("url") else ""
+        if queue:
+            return f"Filed issue {made['item_id']} and queued it for the agents.{link}"
+        return (f"Filed issue {made['item_id']} in the backlog only, as the person chose.{link} No agent is working on it; "
+                "they can hand it over from the board's Backlog column when they want it done.")
 
     def _tool_tell_agent(self, chat, project, workspace, args, event) -> str:
         item_id = str(args.get("item_id") or chat.item_id or "")

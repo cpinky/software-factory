@@ -158,9 +158,14 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   request** merges it (squash by default) and marks the item done. On a
   project that asks before opening pull requests the same screen has **Open
   pull request** instead.
-- **While an agent is working**, the item shows a **Live** section: its recent
-  steps (files read and written, commands, what it said), refreshed every few
-  seconds. **Send a note to the agent** reaches it between two tool calls, so
+- **While an agent is working**, the item shows a **Live** section near the
+  top, newest first like the History below it: its recent
+  steps (files read and written, commands, what it said), each with how long
+  ago it happened, refreshed every few seconds. A line above them says whether
+  the agent is working, writing its next step, or has gone quiet, with the
+  number of steps and the tokens used against the budget, and warns when the
+  sandbox has stopped reporting (90 seconds) or the agent has produced nothing
+  for four minutes. **Send a note to the agent** reaches it between two tool calls, so
   it can change course without starting over; the note and its delivery are in
   the item's history. A note on a queued item is read when the agent starts.
 - **Request changes**, **Retry**, **Retry with instructions**, **Try it
@@ -171,6 +176,12 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   sub-task's size and what it waits for. Untick sub-tasks to release only
   part of the plan; a task brings the tasks it depends on with it, and the
   rest stay proposed until you release them.
+- **Stop agent**, on an item an agent is working on, takes the item away from
+  the agent and shuts its sandbox down. Nothing it hadn't already published is
+  pushed, and an open pull request is left as it is. **Remove from queue**
+  does the same for an item no agent has started. Either way the issue stays
+  open and returns to the backlog; **Retry** starts it again from the
+  beginning.
 - **Move to backlog** (beside the item's tabs) takes an item back from the
   agents without closing anything: the issue stays open, its trigger label is
   removed, and it returns to the Backlog column, where **Hand to agents**
@@ -341,7 +352,9 @@ works out what should change and hands it over, after you confirm:
   updates the pull request (the same thing **Request changes** does);
 - for an item an agent is working on, or one that is queued, it reaches that
   agent as a note;
-- for anything else it files a new issue.
+- for anything else it files a new issue. The confirmation offers **File and
+  hand to agents**, which starts work on it right away, or **File to backlog
+  only**, which just creates it for you to hand over later from the board.
 
 For looking and trying things out it has tools that run on your Mac:
 
@@ -371,7 +384,8 @@ switches branches.
 the issues it adds up to: one per change that can ship as its own pull request,
 leaving out ideas you rejected and work already on the board. Nothing is filed
 until you have checked them: untick the ones you don't want, edit the rest, and
-hand them to the agents together. The chat notes what was filed, so the
+either hand them to the agents together or, with **Hand to agents now** off,
+only add them to the backlog. The chat notes what was filed, so the
 assistant doesn't file the same work again.
 
 ### From Claude Code
@@ -386,7 +400,7 @@ claude mcp add --scope user software-factory -- /path/to/.venv/bin/python -m des
 That registers `desktop/mcp_server.py`, a small MCP server that uses the same
 AWS account, region and stack as the app. It gives Claude Code five tools:
 `list_projects`, `list_items` and `get_item` to read the board, `create_issue`
-to file an issue and queue it, and `tell_agent` to send instructions about an
+to file an issue (queued for the agents or backlog only, which it asks you), and `tell_agent` to send instructions about an
 existing item to its agent. There is deliberately no tool that changes a
 project's code: that stays with the agents, behind the checks and the reviewer.
 Claude Code asks before it calls a tool, which is the confirmation step for the
@@ -441,7 +455,7 @@ toolchain to the `Dockerfile` to enforce it.
 | `/factory retry` | `factory retry <project> <item>` | Queue a failed or cancelled item again |
 | `/factory fix <instructions>` | | Rework an open pull request |
 | `/factory approve` (on a PRD) | `factory approve <project> <issue>` | Release planned sub-tasks |
-| `/factory cancel` | `factory cancel <project> <item>` | Take an item back from the agents: the issue stays open, loses the trigger label and returns to the backlog |
+| `/factory cancel` | `factory cancel <project> <item>` | Take an item back from the agents, stopping the one working on it if there is one: the issue stays open, loses the trigger label and returns to the backlog |
 | | `factory pause [project]` / `resume` | Stop starting new agents; running ones finish |
 | | `factory sync` | Run a scheduler tick now |
 

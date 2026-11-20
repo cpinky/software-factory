@@ -23,7 +23,7 @@ INSTRUCTIONS = (
     "AWS Software Factory runs AI agents that work a project's issues in cloud sandboxes and open pull requests. "
     "Use these tools to see what the agents are doing and to hand them work. To get code changed in a factory "
     "project, file an issue with create_issue or send instructions about an existing item with tell_agent, rather "
-    "than editing it yourself. Both start paid agent work, so confirm the wording with the person first. "
+    "than editing it yourself. Both can start paid agent work, so confirm the wording with the person first, and ask whether a new issue should go to the agents now or only into the backlog. "
     "Write issues an agent can act on without this conversation: what should change, why, and how to tell it works."
 )
 
@@ -52,12 +52,15 @@ TOOLS = [
           {"project": PROJECT}, read_only=True),
     _tool("get_item", "One work item in full: description, status, error, pull request and recent history.",
           {"project": PROJECT, "item_id": {"type": "string"}}, ("item_id",), read_only=True),
-    _tool("create_issue", "File an issue in the project's tracker and queue it for the agents. This starts paid agent "
-                          "work: show the person the title and body and get their go-ahead first. Use kind \"prd\" only "
-                          "for a feature that needs several pull requests.",
+    _tool("create_issue", "File an issue in the project's tracker. Show the person the title and body first, and ask "
+                          "whether to hand it to the agents now (queue=true, which starts paid agent work right away) or "
+                          "only add it to the backlog (queue=false), to hand over later from the app. Use kind \"prd\" "
+                          "only for a feature that needs several pull requests.",
           {"project": PROJECT, "title": {"type": "string", "description": "Short and imperative."},
            "body": {"type": "string", "description": "Markdown: what should change, why, and acceptance criteria."},
-           "kind": {"type": "string", "enum": ["task", "prd"]}}, ("title", "body")),
+           "kind": {"type": "string", "enum": ["task", "prd"]},
+           "queue": {"type": "boolean", "description": "true: hand it to the agents now. false: backlog only. The person's choice."}},
+          ("title", "body", "queue")),
     _tool("tell_agent", "Send instructions about an existing work item to its agent. In review or failed: an agent "
                         "reworks the same branch and updates the pull request. Working or queued: the agent gets it "
                         "as a note mid-run. This starts paid agent work: get the person's go-ahead first.",
@@ -104,8 +107,13 @@ def call_tool(api, name: str, args: dict) -> str:
         return json.dumps({k: v for k, v in fields.items() if v}, indent=1) + "\n\nDescription:\n" + (item.get("body") or "(none)") \
             + "\n\nRecent history:\n" + ("\n".join(history) or "(none)")
     if name == "create_issue":
-        made = api.factory_create_issue(project, str(args.get("title", "")), str(args.get("body", "")), args.get("kind") == "prd", True)
-        return f"Filed issue {made['item_id']} in {project} and queued it for the agents." + (f" {made['url']}" if made.get("url") else "")
+        if not isinstance(args.get("queue"), bool):
+            raise ValueError("Say queue=true to hand it to the agents now, or queue=false to only add it to the backlog. Ask the person which.")
+        made = api.factory_create_issue(project, str(args.get("title", "")), str(args.get("body", "")), args.get("kind") == "prd", args["queue"])
+        link = f" {made['url']}" if made.get("url") else ""
+        if args["queue"]:
+            return f"Filed issue {made['item_id']} in {project} and queued it for the agents.{link}"
+        return f"Filed issue {made['item_id']} in {project}'s backlog.{link} No agent is working on it until it is handed over from the app."
     if name == "tell_agent":
         item_id = str(args.get("item_id", ""))
         how = api.factory_tell_agent(project, item_id, str(args.get("instructions", "")))["how"]

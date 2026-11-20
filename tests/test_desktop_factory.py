@@ -1,5 +1,7 @@
 """The desktop app's factory API, against the mocked table."""
 
+import json
+
 import pytest
 
 from desktop.factory_api import FactoryApi
@@ -574,3 +576,73 @@ def test_projects_are_listed_in_the_order_they_were_connected(api, monkeypatch):
     api.factory_save_project({"id": "zebra", "repo_url": "https://github.com/acme/zebra", "trigger_label": "go"})   # an edit doesn't move it
     assert store.get_project("zebra")["created_at"] == "2031-03-01T00:00:00Z"
     assert [p["id"] for p in api.factory_overview()["projects"]] == ["apple", "zebra", "demo"]      # newest first
+
+
+def test_an_items_live_view_carries_step_times_and_spend(api, monkeypatch):
+    import time as clock
+
+    import boto3
+
+    from factory import config
+
+    monkeypatch.setattr(config, "BUCKET_NAME", "runs-bucket")
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="runs-bucket", **({} if config.REGION == "us-east-1" else {"CreateBucketConfiguration": {"LocationConstraint": config.REGION}}))
+    store.upsert_item("demo", "5", {"title": "Add a health check", "kind": "task"})
+    claimed = store.claim_item("demo", "5", "agent-1")
+    assert api.factory_live("demo", "5") == {"steps": [], "at": None}             # the sandbox hasn't reported yet
+
+    now = clock.time()
+    live = {"at": now, "active_at": now - 2, "tokens": 1_200_000, "budget": 4_000_000, "calls": 7, "steps": [
+        {"type": "tool", "name": "shell", "input": json.dumps({"command": "npm test"}), "at": now - 20},
+        {"type": "result", "ok": True, "output": "12 passed", "at": now - 5}]}
+    s3.put_object(Bucket="runs-bucket", Key=f"runs/demo/5/attempt-{claimed['fence']}/live.json", Body=json.dumps(live).encode())
+    detail = api.factory_live("demo", "5")
+    assert detail["steps"][0]["at"] == now - 20 and detail["at"] == now and detail["active_at"] == now - 2
+    assert (detail["tokens"], detail["budget"], detail["calls"]) == (1_200_000, 4_000_000, 7)
+    assert all("live" not in i for i in api.factory_board("demo")["items"])       # the board's cards stay as they were
+
+
+def test_a_queued_item_and_a_working_one_can_both_be_stopped(api, tracker, monkeypatch):
+    import boto3
+
+    stopped_sessions = []
+
+    class Runtime:
+        def stop_runtime_session(self, **kwargs):
+            stopped_sessions.append(kwargs)
+
+    real = boto3.client
+    monkeypatch.setattr(boto3, "client", lambda name, **kw: Runtime() if name == "bedrock-agentcore" else real(name, **kw))
+    monkeypatch.setenv("AGENT_RUNTIME_ARN", "arn:aws:bedrock-agentcore:us-west-2:1:runtime/cloudagent-x")
+
+    queued = api.factory_create_issue("demo", "Queued work")["item_id"]
+    assert api.factory_cancel("demo", queued) == {"was": "waiting", "sandbox_stopped": False}
+    assert store.get_item("demo", queued)["status"] == store.CANCELLED and stopped_sessions == []
+
+    # An agent has the item: it holds the lock and one of the project's agent slots.
+    working = api.factory_create_issue("demo", "Work in progress")["item_id"]
+    slot = store.acquire_slot("demo", 2, "session-1")
+    claimed = store.claim_item("demo", working, "session-1")
+    store.update_locked("demo", working, "session-1", claimed["fence"], status=store.RUNNING, session_id="session-1", slot=slot)
+    assert store.busy_slots("demo") == 1
+
+    assert api.factory_cancel("demo", working) == {"was": "working", "sandbox_stopped": True}
+    item = store.get_item("demo", working)
+    assert item["status"] == store.CANCELLED and "lock_owner" not in item
+    assert stopped_sessions == [{"agentRuntimeArn": "arn:aws:bedrock-agentcore:us-west-2:1:runtime/cloudagent-x",
+                                 "runtimeSessionId": "session-1", "qualifier": "DEFAULT"}]
+    assert store.busy_slots("demo") == 0                                           # the next queued item can start
+    assert "factory" not in tracker.issues[working].labels and tracker.issues[working].open   # back in the backlog
+    # The agent can no longer write to the item, which is how it learns to stop without publishing.
+    assert not store.renew_lock("demo", working, "session-1", claimed["fence"])
+    assert not store.update_locked("demo", working, "session-1", claimed["fence"], status=store.IN_REVIEW)
+    assert store.get_item("demo", working)["status"] == store.CANCELLED
+    assert any(e["kind"] == "cancelled" for e in store.list_events("demo", working))
+
+    api.factory_retry("demo", working)                                             # and it can be started again
+    assert store.get_item("demo", working)["status"] == store.READY
+    api.factory_cancel("demo", working)
+    store.update_unlocked("demo", working, (store.CANCELLED,), status=store.DONE)
+    with pytest.raises(RuntimeError, match="already finished"):
+        api.factory_cancel("demo", working)

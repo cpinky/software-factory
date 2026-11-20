@@ -35,6 +35,7 @@ import time
 import traceback
 
 import boto3
+from strands.types.exceptions import MaxTokensReachedException
 
 from factory import board, config, metrics, planner, secrets, store, sync, trackers
 from factory.config import project_setting
@@ -45,7 +46,7 @@ from . import secrets as agent_secrets
 from .coding_agent import build_agent
 from .events import client_events
 from .tools import factory as factory_tools
-from .tools.files import list_dir, read_file, write_file
+from .tools.files import edit_file, list_dir, read_file, write_file
 from .tools.preview import screenshot_preview, start_preview_server, stop_preview_server
 from .tools.shell import shell
 
@@ -72,6 +73,10 @@ How you work:
   the sandbox yourself - the factory does that after verification.
 - Start from the code context you were given; use get_code_context, \
   read_file and list_dir to fill gaps before changing anything.
+- Change existing files with edit_file, one small replacement at a time. Use \
+  write_file only for new files, never to rewrite a large one, and do not \
+  paste long patches or whole files into a shell command: one response has a \
+  size limit, and an oversized tool call is cut off and lost.
 - Make focused changes that match the existing code's style. Do exactly what \
   the issue asks: no drive-by refactors, no unrelated fixes.
 - Add or update tests for behavior you change when the repo has tests.
@@ -118,6 +123,15 @@ class LostLock(Exception):
     """Another agent now owns this item; stop and publish nothing."""
 
 
+MAX_CUTOFFS = 3     # times one turn may be cut off for length before the attempt fails
+CUTOFF_PROMPT = (
+    "Your last response was cut off because it was too long, so the tool call in it never ran and nothing from it "
+    "was saved. Carry on with the task from where things stand (check with git status and git diff if unsure), in "
+    "smaller steps: change one part of a file at a time with edit_file, and never put a long patch or a whole file "
+    "into a single tool call."
+)
+
+
 class GaveUp(Exception):
     """The run can't succeed and a fresh sandbox wouldn't help."""
 
@@ -147,6 +161,8 @@ class Run:
         self.lost = threading.Event()
         self._stop = threading.Event()
         self.started = time.time()
+        self.active_at = self.started         # when the model last produced anything, steps or not
+        self.turn_usage: dict = {}            # tokens of the turn in progress; folded into self.tokens when it ends
 
     def setting(self, key: str):
         return project_setting(self.project, key)
@@ -182,7 +198,12 @@ class Run:
         key = f"runs/{self.pid}/{self.item_id}/attempt-{self.fence}/live.json"
         while not self._stop.wait(LIVE_SECONDS):
             try:
-                body = json.dumps({"at": time.time(), "tokens": sum(self.tokens.values()), "steps": self.recent_steps()}, default=str)
+                body = json.dumps({
+                    "at": time.time(),                       # the sandbox is alive
+                    "active_at": self.active_at,             # the model is producing output
+                    "tokens": sum(self.tokens.values()) + sum(self.turn_usage.values()), "budget": self.setting("max_tokens"),
+                    "calls": sum(1 for entry in list(self.transcript) if entry.get("type") == "tool_call"),
+                    "steps": self.recent_steps()}, default=str)
                 if body != last:
                     s3.put_object(Bucket=config.BUCKET_NAME, Key=key, Body=body.encode(), ContentType="application/json")
                     last = body
@@ -194,15 +215,17 @@ class Run:
         for entry in list(self.transcript[-LIVE_ENTRIES:]):
             kind = entry.get("type")
             if kind == "text":
-                steps.append({"type": "text", "text": entry.get("text", "")[-1500:]})
+                steps.append({"type": "text", "text": entry.get("text", "")[-1500:], "at": entry.get("at")})
             elif kind == "tool_call":
-                steps.append({"type": "tool", "name": entry.get("name"), "input": json.dumps(entry.get("input") or {}, default=str)[:400]})
+                steps.append({"type": "tool", "name": entry.get("name"), "input": json.dumps(entry.get("input") or {}, default=str)[:400],
+                              "at": entry.get("at")})
             elif kind == "tool_result":
-                steps.append({"type": "result", "ok": entry.get("status") != "error", "output": str(entry.get("output") or "")[:500]})
+                steps.append({"type": "result", "ok": entry.get("status") != "error", "output": str(entry.get("output") or "")[:500],
+                              "at": entry.get("at")})
             elif kind == "status":
                 steps.append({"type": "status", "kind": entry.get("kind"), "text": entry.get("message", "")[:300], "at": entry.get("at")})
             elif kind == "preview":
-                steps.append({"type": "screenshot", "name": entry.get("name"), "text": entry.get("url", "")})
+                steps.append({"type": "screenshot", "name": entry.get("name"), "text": entry.get("url", ""), "at": entry.get("at")})
         return steps
 
     def steered(self, notes: list[str], seen: str) -> None:
@@ -249,22 +272,34 @@ class Run:
         if the lock is lost or the token budget runs out. With `steerable`, a
         note from the person that arrived too late for a tool call to carry
         it gets a follow-up turn."""
-        answer = await self._ask(agent, prompt)
+        answer = await self._ask_whole(agent, prompt)
         for _ in range(3):
             notes = steer.pending(force=True) if steerable else []
             if not notes:
                 break
-            answer = await self._ask(agent, steer.wrap(notes) + "\n\nAct on it now, commit, and finish with an updated summary.")
+            answer = await self._ask_whole(agent, steer.wrap(notes) + "\n\nAct on it now, commit, and finish with an updated summary.")
         return answer
+
+    async def _ask_whole(self, agent, prompt: str) -> str:
+        """`_ask`, carrying on when a response was cut off for being too long instead of
+        failing the attempt: the agent is told why and asked to take smaller steps."""
+        for _ in range(MAX_CUTOFFS):
+            try:
+                return await self._ask(agent, prompt)
+            except MaxTokensReachedException:
+                self.note("cutoff", "a response was too long and was cut off; continuing in smaller steps")
+                prompt = CUTOFF_PROMPT
+        return await self._ask(agent, prompt)
 
     async def _ask(self, agent, prompt: str) -> str:
         self.transcript.append({"type": "prompt", "text": prompt, "at": time.time()})
-        usage = {"input_tokens": 0, "output_tokens": 0}
+        usage = self.turn_usage = {"input_tokens": 0, "output_tokens": 0}
         final: list[str] = []
         stream = agent.stream_async(prompt)
         try:
             async for event in stream:
                 self.check_lock()
+                self.active_at = time.time()
                 for client_event in client_events(event, usage):
                     kind = client_event["type"]
                     if kind == "text":
@@ -280,11 +315,12 @@ class Run:
                         if image:
                             client_event["name"] = f"screenshot-{sum(1 for e in self.transcript if e.get('type') == 'preview') + 1:02d}.jpg"
                             self.screenshots = (self.screenshots + [(client_event, base64.b64decode(image))])[-MAX_SCREENSHOTS:]
-                    self.transcript.append(client_event)
+                    self.transcript.append({**client_event, "at": time.time()})
                 if sum(usage.values()) + sum(self.tokens.values()) > self.setting("max_tokens"):
                     break
         finally:
             await stream.aclose()
+        self.turn_usage = {}
         self.spend(usage)
         return "".join(final).strip()
 
@@ -379,7 +415,7 @@ async def _implement(run: Run) -> None:
     run.note("context", f"{len(pack.files)} relevant files: {', '.join(pack.files[:6])}", files=pack.files)
 
     agent = build_agent(run.model_id, quiet=True, system_prompt=CODING_PROMPT, tools=[
-        shell, read_file, write_file, list_dir, factory_tools.get_code_context, factory_tools.run_checks,
+        shell, read_file, edit_file, write_file, list_dir, factory_tools.get_code_context, factory_tools.run_checks,
         start_preview_server, screenshot_preview, stop_preview_server,
     ])
     run.phase("coding", "agent is working the issue")

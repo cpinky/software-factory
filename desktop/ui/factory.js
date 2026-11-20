@@ -1148,12 +1148,14 @@
     if (i.status === "FAILED" || i.status === "CANCELLED") actions.push(btn("retry", "Retry", "btn-primary", IC.sync));
     if (i.status === "FAILED" && i.kind !== "prd") actions.push(btn("fix", "Retry with instructions", "btn-secondary", ICONS.pencil));
     if (i.pr_url) actions.push(btn("open-pr", `PR #${i.pr_number} on GitHub`, "btn-ghost", IC.link));
+    if (working) actions.push(btn("stop", "Stop agent", "btn-secondary", IC.close));
+    if (i.status === "READY") actions.push(btn("stop", "Remove from queue", "btn-secondary", IC.close));
     const unreleased = i.plan_detail.filter((s) => !s.status).length;
     if (i.status === "PLANNED" && unreleased) actions.push(btn("approve", `Approve plan (${unreleased})`, "btn-primary", ICONS.check));
     if (i.pr_number || i.awaiting_approval) actions.push(btn("ask", "Try it locally", "btn-secondary", ICONS.terminal));
     const github = !!project(pid)?.has_backlog;   // every tracker that lists a backlog can also close issues
     const quiet = [];   // ways to drop the item sit beside the tabs, out of the way of the main actions
-    if (["READY", "FAILED", "IN_REVIEW"].includes(i.status)) {
+    if (["FAILED", "IN_REVIEW"].includes(i.status)) {
       quiet.push(`<button class="dr-quiet" data-item-action="cancel" title="Take it back from the agents. The issue stays open${github ? " and returns to the Backlog column" : ""}.">${github ? "Move to backlog" : "Cancel"}</button>`);
     }
     if (github && ["READY", "FAILED", "IN_REVIEW", "CANCELLED"].includes(i.status)) {
@@ -1180,7 +1182,7 @@
         ${s.status ? `<span class="status-pill s-${s.status}">${STATUS_LABEL[s.status]}</span>` : '<span class="tag-chip">proposed</span>'}
       </button>`;
 
-    const events = i.events.filter((e) => e.kind !== "artifacts");
+    const events = i.events.filter((e) => e.kind !== "artifacts").reverse();   // newest first, like the Live steps above it
     const timeline = events.map((e) => {
       const [cls, icon] = eventIcon(e);
       const data = eventDataHtml(e);
@@ -1318,6 +1320,17 @@
       await act(`approve:${id}`, async () => { const n = await call("factory_approve", pid, id); toast(`Released ${plural(n, "sub-task")} to the agents`, "success"); world?.celebrate(); });
     } else if (action === "close-issue") {
       return void closeIssue(pid, id, i.title, i.status === "IN_REVIEW" ? i.pr_number : null);
+    } else if (action === "stop") {
+      const running = ["CLAIMED", "RUNNING"].includes(i.status);
+      const ok = await confirmDialog(running
+        ? { title: `Stop the agent working on ${ref(id)}?`, body: `The agent is stopped and its sandbox shut down. Nothing it hasn't already published is pushed${i.pr_number ? "; its pull request is left open as it is" : ""}. The issue stays open and goes back to the Backlog. Retry starts it again from the beginning.`, ok: "Stop agent", no: "Keep working" }
+        : { title: `Remove ${ref(id)} from the queue?`, body: "No agent starts on it. The issue stays open and goes back to the Backlog; hand it over again whenever you like.", ok: "Remove from queue", no: "Keep it queued" });
+      if (!ok) return;
+      await act(`cancel:${id}`, async () => {
+        const r = await call("factory_cancel", pid, id);
+        toast(r.was === "working" ? (r.sandbox_stopped ? `Stopped the agent on ${ref(id)}` : `${ref(id)} is stopped; its agent winds down within a minute`) : `${ref(id)} is out of the queue`);
+        closeDrawer(); await loadBacklog(true);
+      });
     } else if (action === "cancel") {
       const github = !!project(pid)?.has_backlog;
       const ok = await confirmDialog({ title: github ? `Move ${ref(id)} back to the backlog?` : `Cancel ${ref(id)}?`, body: `The agents stop working on it. The issue stays open and goes back to the Backlog${i.pr_number ? ", and its pull request is left open" : ""}; hand it over again whenever you like.`, ok: github ? "Move to backlog" : "Cancel item", no: "Keep it" });
@@ -1406,11 +1419,12 @@
 
   // ---------------------------------------------------------------- live view, plan, screenshots
   function stepHtml(s) {
-    if (s.type === "status") return `<div class="lv st">${esc(s.text)}</div>`;
+    const when = s.at ? `<time>${ago(s.at)}</time>` : "";
+    if (s.type === "status") return `<div class="lv st"><span>${esc(s.text)}</span>${when}</div>`;
     if (s.type === "tool") {
       let arg = s.input || "";
       try { const o = JSON.parse(arg); arg = o.command || o.path || o.query || o.url || Object.values(o)[0] || ""; } catch { /* cut-off JSON: show it as it is */ }
-      return `<div class="lv call"><b>${esc(s.name || "tool")}</b><code>${esc(String(arg).slice(0, 160))}</code></div>`;
+      return `<div class="lv call"><b>${esc(s.name || "tool")}</b><code>${esc(String(arg).slice(0, 160))}</code>${when}</div>`;
     }
     if (s.type === "result") return s.ok ? "" : `<div class="lv bad">${esc(firstLine(s.output).slice(0, 200) || "failed")}</div>`;
     if (s.type === "screenshot") return `<div class="lv st">took a screenshot${s.text ? ` of ${esc(s.text)}` : ""}</div>`;
@@ -1425,12 +1439,40 @@
   const liveFor = (i) => (F.live?.key === `${F.itemProject}#${i.item_id}` ? F.live : null);
 
   /** What the agent is doing right now, for an item that is being worked on. */
+  /** "12s ago", "4m ago": finer than timeAgo, for telling a working agent from a stalled one. */
+  function ago(ts) {
+    const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+    return s < 5 ? "just now" : s < 90 ? `${s}s ago` : s < 5400 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`;
+  }
+
+  const SILENT_S = 90;    // the sandbox saves its state every 10s; this long without one means it isn't reporting
+  const QUIET_S = 240;    // this long without model output: it is waiting on a slow step, or stuck
+
+  /** Is the agent alive and getting somewhere? From what its sandbox last saved (the drawer's live view or a card's summary). */
+  function liveState(live) {
+    if (!live?.at) return null;
+    const now = Date.now() / 1000;
+    const stepAt = live.step_at ?? [...(live.steps || [])].reverse().find((s) => s.at)?.at ?? null;
+    const activeAt = live.active_at || stepAt || live.at;
+    if (now - live.at > SILENT_S) return { level: "bad", text: `No word from the sandbox since ${ago(live.at)}. It may have stopped; the factory takes the item back if it stays silent.` , short: `no sign of life since ${ago(live.at)}` };
+    if (now - activeAt > QUIET_S) return { level: "warn", text: `The sandbox is up, but the agent has produced nothing since ${ago(activeAt)}. It is either waiting on a slow command or stuck.`, short: `quiet since ${ago(activeAt)}` };
+    if (stepAt && now - stepAt > 45 && now - activeAt < 20) return { level: "ok", text: `The model is writing its next step. Last finished step ${ago(stepAt)}.`, short: "writing its next step" };
+    return { level: "ok", text: stepAt ? `Working. Last step ${ago(stepAt)}.` : "Working.", short: stepAt ? ago(stepAt) : "working" };
+  }
+
+  const spendText = (live) => (live?.tokens ? `${fmtTokens(live.tokens)}${live.budget ? ` of ${fmtTokens(live.budget)}` : ""} tokens` : "");
+
+  /** What the working agent is doing right now. It sits near the top of the drawer and reads
+   *  newest first, as History does, so the two read as one timeline with the present on top. */
   function liveHtml(i) {
     if (!["CLAIMED", "RUNNING"].includes(i.status)) return "";
     const live = liveFor(i);
-    const steps = (live?.steps || []).map(stepHtml).filter(Boolean).slice(-14);
+    const state = liveState(live);
+    const steps = (live?.steps || []).map(stepHtml).filter(Boolean).slice(-14).reverse();
+    const facts = state ? [live.calls ? plural(live.calls, "step") + " so far" : "", spendText(live)].filter(Boolean).join(" · ") : "";
     return `
-      <section class="dr-section"><h5>Live${live?.at ? `<span class="live-when">${timeAgo(live.at) === "now" ? "just now" : `${timeAgo(live.at)} ago`}</span>` : ""}</h5>
+      <section class="dr-section"><h5>Live</h5>
+        ${state ? `<div class="live-state ${state.level}"><span class="dot ${state.level === "ok" ? "running" : "paused"}"></span><span>${esc(state.text)}${facts ? ` <em>${esc(facts)}</em>` : ""}</span></div>` : ""}
         <div class="live">${steps.join("") || '<div class="muted">The sandbox is starting. The agent’s steps appear here within a minute.</div>'}</div>
       </section>`;
   }

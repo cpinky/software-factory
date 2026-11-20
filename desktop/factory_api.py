@@ -338,7 +338,8 @@ class FactoryApi:
             live = json.loads(body)
         except (ClientError, BotoCoreError, ValueError):   # nothing saved yet: the sandbox is still starting
             return {"steps": [], "at": None}
-        return {"steps": live.get("steps") or [], "at": live.get("at"), "tokens": live.get("tokens") or 0}
+        return {"steps": live.get("steps") or [], "at": live.get("at"), "tokens": live.get("tokens") or 0,
+                "active_at": live.get("active_at"), "budget": live.get("budget") or 0, "calls": live.get("calls") or 0}
 
     # ---- reviewing and merging ----------------------------------------------
 
@@ -880,12 +881,28 @@ class FactoryApi:
             raise RuntimeError("Only failed or cancelled items can be retried.")
 
     @_locked
-    def factory_cancel(self, project_id: str, item_id: str) -> None:
+    def factory_cancel(self, project_id: str, item_id: str) -> dict:
+        """Stop an item: take it out of the queue, or away from the agent working on it.
+        The issue stays open and goes back to the backlog; nothing unpublished is pushed."""
         self._factory()
         project = self._factory_project(project_id)
-        if not sync.cancel(project, item_id, "cancelled from the desktop app"):
-            raise RuntimeError("An agent is working on that item right now. Pause the project, then cancel once it stops.")
+        stopped = sync.stop(project, item_id, "stopped from the desktop app")
+        if not stopped:
+            raise RuntimeError("That item is already finished, so there is nothing to stop.")
         FactoryApi._factory_backlogs.pop(project_id, None)    # it is a backlog issue again
+        sandbox = False
+        if stopped["session_id"]:
+            # The agent would notice within a minute that the item is no longer its own; shutting
+            # its sandbox down ends the model calls now. Not fatal if this can't be done.
+            arn = (self._config().get("arn") if hasattr(self, "_config") else "") or os.environ.get("AGENT_RUNTIME_ARN", "")
+            try:
+                if arn:
+                    boto3.client("bedrock-agentcore", region_name=self._factory_config()[0]).stop_runtime_session(
+                        agentRuntimeArn=arn, runtimeSessionId=stopped["session_id"], qualifier="DEFAULT")
+                    sandbox = True
+            except (ClientError, BotoCoreError):
+                pass
+        return {"was": stopped["was"], "sandbox_stopped": sandbox}
 
     @_locked
     def factory_open_pr(self, project_id: str, item_id: str) -> dict:

@@ -82,6 +82,7 @@
         ${ask.note ? `<span class="muted">${esc(ask.note)}</span>` : ""}
         <div class="f-row-actions">
           <button class="btn btn-primary btn-sm" data-approve="once" data-id="${e.id}" ${off}>${esc(ask.ok || "Allow")}</button>
+          ${ask.alt ? `<button class="btn btn-secondary btn-sm" data-approve="alt" data-id="${e.id}" ${off}>${esc(ask.alt)}</button>` : ""}
           ${ask.always ? `<button class="btn btn-secondary btn-sm" data-approve="always" data-id="${e.id}" ${off}>Run everything in this chat</button>` : ""}
           <button class="btn btn-ghost btn-sm" data-approve="deny" data-id="${e.id}" ${off}>${esc(ask.no || "Don't")}</button>
         </div>
@@ -247,6 +248,7 @@
     list.innerHTML = '<div class="loading" style="justify-content:flex-start"><span class="spinner"></span>Reading the conversation…</div>';
     submit.disabled = true;
     submit.textContent = "Hand to agents";
+    $("#as-issues-queue-row").hidden = true;
     openModal("#as-issues-modal");
     let drafted;
     try { drafted = await api().assistant_draft_issues(A.project, A.item); } catch (e) {
@@ -258,6 +260,7 @@
       list.innerHTML = '<p class="muted">Nothing in this conversation reads as work to hand off yet. Say what you want changed, then try again.</p>';
       return;
     }
+    $("#as-issues-queue-row").hidden = false;
     lede.textContent = `Drafted by ${drafted.model_id}. Untick any you don't want and edit the rest; the agents see only what's written here, not the conversation.`;
     list.innerHTML = drafted.issues.map((d, n) => `
       <div class="as-draft" data-draft="${n}">
@@ -270,12 +273,17 @@
         </div>
         <textarea rows="6" aria-label="Description">${esc(d.body)}</textarea>
       </div>`).join("");
+    $("#as-issues-queue").checked = true;
     const count = () => {
       const n = $$("#as-issues-list .as-draft-head input[type=checkbox]:checked").length;
+      const queue = $("#as-issues-queue").checked;
       submit.disabled = !n;
-      submit.textContent = n ? `Hand ${n} issue${n === 1 ? "" : "s"} to agents` : "Hand to agents";
+      submit.textContent = !n ? (queue ? "Hand to agents" : "File to backlog")
+        : queue ? `Hand ${n} issue${n === 1 ? "" : "s"} to agents` : `File ${n} issue${n === 1 ? "" : "s"} to backlog`;
+      $("#as-issues-queue-text").textContent = queue ? "Agents start on them right away."
+        : "They are only created. Hand each over from the board's Backlog column when you want it done.";
     };
-    list.onchange = count;
+    list.onchange = $("#as-issues-queue").onchange = count;
     count();
   }
 
@@ -288,7 +296,8 @@
     submit.disabled = true;
     submit.innerHTML = '<span class="spinner"></span>Filing…';
     let result;
-    try { result = await call("assistant_file_issues", A.project, issues, A.item); } catch { submit.disabled = false; submit.textContent = "Try again"; return; }
+    const queue = $("#as-issues-queue").checked;
+    try { result = await call("assistant_file_issues", A.project, issues, A.item, queue); } catch { submit.disabled = false; submit.textContent = "Try again"; return; }
     const n = result.filed.length;
     if (result.failed.length) {
       // Keep the ones that didn't go through on screen, with the reason.
@@ -302,7 +311,7 @@
       toast(n ? `Filed ${n}; ${result.failed.length} couldn't be filed` : "None could be filed", "error");
     } else {
       closeModals();
-      toast(`Handed ${n} issue${n === 1 ? "" : "s"} to the agents`, "success");
+      toast(queue ? `Handed ${n} issue${n === 1 ? "" : "s"} to the agents` : `Filed ${n} issue${n === 1 ? "" : "s"} to the backlog`, "success");
     }
     poll();
     window.Factory?.refresh?.();

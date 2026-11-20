@@ -240,6 +240,7 @@ def test_the_chat_files_an_issue_only_after_confirmation(origin):
     api = Api(origin, [
         [use("create_issue", title="Add a pause button", body="Pause with P.", kind="task")],
         [use("create_issue", title="Add sound", body="Beep on line clear.")],
+        [use("create_issue", title="Add a high score table", body="Top ten.", kind="prd")],
         [{"text": "Filed."}],
     ])
     filed = []
@@ -261,10 +262,17 @@ def test_the_chat_files_an_issue_only_after_confirmation(origin):
     api.assistant_approve("demo", first["id"], "once")
     second = pending(skip=first["id"])
     api.assistant_approve("demo", second["id"], "deny")
+    # The person can also keep it out of the queue: filed, but no agent starts on it.
+    third = pending(skip=second["id"])
+    assert (third["ask"]["ok"], third["ask"]["alt"]) == ("File and hand to agents", "File to backlog only")
+    api.assistant_approve("demo", third["id"], "alt")
     finish(api)
-    assert filed == [("demo", "Add a pause button", "Pause with P.", False, True)]
-    ok, declined = results(api)
-    assert "Filed issue 9" in ok["content"][0]["text"] and declined["status"] == "error"
+    assert filed == [("demo", "Add a pause button", "Pause with P.", False, True), ("demo", "Add a high score table", "Top ten.", True, False)]
+    told = [m["content"][0]["toolResult"] for _, _, messages in api.sent[-1:] for m in messages
+            if m["role"] == "user" and "toolResult" in m["content"][0]]
+    ok, declined, backlog = told
+    assert "queued it for the agents" in ok["content"][0]["text"] and declined["status"] == "error"
+    assert "in the backlog only" in backlog["content"][0]["text"] and "No agent is working on it" in backlog["content"][0]["text"]
 
 
 def test_an_item_chat_sends_changes_to_a_sandbox_agent_and_never_edits_locally(origin):
@@ -435,3 +443,9 @@ def test_a_conversation_is_turned_into_issues_the_person_checks_before_filing(or
     assert events[-1]["type"] == "note" and "#12 Add a dark theme" in events[-1]["text"]
     chat = api._assistant_chat("demo")
     assert "don't file them again: #12 Add a dark theme" in chat.messages[-1]["content"][-1]["text"]
+
+    # They can also be filed without handing them to the agents.
+    api.assistant_file_issues("demo", drafted["issues"][:1], "", False)
+    assert filed[-1] == ("demo", "Add a dark theme", "Follow the system setting.", False, False)
+    assert "added to the backlog" in api.assistant_poll("demo")["events"][-1]["text"]
+    assert "in the backlog, not yet with the agents" in chat.messages[-1]["content"][-1]["text"]

@@ -361,7 +361,13 @@ For looking and trying things out it has tools that run on your Mac:
 - it reads the project's board, so "the Tetris pull request" resolves to a branch and PR number;
 - it clones the repo into `~/.cloudagent/workspaces/<project>` with the project's GitHub token (used for the clone and fetch only, never written into the checkout) and switches to a branch or a pull request;
 - it lists, reads and searches the checked-out code;
-- it runs shell commands in the checkout, including long-running ones such as a dev server, and opens `localhost` URLs in your browser.
+- it runs shell commands in the checkout, including long-running ones such as a dev server, and opens `localhost` URLs in your browser;
+- it checks a page served from your Mac in a hidden browser: it loads a `localhost` URL in the Chrome, Edge, Chromium or Brave you already have, runs a script it wrote (click this, type that, read the page) and gets back what the script returned, the console, uncaught errors, failed requests and every navigation. That is how it reproduces a bug that only exists in a running page, such as a button whose click never reaches the code behind it. It asks first and shows you the script; only `localhost` pages can be loaded;
+- it reads the project's settings as the factory has them stored, with the time they were last saved, without asking. "Did my change save?" is answered from the table, not from the code.
+
+When you report a bug it is told to ask what you saw, check what is stored,
+and reproduce the problem where you saw it (in the page, for a page) before it
+reads much code or files anything.
 
 Every work item also has its own chat: open the item and choose **Chat**. It
 is a separate conversation that already knows the issue, its branch and its
@@ -370,7 +376,7 @@ test" need no further explanation. While an agent is working on the item, the
 chat shows what it is doing. Sending work to an agent and filing issues each
 ask first, every time.
 
-Every command waits for you: **Run**, **Run everything in this chat**, or
+Every command and every page check waits for you: **Run**, **Run everything in this chat**, or
 **Don't run**. The file tools only read, and cannot leave the checkout. "Try it locally" on an
 item with a pull request opens the chat with that request filled in. **New
 chat** clears the conversation and stops anything left running; processes are

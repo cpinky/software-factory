@@ -17,6 +17,8 @@
     process_output: { label: "Checked output of", icon: "terminal" },
     stop_process: { label: "Stopped", icon: "terminal" },
     open_url: { label: "Opened", icon: "globe" },
+    check_page: { label: "Checked the page", icon: "globe" },
+    project_settings: { label: "Read the project's settings", icon: "tool" },
     create_issue: { label: "Filed issue", icon: "pr" },
     tell_agent: { label: "Sent to the agent", icon: "pr" },
     request_changes: { label: "Sent back to the agent", icon: "pr" },   // older conversations
@@ -59,7 +61,7 @@
       <div class="tool${A.open.has(e.id) ? " open" : ""}" data-tool="${e.id}">
         <button class="tool-head" type="button">
           <span class="tool-icon">${ICONS[def.icon] || ICONS.tool}</span>
-          <span class="tool-name">${esc(e.state === "running" && e.name === "run_command" ? "Running" : def.label)}</span>
+          <span class="tool-name">${esc(e.state === "running" && e.name === "run_command" ? "Running" : e.state === "running" && e.name === "check_page" ? "Checking the page" : def.label)}</span>
           <span class="tool-summary">${esc(e.summary || "")}</span>
           ${state}${ICONS.chev}
         </button>

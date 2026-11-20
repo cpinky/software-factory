@@ -449,3 +449,91 @@ def test_a_conversation_is_turned_into_issues_the_person_checks_before_filing(or
     assert filed[-1] == ("demo", "Add a dark theme", "Follow the system setting.", False, False)
     assert "added to the backlog" in api.assistant_poll("demo")["events"][-1]["text"]
     assert "in the backlog, not yet with the agents" in chat.messages[-1]["content"][-1]["text"]
+
+
+def test_project_settings_shows_what_is_stored_without_asking(origin, table):
+    table.put_project({"id": "demo", "repo_url": "https://github.com/acme/demo", "max_tokens": 4_000_000,
+                       "tracker": {"type": "jira", "token": "s3cret", "site": "acme"}}, new=True)
+    table.set_default_model("us.anthropic.claude-sonnet-5")
+    api = Api(origin, [[use("project_settings")], [{"text": "Still 4,000,000."}]])
+    api._assistant_project = lambda project_id: table.get_project(project_id)
+    api.assistant_send("demo", "did my token budget save?")
+    events = finish(api)
+
+    text = results(api)[0]["content"][0]["text"]
+    assert '"max_tokens": 4000000' in text and "Last saved: 20" in text and "Created: 20" in text
+    assert '"max_agents"' in text.split("Not stored")[1]                      # a default, labelled as one
+    assert "us.anthropic.claude-sonnet-5 (the factory's default)" in text
+    assert "s3cret" not in text and '"token": "(hidden)"' in text and '"site": "acme"' in text
+    assert [e["state"] for e in events if e["type"] == "tool"] == ["done"]    # read-only: no approval card
+
+
+PAGE = """<!doctype html><title>Settings</title>
+<div id="view"><form id="settings"><input name="id" value="demo" disabled><input name="max_tokens" value="4000000">
+<button type="submit">Save</button></form></div>
+<script>
+  // The bug this tool exists to catch: a field named "id" shadows the form's own id, so the handler never matches.
+  document.getElementById("view").addEventListener("submit", (e) => {
+    if (e.target.CHECK) { e.preventDefault(); console.log("saved", e.target.elements.max_tokens.value); }
+  });
+</script>"""
+CLICK_SAVE = """const form = $("#settings"); form.elements.max_tokens.value = "10000000";
+$("button", form).click(); await sleep(400); return {shown: $("#settings").elements.max_tokens.value};"""
+
+
+@pytest.fixture
+def page(tmp_path):
+    """A local web server for one page; `serve(html)` returns its URL."""
+    import functools
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    try:
+        assistant_api.browser.find_browser()
+    except RuntimeError:
+        pytest.skip("no Chrome-family browser installed")
+    site = tmp_path / "site"
+    site.mkdir()
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(site))
+    handler.log_message = lambda *a, **k: None
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def serve(html):
+        (site / "index.html").write_text(html)
+        return f"http://127.0.0.1:{server.server_address[1]}/"
+    yield serve
+    server.shutdown()
+
+
+def test_check_page_sees_a_save_that_reloads_the_page(origin, page):
+    broken = page(PAGE.replace("e.target.CHECK", 'e.target.id === "settings"'))
+    api = Api(origin, [
+        [use("check_page", url=broken, script=CLICK_SAVE)],
+        [use("check_page", url="https://example.com/", script="return 1")],
+        [{"text": "The save reloads the page."}],
+    ])
+    api.assistant_send("demo", "saving reverts my change")
+    deadline = time.time() + 20
+    while not (waiting := [e for e in api.assistant_poll("demo")["events"] if e["type"] == "tool" and e["state"] == "pending"]):
+        assert time.time() < deadline, "the page check never asked for approval"
+        time.sleep(0.02)
+    assert waiting[0]["ask"]["heading"] == broken and waiting[0]["ask"]["code"] == CLICK_SAVE   # the person sees the script first
+    api.assistant_approve("demo", waiting[0]["id"], "once")
+    finish(api, timeout=90)
+
+    report, remote = results(api)
+    text = report["content"][0]["text"]
+    assert "navigated 1 time(s) after it first loaded" in text and "?max_tokens=10000000" in text
+    assert "ended the script" in text and "[log] saved" not in text
+    assert remote["status"] == "error" and "served from this Mac" in remote["content"][0]["text"]
+
+
+def test_check_page_reports_the_result_console_and_errors(page):
+    url = page(PAGE.replace("e.target.CHECK", 'e.target.matches("#settings")') + "<script>setTimeout(() => missing(), 0)</script>")
+    text = assistant_api.browser.check_page(url, CLICK_SAVE, wait_seconds=0.3)
+    assert 'The script returned:\n{"shown": "10000000"}' in text and "[log] saved 10000000" in text
+    assert "navigated" not in text.split("Navigations")[0]                    # it stayed on the page
+    assert "ReferenceError: missing is not defined" in text
+    assert "The script threw: Error: no button" in assistant_api.browser.check_page(url, 'throw new Error("no button")', wait_seconds=0)
+    with pytest.raises(RuntimeError, match="Nothing is listening"):
+        assistant_api.browser.check_page("http://127.0.0.1:9/")

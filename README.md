@@ -275,7 +275,8 @@ about the code, or to check a pull request out on your Mac and run it so you
 can try what the agents built. Ask it for a change and it hands the work to an
 agent in a cloud sandbox; it never edits or pushes code itself. It reads and
 runs code in `~/.cloudagent/workspaces/<project>` and asks before running any
-command.
+command. To track down a bug it can also load a `localhost` page in a hidden
+browser and script it, and read the project's stored settings.
 
 Review happens in the app too: an item in review opens a diff you can comment
 on line by line, with its check results and CI status, and buttons to request
@@ -287,6 +288,24 @@ runtime ARN to `~/.cloudagent/config.json` (Settings still lets you point at a
 different deployment by hand). Shortcuts: ⌘N describe a task,
 ⌘1–⌘4 board/assistant/activity/settings, ⌘B collapse the sidebar, ⌘, app settings. Logs from
 the installed app go to `~/.cloudagent/desktop.log`.
+
+**Running the UI in a browser.** To work on the app's UI, or to reproduce a UI
+bug without an AWS account, serve it against a pretend factory:
+
+```bash
+.venv/bin/pip install -e '.[desktop,dev]'
+.venv/bin/python -m desktop.dev_server      # http://127.0.0.1:8765/ (--port to change it)
+```
+
+It is the real UI and the real `Api` class behind it, with AWS replaced by an
+in-memory fake, GitHub and all other network calls refused, and a throwaway
+`~/.cloudagent`. There is one project, `demo`, with an item in each column;
+nothing is saved when it stops. For scripts driving the page (a headless
+browser, or the Assistant's page check), `await demo.calls()` returns the calls
+the page has made to the app, as `[{name, args, ok, error}]`, and
+`await demo.reset()` forgets them: click **Save changes**, then look for
+`factory_save_project` in the list. Bugs in what the UI does are reproduced
+here, not by calling the `Api` method the UI is supposed to call.
 
 The single-agent flow (one sandbox you steer by hand, with a sandbox terminal
 and web previews) is no longer a view in the app; it remains in the CLI, as

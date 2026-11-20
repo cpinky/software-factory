@@ -30,8 +30,11 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from cli import sessions
+from desktop import browser
+from desktop.factory_api import _LIMITS
 from desktop.setup_api import model_for_region, tool_path
-from factory import secrets
+from factory import secrets, store
+from factory.config import project_setting
 
 WORKSPACES = sessions.STATE_DIR / "workspaces"
 CHATS = sessions.STATE_DIR / "assistant"
@@ -68,6 +71,11 @@ or a pull request.
 server. The person approves each command. Use background=true for anything that keeps running, then read it with \
 process_output.
 - open_url opens a localhost URL or a github.com page in their browser.
+- check_page loads a page served from this Mac in a hidden browser, runs a script you write in it (click, type, \
+read the page) and reports what the script returned, the console, uncaught errors, failed requests and every \
+navigation. The person approves it. It is how you see what a web page really does.
+- project_settings shows this project's settings exactly as the factory has them stored, when the record was last \
+saved, and the factory-wide settings. Reading it needs no approval.
 
 How to work:
 - Look before you answer. Read the code instead of guessing; say which files you looked at.
@@ -80,6 +88,19 @@ goes back to Working on the board and the pull request is updated when the check
 README and the package or build files to learn how it starts, install what it needs, start it in the background, \
 confirm from its output that it is up, then open it with open_url and tell the person the URL.
 - A plain static site can be served with `python3 -m http.server <port>` from the right folder.
+- When the person reports a bug, find the cause before you file anything:
+  - Start with what they saw. If they have not said exactly what they did and what happened (an error, a message, \
+nothing at all, the page flashing), ask that in your first reply, while you start looking. It often names the layer.
+  - Check the facts you can read cheaply before reading much code. For anything about the factory itself or its \
+settings, project_settings and factory_item show what is really stored and when it last changed; a record that was \
+never updated means the save never arrived, whatever the code looks like.
+  - Reproduce the problem at the layer where they saw it. A symptom in a web page is reproduced in the page with \
+check_page, not by calling the function behind it: code that reads correctly and a backend that passes its test \
+say nothing about whether a click ever reaches it. Start the app the way its README says (many projects have a \
+demo or dev server), then take the same steps the person took and read the navigations, console and errors.
+  - If the layer you tested works, say so in one line and move a layer up. Do not keep re-reading the layer you \
+have cleared: reading the same code again rarely finds what the first read missed.
+  - Say plainly what you reproduced, what you only read, and what you could not check.
 - If a command is declined or fails, say so plainly and suggest what to do next. Never claim something ran when it did not.
 - A good issue has a short imperative title and a body that says what should change, why, and how to tell it works \
 (acceptance criteria as a short list). Name the files or behavior involved when you know them. Use kind "prd" only for a \
@@ -113,6 +134,19 @@ TOOLS = [
     _tool("stop_process", "Stop a background command.", {"process_id": {"type": "string"}}, ["process_id"]),
     _tool("open_url", "Open a http://localhost URL or a https://github.com page in the person's browser.",
           {"url": {"type": "string"}}, ["url"]),
+    _tool("check_page", "Load a page served from this Mac (http://localhost or http://127.0.0.1) in a hidden browser, after the "
+                        "person approves, and report what happened: the script's return value, console output, uncaught "
+                        "errors, failed requests and every navigation of the page. `script` is the body of an async function "
+                        "run in the page once it has loaded: it can await, return a JSON-able value, and use sleep(ms), "
+                        "until(fn, label, ms) to wait for something to appear, $(selector) and $$(selector). Drive the page the "
+                        "way a person would (set a field's value and dispatch its input event, call .click() on the real "
+                        "button) and return what you observe. Each call starts a fresh browser, and a script ends if the page "
+                        "navigates or reloads, which the report tells you. Start the server first with run_command.",
+          {"url": {"type": "string"}, "script": {"type": "string", "description": "Optional. Without it the page is only loaded."},
+           "wait_seconds": {"type": "number", "description": "How long to let the page settle before the script runs. Default 1."},
+           "timeout_seconds": {"type": "integer", "description": "How long the script may run. Default 30, at most 120."}}, ["url"]),
+    _tool("project_settings", "This project's settings as the factory has them stored (not as the app displays them), which "
+                              "defaults apply, when the record was created and last saved, and the factory-wide settings. Read-only.", {}),
     _tool("tell_agent", "Send instructions about a work item to its agent in the cloud sandbox, after the person confirms. "
                         "In review or failed: an agent reworks the same branch and updates the pull request. "
                         "Working or queued: the agent gets it as a note mid-run.",
@@ -710,7 +744,7 @@ class AssistantApi:
         name, args = call["name"], call.get("input") or {}
         summary = {"factory_item": args.get("item_id"), "read_file": args.get("path"), "list_files": args.get("path") or ".",
                    "search": args.get("pattern"), "run_command": args.get("command"), "open_url": args.get("url"),
-                   "process_output": args.get("process_id"), "stop_process": args.get("process_id"), "create_issue": args.get("title"),
+                   "check_page": args.get("url"), "process_output": args.get("process_id"), "stop_process": args.get("process_id"), "create_issue": args.get("title"),
                    "tell_agent": args.get("item_id") or "",
                    "checkout": (f"pull request #{args['pull_request']}" if args.get("pull_request") else args.get("branch") or "base branch")}.get(name, "")
         if event is None:
@@ -936,6 +970,41 @@ class AssistantApi:
             _kill(proc["proc"])
             return "Stopped."
         return "It had already exited."
+
+    def _tool_check_page(self, chat, project, workspace, args, event) -> str:
+        url, script = str(args.get("url", "")).strip(), str(args.get("script") or "").strip()
+        if not browser.LOCAL_URL.match(url):
+            raise ValueError("Only pages served from this Mac can be checked: a http://localhost or http://127.0.0.1 URL.")
+        self._assistant_approval(chat, event, {
+            "title": "Check this page in a hidden browser?", "heading": url, "code": script, "ok": "Check it", "no": "Don't",
+            "note": "Loads the page in a separate, hidden browser" + (" and runs this script in it." if script else " and reports what it shows.")})
+        return browser.check_page(url, script, args.get("wait_seconds", 1), args.get("timeout_seconds") or 30, should_stop=lambda: chat.stop)
+
+    def _tool_project_settings(self, chat, project, workspace, args, event) -> str:
+        secret = re.compile(r"token$|password|api_?key", re.I)   # `max_tokens` is a number, a `token` is a credential
+
+        def plain(value, key=""):
+            if isinstance(value, dict):
+                return {k: plain(v, k) for k, v in value.items()}
+            if isinstance(value, (list, tuple, set)):
+                return [plain(v) for v in value]
+            return "(hidden)" if value and secret.search(key) else value
+
+        def show(data) -> str:
+            return json.dumps(plain(data), indent=1, default=str, sort_keys=True)
+
+        stored = self._assistant_project(chat.project_id)   # read again: `project` is from the start of the turn
+        with self._factory_lock:
+            settings = store.get_settings()
+            default_model = store.default_model()
+        keys = ("base_branch", "trigger_label", "review", "approve_before_pr", "resolve_conflicts", "auto_approve_plans", "paused", *_LIMITS)
+        defaults = {key: project_setting(stored, key) for key in keys if key not in stored}
+        return ("Stored project record, exactly as it is in the factory's table:\n" + show(stored)
+                + f"\n\nCreated: {stored.get('created_at') or 'unknown'}. Last saved: {stored.get('updated_at') or 'unknown'}. Saving the "
+                  "Configuration tab rewrites the whole record and moves the last-saved time, so an old time means no save has arrived since."
+                + "\n\nNot stored, so these defaults apply:\n" + show(defaults)
+                + f"\n\nModel in effect: {stored.get('model_id') or default_model}" + ("" if stored.get("model_id") else " (the factory's default)")
+                + "\n\nFactory-wide settings:\n" + show(settings))
 
     def _tool_create_issue(self, chat, project, workspace, args, event) -> str:
         title, body = " ".join(str(args.get("title", "")).split()), str(args.get("body", "")).strip()

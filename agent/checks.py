@@ -7,7 +7,7 @@ output straight back to the agent as its next message. Code only leaves the
 sandbox once every check passes.
 
 Where the checks come from, first match wins:
-    1. the project's config in the factory  ({"setup": [...], "checks": [...]})
+    1. the project's config in the factory  ({"setup": [...], "checks": [...]}); setup alone adds to 3
     2. `.cloudagent/factory.json` in the repo (same shape)
     3. detection from the repo's manifests (package.json, pyproject.toml, ...)
 """
@@ -18,10 +18,12 @@ import re
 import signal
 import subprocess
 import time
+import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 CONFIG_FILE = ".cloudagent/factory.json"
+DEV_EXTRAS = {"dev", "develop", "development", "test", "tests", "testing", "lint", "ci"}
 SETUP_TIMEOUT_SECONDS = 1200
 # Enough of each stream for the agent to find the error without flooding its context.
 MAX_STREAM_CHARS = 6000
@@ -125,8 +127,11 @@ def _python(root: Path) -> tuple[list[str], list[Check]]:
     for name in ("requirements.txt", "requirements-dev.txt", "dev-requirements.txt"):
         if (root / name).exists():
             setup.append(f"pip install -q -r {name}")
+    extras, groups = _test_extras(pyproject)
     if "[build-system]" in pyproject or (root / "setup.py").exists():
-        setup.append("pip install -q -e .")
+        # With the extras the tests need (pytest, mocks, linters): the checks run them, so they have to be there.
+        setup.append(f"pip install -q -e '.[{','.join(extras)}]'" if extras else "pip install -q -e .")
+    setup += [f"pip install -q --group {group}" for group in groups]
     # Byte-compiling is Python's "does it even parse" check; it catches syntax
     # errors in files no test imports.
     checks = [Check("compile", "git ls-files -z '*.py' | xargs -0 -r python -m py_compile")]
@@ -140,7 +145,22 @@ def _python(root: Path) -> tuple[list[str], list[Check]]:
         or (root / "pytest.ini").exists() or (root / "conftest.py").exists()
     if has_tests:
         checks.append(Check("test", "python -m pytest -q"))
+        # A repo that lists pytest nowhere still needs it for the check the factory chose to run.
+        setup.append("python -c 'import pytest' 2>/dev/null || pip install -q pytest")
     return setup, checks
+
+
+def _test_extras(pyproject: str) -> tuple[list[str], list[str]]:
+    """The optional-dependency extras and dependency groups (PEP 735) that hold a Python
+    project's test and lint tools, by their conventional names."""
+    try:
+        data = tomllib.loads(pyproject)
+    except tomllib.TOMLDecodeError:
+        return [], []
+    optional = (data.get("project") or {}).get("optional-dependencies") or {}
+    groups = data.get("dependency-groups") or {}
+    return ([name for name in optional if name.lower() in DEV_EXTRAS],
+            [name for name in groups if name.lower() in DEV_EXTRAS])
 
 
 def _makefile_targets(root: Path) -> list[Check]:
@@ -194,7 +214,11 @@ def load(root: Path, project: dict | None = None) -> tuple[list[str], list[Check
         in_repo = None
     if in_repo is not None:
         return (*in_repo, CONFIG_FILE)
-    return (*detect(root), "detected")
+    # Setup commands given without checks add to what detection installs: the usual way to supply
+    # the one thing the sandbox is missing without having to spell out every check.
+    setup, found = detect(root)
+    extra = [str(s) for s in (project or {}).get("setup") or [] if isinstance(s, str)]
+    return setup + [s for s in extra if s not in setup], found, "detected"
 
 
 def run_all(checks: list[Check], root: Path, timeout: int) -> list[CheckResult]:

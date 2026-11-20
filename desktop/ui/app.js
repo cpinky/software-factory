@@ -1440,6 +1440,7 @@
       if (window.Setup?.isOpen()) return;   // the wizard covers the app; its shortcuts stay off
       if (e.key === "Escape") {
         const modalOpen = $$(".modal").some((m) => !m.hidden);
+        if (!$("#f-checks-modal").hidden) { $("#f-checks-modal").hidden = true; return; }   // it sits over the review; close only it
         closeModals(); $("#more-menu").hidden = true; $("#pv-menu").hidden = true;
         if (!modalOpen && S.mode === "factory") window.Factory?.escape();
         return;

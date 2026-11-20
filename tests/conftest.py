@@ -3,7 +3,7 @@ import tempfile
 
 # Before anything imports factory.config / agent.workspace.
 os.environ.update({
-    "AWS_REGION": "us-west-2", "AWS_DEFAULT_REGION": "us-west-2", "AWS_ACCESS_KEY_ID": "test",
+    "AWS_REGION": "us-west-2", "AWS_DEFAULT_REGION": "us-west-2", "FACTORY_REGION": "us-west-2",   # the sandbox sets FACTORY_REGION "AWS_ACCESS_KEY_ID": "test",
     "AWS_SECRET_ACCESS_KEY": "test", "FACTORY_TABLE": "factory-test", "FACTORY_BUCKET": "",
     "WORKSPACE_ROOT": tempfile.mkdtemp(prefix="cloudagent-test-"),
 })
@@ -102,3 +102,10 @@ def project(table):
     p = {"id": "demo", "repo_url": "https://github.com/acme/demo", "tracker": {"type": "github"}, "max_agents": 2}
     store.put_project(p)
     return store.get_project("demo")
+
+
+@pytest.fixture(autouse=True)
+def fresh_desktop_caches():
+    """What the desktop app remembers between calls (the backlog, issues it just closed) is kept on the class."""
+    from desktop.factory_api import FactoryApi
+    FactoryApi._factory_backlogs, FactoryApi._factory_closed = {}, {}

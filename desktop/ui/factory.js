@@ -183,7 +183,7 @@
     if (F.needSeen) {
       for (const n of o.needs) {
         if (F.needSeen.has(`${n.project}#${n.item_id}#${n.kind}`)) continue;
-        try { api().notify(`${n.project} ${ref(n.item_id)} needs you`, `${n.title ? `${n.title}: ` : ""}${n.text}`); } catch { /* optional */ }
+        try { api().notify(`${n.project} ${ref(n.item_id)} needs you`, `${n.title ? `${n.title}: ` : ""}${n.text}`, { project: n.project, item_id: n.item_id }); } catch { /* optional */ }
       }
     }
     F.needSeen = keys;
@@ -657,10 +657,33 @@
   }
 
   // ---------------------------------------------------------------- activity
-  function eventIcon(e) {
+  const checkFailed = (c) => !c.passed && c.exit_code !== 127;   // 127: the tool isn't installed, which is nobody's failure
+
+  /** The names of the checks that were already failing before the agent changed anything, for a "checks" event:
+   *  the factory doesn't hold those against the agent. Older runs didn't mark them, so the baseline run says. */
+  function alreadyFailing(e, events) {
+    const marked = (e.data?.checks || []).filter((c) => c.already_failing !== undefined);
+    if (marked.length) return new Set(marked.filter((c) => c.already_failing).map((c) => c.name));
+    const at = events.indexOf(e);
+    const before = events.slice(0, at < 0 ? events.length : at).reverse().find((x) => x.kind === "baseline" && x.data?.checks);
+    return new Set((before?.data.checks || []).filter(checkFailed).map((c) => c.name));
+  }
+
+  /** The last run of the factory's checks on an item: how many there were, how many the change broke, and how many were failing anyway. */
+  function checksSummary(events) {
+    const ran = [...events].reverse().find((e) => e.kind === "checks" && e.data?.checks);
+    if (!ran) return null;
+    const excused = alreadyFailing(ran, events);
+    const failed = ran.data.checks.filter(checkFailed);
+    return { event: ran, total: ran.data.checks.length, failing: failed.filter((c) => !excused.has(c.name)).length,
+             excused: failed.filter((c) => excused.has(c.name)).length };
+  }
+
+  function eventIcon(e, events = []) {
     const checks = e.data?.checks;
     if (e.kind === "checks" || e.kind === "baseline") {
-      const failed = checks?.some((c) => !c.passed && c.exit_code !== 127);
+      const excused = e.kind === "checks" ? alreadyFailing(e, events) : new Set();
+      const failed = checks?.some((c) => checkFailed(c) && !excused.has(c.name));
       return e.kind === "checks" ? (failed ? ["bad", ICONS.x] : ["ok", ICONS.check]) : ["", ICONS.terminal];
     }
     return {
@@ -1222,15 +1245,19 @@
     }).join("")}</div>`;
   }
 
-  function eventDataHtml(e) {
+  function eventDataHtml(e, events = []) {
     const d = e.data;
     if (!d) return "";
     const parts = [];
     if (Array.isArray(d.checks) && d.checks.length) {
+      const excused = e.kind === "checks" ? alreadyFailing(e, events) : new Set();
       parts.push(`<table class="checks">${d.checks.map((c) => {
-        const state = c.passed ? ["ok", "passed"] : c.exit_code === 127 ? ["skip", "not installed"] : c.timed_out ? ["bad", "timed out"] : ["bad", `exit ${c.exit_code}`];
+        const state = c.passed ? ["ok", "passed"] : c.exit_code === 127 ? ["skip", "not installed"] : excused.has(c.name) ? ["skip", "already failing"]
+          : c.timed_out ? ["bad", "timed out"] : ["bad", `exit ${c.exit_code}`];
         return `<tr><td><b>${esc(c.name)}</b></td><td class="${state[0]}">${state[1]}</td><td class="cmd">${esc(c.command)}</td><td>${Number(c.seconds || 0).toFixed(1)}s</td></tr>`;
       }).join("")}</table>`);
+      // The output is kept for the last run only.
+      if (e.kind === "checks" && e === checksSummary(events)?.event) parts.push(`<button type="button" class="btn btn-ghost btn-sm checks-more" data-checks>View the output</button>`);
     }
     if (Array.isArray(d.findings) && d.findings.length) {
       parts.push(`<ul>${d.findings.map((f) => `<li><b>${esc(f.severity || "note")}</b> ${f.file ? `<code>${esc(f.file)}${f.line ? `:${esc(f.line)}` : ""}</code> ` : ""}${esc(f.comment)}</li>`).join("")}</ul>`);
@@ -1292,8 +1319,8 @@
 
     const events = i.events.filter((e) => e.kind !== "artifacts").reverse();   // newest first, like the Live steps above it
     const timeline = events.map((e) => {
-      const [cls, icon] = eventIcon(e);
-      const data = eventDataHtml(e);
+      const [cls, icon] = eventIcon(e, i.events);
+      const data = eventDataHtml(e, i.events);
       const open = F.openEvents.has(e.key);
       return `
         <div class="tl">
@@ -1361,8 +1388,30 @@
       return;
     }
     delete main.dataset.chat;
-    const top = $(".dr-body", main)?.scrollTop || 0;
-    if (paint(main, html, "drawer")) { const body = $(".dr-body", main); if (body) body.scrollTop = top; }
+    const scrolled = scrollPositions(main);
+    if (paint(main, html, "drawer")) restoreScroll(main, scrolled);
+  }
+
+  /** The drawer is repainted whole whenever anything in it changes (a new history entry, a time label ticking over),
+   *  which would send every scrolled box in it back to the top. These remember where each one was and put it back.
+   *  A box inside a history entry is found again by that entry's key, so entries arriving above it don't matter. */
+  function scrollKey(el, root) {
+    const entry = el.closest(".tl-more");
+    const scope = entry && root.contains(entry) ? entry : root;
+    const peers = [...scope.querySelectorAll(el.tagName)].filter((x) => x.className === el.className && (scope === entry || !x.closest(".tl-more")));
+    return `${scope === entry ? entry.querySelector("[data-event]")?.dataset.event : ""}|${el.tagName}.${el.className}|${peers.indexOf(el)}`;
+  }
+  function scrollPositions(root) {
+    return [...root.querySelectorAll("*")].filter((el) => el.scrollTop || el.scrollLeft).map((el) => [scrollKey(el, root), el.scrollTop, el.scrollLeft]);
+  }
+  function restoreScroll(root, saved) {
+    if (!saved.length) return;
+    const at = new Map(saved.map(([key, top, left]) => [key, [top, left]]));
+    const tags = new Set(saved.map(([key]) => key.split("|")[1].split(".")[0]));
+    for (const el of root.querySelectorAll([...tags].join(","))) {
+      const was = at.get(scrollKey(el, root));
+      if (was) [el.scrollTop, el.scrollLeft] = was;
+    }
   }
 
   function conflictNote(i, p) {
@@ -1495,6 +1544,36 @@
         </div>
         ${rows}
       </div>`;
+  }
+
+  const CHECK_STATE_LABEL = { passed: ["ok", "Passed"], failed: ["bad", "Failed"], timed_out: ["bad", "Timed out"],
+                              already_failing: ["skip", "Already failing before this change"], not_installed: ["skip", "Not installed in the sandbox"] };
+
+  /** Each of the factory's checks from an item's last run: the command, how it ended and what it printed. */
+  async function openChecks(pid, id) {
+    $("#f-checks-meta").textContent = "Loading…";
+    $("#f-checks-body").innerHTML = "";
+    $("#f-checks-modal").hidden = false;
+    let data;
+    try { data = await call("factory_checks", pid, id); } catch { $("#f-checks-modal").hidden = true; return; }
+    $("#f-checks-meta").textContent = data.at ? `last run ${timeAgo(data.at)}` : "";
+    const output = (run, open) => {
+      const text = [run.stdout, run.stderr].filter((s) => s && s.trim()).join("\n\n");
+      if (!run.has_output) return `<p class="f-check-note">The output of this run wasn’t kept.</p>`;
+      return `<details${open ? " open" : ""}><summary>Output</summary><pre>${esc(text.trim() || "It printed nothing.")}</pre></details>`;
+    };
+    $("#f-checks-body").innerHTML = data.checks.length ? data.checks.map((c) => {
+      const [cls, label] = CHECK_STATE_LABEL[c.state] || ["bad", c.state];
+      const ended = c.state === "passed" || c.state === "not_installed" ? "" : ` · exit ${c.exit_code}`;
+      const note = c.state === "already_failing"
+        ? `<p class="f-check-note">This check failed before the agent changed anything${c.before ? ` (exit ${esc(c.before.exit_code)})` : ""}, so the factory didn’t hold it against the change. It also means nothing checked the change this way: usually the check can’t run in the sandbox, for example because something it needs isn’t installed. Add what it needs under Setup commands in the project’s Configuration.</p>`
+        : c.state === "not_installed" ? `<p class="f-check-note">The command isn’t available in the sandbox, so this check was skipped.</p>` : "";
+      return `<div class="f-check">
+        <div class="f-check-head"><b>${esc(c.name)}</b><code>${esc(c.command)}</code><span class="f-check-state ${cls}">${label}${ended}</span><span class="muted">${Number(c.seconds || 0).toFixed(1)}s</span></div>
+        ${note}${output(c, c.state !== "passed")}
+        ${c.before ? `<details><summary>Output before the agent’s change</summary>${c.before.has_output ? `<pre>${esc([c.before.stdout, c.before.stderr].filter((s) => s && s.trim()).join("\n\n").trim() || "It printed nothing.")}</pre>` : `<p class="f-check-note" style="padding-top:9px">The output of that run wasn’t kept.</p>`}</details>` : ""}
+      </div>`;
+    }).join("") : `<div class="muted">The factory hasn’t run its checks on this item yet.</div>`;
   }
 
   async function openArtifact(key) {
@@ -1718,15 +1797,16 @@
     }
     const add = R.files.reduce((n, f) => n + f.add, 0), del = R.files.reduce((n, f) => n + f.del, 0);
     $("#f-review-meta").innerHTML = `${plural(R.files.length, "file")} · <span class="n-add">+${add}</span> <span class="n-del">−${del}</span> · ${d.pr_number ? `pull request #${d.pr_number} into ${esc(d.base)}` : `${esc(i.branch || "branch")} against ${esc(d.base)}`}${d.source === "the agent's last run" ? " · as of the agent’s last run" : ""}`;
-    const chip = (cls, text, url = "") => `<${url ? `button data-href="${esc(url)}"` : "span"} class="rv-chip ${cls}">${esc(text)}</${url ? "button" : "span"}>`;
+    const chip = (cls, text, url = "", full = "") => `<${url ? `button data-href="${esc(url)}"` : "span"} class="rv-chip ${cls}"${full ? ` title="${esc(full)}"` : ""}>${esc(text)}</${url ? "button" : "span"}>`;
     const chips = [];
-    const ran = [...i.events].reverse().find((e) => e.kind === "checks" && e.data?.checks);
-    if (ran) {
-      const failing = ran.data.checks.filter((c) => !c.passed && c.exit_code !== 127).length;
-      chips.push(chip(failing ? "bad" : "ok", failing ? `Factory checks: ${failing} failing` : `Factory checks: ${ran.data.checks.length} passed`));
+    const ran = checksSummary(i.events);
+    if (ran) {   // click it for each check's command, result and output
+      const [cls, text] = ran.failing ? ["bad", `${ran.failing} failing`]
+        : ran.excused ? ["warn", `${ran.excused} already failing before this change`] : ["ok", `${ran.total} passed`];
+      chips.push(`<button type="button" data-checks class="rv-chip ${cls}" title="See what each check ran and printed">${esc(`Factory checks: ${text}`)}</button>`);
     }
     const verdict = [...i.events].reverse().find((e) => e.kind === "review");
-    if (verdict) chips.push(chip(/^request_changes/.test(verdict.message) ? "warn" : "ok", `Agent review: ${firstLine(verdict.message).slice(0, 90)}`));
+    if (verdict) chips.push(chip(/^request_changes/.test(verdict.message) ? "warn" : "ok", `Agent review: ${firstLine(verdict.message).slice(0, 90)}`, "", verdict.message));
     for (const c of d.checks) chips.push(chip(CHECK_STATE[c.state] || "wait", `CI ${c.name}: ${(c.state || "pending").replace(/_/g, " ")}`, c.url));
     if (d.pr_number && d.state === "open") chips.push(d.mergeable === true ? chip("ok", "Merges cleanly") : d.mergeable === false ? chip("bad", "Merge conflict") : chip("wait", "Checking whether it merges…"));
     if (d.state === "merged") chips.push(chip("ok", "Merged"));
@@ -2020,6 +2100,7 @@
       if (toggle) { const k = toggle.dataset.event; F.openEvents.has(k) ? F.openEvents.delete(k) : F.openEvents.add(k); return void renderDrawer(); }
       const art = e.target.closest("[data-artifact]");
       if (art) return void openArtifact(art.dataset.artifact);
+      if (e.target.closest("[data-checks]")) return void openChecks(F.itemProject, F.item);
       const go = e.target.closest("[data-goto]");
       if (go) return void openItem(F.itemProject, go.dataset.goto);
       const href = e.target.closest("[data-href]");
@@ -2063,8 +2144,12 @@
       if (shot) { R.shot = R.shot === shot.dataset.shot ? null : shot.dataset.shot; return void renderReviewBody(); }
       const action = e.target.closest("[data-rv]");
       if (action) return void reviewAction(action.dataset.rv);
+      if (e.target.closest("[data-checks]")) return void openChecks(R.pid, R.id);
       const link = e.target.closest("[data-href]");
       if (link) api().open_url(link.dataset.href);
+    });
+    $("#f-checks-modal").addEventListener("click", (e) => {
+      if (e.target.closest("[data-close-checks]") || e.target === e.currentTarget) $("#f-checks-modal").hidden = true;
     });
     $("#f-review-modal").addEventListener("input", (e) => {
       if (e.target.id === "rv-draft-text" && R.draft) R.draft.text = e.target.value;
@@ -2115,6 +2200,15 @@
     $("#f-fix-form").onsubmit = submitFix;
     $("#f-fix-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitFix(e); });
     document.addEventListener("visibilitychange", () => { if (F.active && !document.hidden) refresh(); });
+    // Clicking a notification brings the window forward; open the item it was about.
+    window.addEventListener("focus", async () => {
+      let about = null;
+      try { about = await api().notification_clicked(); } catch { return; }
+      if (!F.active || !about?.project || !about.item_id || !project(about.project)) return;
+      closeModals();
+      if (about.project !== F.project) selectProject(about.project);
+      openItem(about.project, about.item_id);
+    });
     wireResizer();
   }
 

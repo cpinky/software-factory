@@ -447,6 +447,19 @@
   </div>
 </div>
 
+<!-- Factory: the factory's own checks from an item's last run, with their output. After the review so it opens over it. -->
+<div id="f-checks-modal" class="modal" hidden>
+  <div class="modal-card modal-xl" role="dialog" aria-modal="true" aria-labelledby="f-checks-title">
+    <div class="f-artifact-head">
+      <h3 id="f-checks-title">Factory checks</h3>
+      <span class="muted" id="f-checks-meta"></span>
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-checks>Close</button>
+    </div>
+    <div id="f-checks-body" class="f-checks-body"></div>
+  </div>
+</div>
+
 <!-- Confirm -->
 <div id="confirm-modal" class="modal" hidden>
   <div class="modal-card modal-sm" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">

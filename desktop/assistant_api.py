@@ -144,7 +144,9 @@ TOOLS = [
                         "navigates or reloads, which the report tells you. Start the server first with run_command.",
           {"url": {"type": "string"}, "script": {"type": "string", "description": "Optional. Without it the page is only loaded."},
            "wait_seconds": {"type": "number", "description": "How long to let the page settle before the script runs. Default 1."},
-           "timeout_seconds": {"type": "integer", "description": "How long the script may run. Default 30, at most 120."}}, ["url"]),
+           "timeout_seconds": {"type": "integer", "description": "How long the script may run. Default 30, at most 120."},
+           "width": {"type": "integer", "description": "Window width in pixels, for layouts that depend on the window's size. Default 1400."},
+           "height": {"type": "integer", "description": "Window height in pixels. Default 1000."}}, ["url"]),
     _tool("project_settings", "This project's settings as the factory has them stored (not as the app displays them), which "
                               "defaults apply, when the record was created and last saved, and the factory-wide settings. Read-only.", {}),
     _tool("tell_agent", "Send instructions about a work item to its agent in the cloud sandbox, after the person confirms. "
@@ -917,7 +919,7 @@ class AssistantApi:
                                                "note": f"Runs in {str(workspace).replace(home, '~', 1)}"})
         env = {**os.environ, "PATH": tool_path()}
         env.pop("GITHUB_TOKEN", None)
-        shell = os.environ.get("SHELL") or "/bin/zsh"
+        shell = os.environ.get("SHELL") or next((s for s in ("/bin/zsh", "/bin/bash") if os.path.exists(s)), "/bin/sh")
         if args.get("background"):
             process_id = f"p{len(chat.procs) + 1}"
             log_path = CHATS / chat.project_id / f"{chat.item_id or 'project'}-{process_id}.log"
@@ -978,7 +980,8 @@ class AssistantApi:
         self._assistant_approval(chat, event, {
             "title": "Check this page in a hidden browser?", "heading": url, "code": script, "ok": "Check it", "no": "Don't",
             "note": "Loads the page in a separate, hidden browser" + (" and runs this script in it." if script else " and reports what it shows.")})
-        return browser.check_page(url, script, args.get("wait_seconds", 1), args.get("timeout_seconds") or 30, should_stop=lambda: chat.stop)
+        return browser.check_page(url, script, args.get("wait_seconds", 1), args.get("timeout_seconds") or 30, should_stop=lambda: chat.stop,
+                                  width=args.get("width") or 1400, height=args.get("height") or 1000)
 
     def _tool_project_settings(self, chat, project, workspace, args, event) -> str:
         secret = re.compile(r"token$|password|api_?key", re.I)   # `max_tokens` is a number, a `token` is a credential

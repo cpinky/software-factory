@@ -34,6 +34,7 @@ STACK_CACHE_SECONDS = 300
 MAX_ARTIFACT_BYTES = 600_000
 ACTIVITY_ITEMS = 12        # items whose history feeds a project's Activity tab
 DONE_ON_BOARD = 5          # finished items kept on the board, newest first; "See all" lists the rest
+CLOSED_LAG_SECONDS = 30    # how long a tracker's issue list may still show an issue this app just closed
 BACKLOG_CACHE_SECONDS = 20 # the board polls every few seconds; the tracker's API shouldn't be
 
 MAX_RELATED_REPOS = 8
@@ -88,6 +89,9 @@ class FactoryApi:
     _factory_lock = threading.RLock()
     _factory_stack: tuple[float, str, dict] | None = None   # (expires, cache key, outputs)
     _factory_backlogs: dict[str, tuple[float, dict]] = {}   # project id -> (expires, backlog)
+    # Issues closed from here moments ago: (project id, issue id) -> until when the tracker's list isn't trusted about them.
+    # A tracker's list of open issues lags its own writes by a few seconds, so a just-closed issue is still in it.
+    _factory_closed: dict[tuple[str, str], float] = {}
 
     # ---- connection --------------------------------------------------------
 
@@ -330,6 +334,56 @@ class FactoryApi:
             except ValueError:
                 pass
         return {"name": key.rsplit("/", 1)[-1], "text": text, "truncated": truncated, "size": total}
+
+    def factory_checks(self, project_id: str, item_id: str) -> dict:
+        """The factory's own checks from the item's last run: what each one ran, how it ended and what it printed,
+        and the same for the run before the agent changed anything when that is why a failure wasn't held against it."""
+        self._factory()
+        events = store.list_events(project_id, item_id)
+        ran = next((e for e in reversed(events) if e.get("kind") == "checks" and (e.get("data") or {}).get("checks")), None)
+        if not ran:
+            return {"checks": [], "at": None, "message": ""}
+        # By time, not position: events from the same second aren't stored in the order they happened.
+        before = next((e for e in reversed(events) if e.get("kind") == "baseline" and (e.get("data") or {}).get("checks")
+                       and str(e.get("at") or "") <= str(ran.get("at") or "")), None)
+        before_rows = {c.get("name"): c for c in (before or {}).get("data", {}).get("checks", [])}
+
+        def failed(check: dict) -> bool:
+            return not check.get("passed") and check.get("exit_code") != 127
+
+        # The output is in the newest attempt's artifacts; the history only has the summary.
+        newest: dict[str, str] = {}
+        attempts = [a for a in self._artifacts(project_id, item_id) if a["name"] in ("checks.json", "checks-before.json")]
+        for name in ("checks.json", "checks-before.json"):
+            mine = sorted((a for a in attempts if a["name"] == name), key=lambda a: int(a["attempt"]) if a["attempt"].isdigit() else -1)
+            if mine:
+                newest[name] = mine[-1]["key"]
+
+        def output(name: str) -> dict:
+            if name not in newest:
+                return {}
+            try:
+                body = boto3.client("s3", region_name=config.REGION).get_object(Bucket=config.BUCKET_NAME, Key=newest[name])["Body"].read()
+                return {c.get("name"): c for c in json.loads(body)}
+            except (ClientError, BotoCoreError, ValueError):
+                return {}
+
+        after_out, before_out = output("checks.json"), output("checks-before.json")
+        rows = []
+        for check in ran["data"]["checks"]:
+            name = check.get("name")
+            was = before_rows.get(name)
+            excused = check.get("already_failing") if "already_failing" in check else bool(failed(check) and was and failed(was))
+            state = ("passed" if check.get("passed") else "not_installed" if check.get("exit_code") == 127
+                     else "already_failing" if excused else "timed_out" if check.get("timed_out") else "failed")
+            row = {"name": name, "command": check.get("command", ""), "state": state, "exit_code": check.get("exit_code"),
+                   "seconds": float(check.get("seconds") or 0), "has_output": name in after_out,
+                   "stdout": (after_out.get(name) or {}).get("stdout", ""), "stderr": (after_out.get(name) or {}).get("stderr", ""), "before": None}
+            if excused and was:
+                row["before"] = {"exit_code": was.get("exit_code"), "seconds": float(was.get("seconds") or 0), "has_output": name in before_out,
+                                 "stdout": (before_out.get(name) or {}).get("stdout", ""), "stderr": (before_out.get(name) or {}).get("stderr", "")}
+            rows.append(store._plain(row))
+        return {"checks": rows, "at": _ts(ran.get("at")), "message": ran.get("message", "")}
 
     def factory_screenshot(self, project_id: str, item_id: str, key: str) -> dict:
         """One screenshot the agent took of the running app, as a data URL."""
@@ -791,6 +845,9 @@ class FactoryApi:
         in_play = {i["item_id"] for i in store.list_items(project_id)
                    if i["status"] not in (store.CANCELLED, store.DONE)
                    or (i["status"] == store.DONE and i.get("merged") and not i.get("issue_closed"))}
+        now = time.time()
+        FactoryApi._factory_closed = {key: until for key, until in FactoryApi._factory_closed.items() if until > now}
+        in_play |= {issue for pid, issue in FactoryApi._factory_closed if pid == project_id}
         prd_label = project_setting(project, "prd_label")
         backlog = {"supported": True, "issues": [
             {"id": i.id, "title": i.title, "url": i.url, "labels": i.labels, "prd": prd_label in i.labels,
@@ -951,6 +1008,7 @@ class FactoryApi:
         elif item and item["status"] == store.CANCELLED:
             store.add_event(project_id, issue_id, "cancelled", "issue closed from the desktop app")
         tracker.close_issue(issue_id)
+        FactoryApi._factory_closed[(project_id, str(issue_id))] = time.time() + CLOSED_LAG_SECONDS
         FactoryApi._factory_backlogs.pop(project_id, None)
         result = {"closed": True, "pr_closed": False, "pr_error": ""}
         if close_pr and item and item.get("pr_number"):

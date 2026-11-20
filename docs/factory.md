@@ -153,7 +153,7 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   all projects: diffs to approve, pull requests to review and merge, plans to
   approve, failures, and conflicts the agents couldn't resolve. The badge is
   the count. While the app is open, something new landing there also raises a
-  macOS notification (set `"ui": {"notifications": "off"}` in
+  macOS notification from the app itself: clicking it brings the window forward and opens that item (set `"ui": {"notifications": "off"}` in
   `~/.cloudagent/config.json` to turn that off).
 - **Review and merge** on an item in review opens the review screen: the diff
   as GitHub has it now, the factory's check results, the reviewer agent's
@@ -454,11 +454,28 @@ The gate's checks come from the first of these that exists:
    typecheck, build, test), `pyproject.toml` (py_compile, ruff, mypy,
    pytest), `go.mod`, `Cargo.toml`, or `Makefile` targets.
 
+Detection also installs what the checks need. For Python that is the
+requirements files, the package itself together with its test extras
+(`pip install -e '.[dev,test]'` for extras or dependency groups named `dev`,
+`test`, `tests`, `testing`, `lint` or `ci`), and pytest when the repo has
+tests. Setup commands given on their own, without checks, run after the
+detected ones, so a project can add the one thing the sandbox is missing
+without spelling out every check.
+
 Checks are run once before the agent starts. One that was already failing is
 reported but not held against the agent, so a broken main branch doesn't
-trap every task. A check whose tool isn't installed in the sandbox image
-(exit code 127) is skipped and called out in the pull request; add the
+trap every task. It is not counted as passed either: the item's history says
+which checks were excused, and a pull request that got through that way shows
+**Factory checks: 1 already failing before this change** when you review it.
+That usually means the check cannot run in the sandbox at all, and nothing
+checked the change that way. A check whose tool isn't installed in the sandbox
+image (exit code 127) is skipped and called out in the pull request; add the
 toolchain to the `Dockerfile` to enforce it.
+
+Click the **Factory checks** chip in the review, or **View the output** under
+the checks in an item's history, to see each check from the last run: the
+command, how it ended, what it printed, and, for one that was already
+failing, what it printed before the agent's change.
 
 ## Steering it
 

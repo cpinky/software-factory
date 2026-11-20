@@ -220,12 +220,14 @@ def _lines(title: str, rows: list[str]) -> list[str]:
     return [f"\n{title}{dropped}:"] + [f"- {r}" for r in kept]
 
 
-def check_page(url: str, script: str = "", wait_seconds: float = 1, timeout_seconds: float = 30, should_stop=None) -> str:
+def check_page(url: str, script: str = "", wait_seconds: float = 1, timeout_seconds: float = 30, should_stop=None,
+               width: int = 1400, height: int = 1000) -> str:
     """Load `url` (this machine only), wait `wait_seconds`, run `script` in the page, and describe what happened.
 
     The script is the body of an async function: it can `await`, `return` a JSON-able value, and use the
     helpers `sleep(ms)`, `until(fn, label, ms)`, `$(selector)` and `$$(selector)`. If the page navigates
-    or reloads while it runs, the script ends there and the report says so."""
+    or reloads while it runs, the script ends there and the report says so. `width` and `height` are the
+    size of the window the page is shown in, for layouts that depend on it."""
     url = url.strip()
     if not LOCAL_URL.match(url):
         raise ValueError("Only pages served from this Mac can be checked: a http://localhost or http://127.0.0.1 URL.")
@@ -244,6 +246,8 @@ def check_page(url: str, script: str = "", wait_seconds: float = 1, timeout_seco
         browser.session = browser.call("Target.attachToTarget", {"targetId": target, "flatten": True}, should_stop=should_stop)["sessionId"]
         for domain in ("Page", "Runtime", "Log"):
             browser.call(f"{domain}.enable", should_stop=should_stop)
+        size = {"width": max(320, min(int(width or 1400), 3000)), "height": max(240, min(int(height or 1000), 3000))}
+        browser.call("Emulation.setDeviceMetricsOverride", {**size, "deviceScaleFactor": 1, "mobile": False}, should_stop=should_stop)
         browser.events.clear()
         failed = browser.call("Page.navigate", {"url": url}, timeout=LOAD_SECONDS, should_stop=should_stop).get("errorText")
         if failed:

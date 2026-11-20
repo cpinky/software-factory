@@ -685,3 +685,65 @@ def test_a_queued_item_and_a_working_one_can_both_be_stopped(api, tracker, monke
     store.update_unlocked("demo", working, (store.CANCELLED,), status=store.DONE)
     with pytest.raises(RuntimeError, match="already finished"):
         api.factory_cancel("demo", working)
+
+
+def test_an_items_checks_are_shown_with_their_output_and_what_was_already_failing(api, monkeypatch):
+    import boto3
+
+    from factory import config
+
+    monkeypatch.setattr(config, "BUCKET_NAME", "runs-bucket")
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="runs-bucket", **({} if config.REGION == "us-east-1" else {"CreateBucketConfiguration": {"LocationConstraint": config.REGION}}))
+    store.upsert_item("demo", "5", {"title": "Add a health check", "kind": "task"})
+    assert api.factory_checks("demo", "5") == {"checks": [], "at": None, "message": ""}
+
+    def check(name, code, seconds=1.0, **more):
+        return {"name": name, "command": f"make {name}", "exit_code": code, "seconds": seconds, "timed_out": False, "passed": code == 0, **more}
+
+    # A run from before checks were marked: the baseline says which were failing anyway.
+    store.add_event("demo", "5", "baseline", "3 checks (detected); already failing: test", checks=[check("compile", 0), check("test", 1, 0), check("lint", 127)])
+    store.add_event("demo", "5", "checks", "all checks passed", checks=[check("compile", 0), check("test", 1, 12.8), check("lint", 127)], round=0)
+    for attempt, tail in (("9", "9 failed, 46 errors"), ("10", "2 failed, 87 passed")):   # the newest attempt, not the last by name
+        s3.put_object(Bucket="runs-bucket", Key=f"runs/demo/5/attempt-{attempt}/checks.json",
+                      Body=json.dumps([{**check("compile", 0), "stdout": "", "stderr": ""}, {**check("test", 1), "stdout": tail, "stderr": "boom"}]).encode())
+    seen = api.factory_checks("demo", "5")
+    states = {c["name"]: c["state"] for c in seen["checks"]}
+    assert states == {"compile": "passed", "test": "already_failing", "lint": "not_installed"} and seen["message"] == "all checks passed"
+    test = seen["checks"][1]
+    assert (test["stdout"], test["stderr"], test["has_output"], test["seconds"]) == ("2 failed, 87 passed", "boom", True, 12.8)
+    assert test["before"] == {"exit_code": 1, "seconds": 0.0, "has_output": False, "stdout": "", "stderr": ""}   # that run's output wasn't kept then
+    assert seen["checks"][2]["has_output"] is False
+
+    # A newer run marks them itself and keeps the output from before the change, and a real failure is a failure.
+    import time as clock
+    clock.sleep(1.1)   # events are ordered to the second
+    store.add_event("demo", "5", "baseline", "2 checks", checks=[check("compile", 0), check("test", 1)])
+    store.add_event("demo", "5", "checks", "failing: compile", round=1,
+                    checks=[check("compile", 1, already_failing=False), check("test", 1, already_failing=True)])
+    s3.put_object(Bucket="runs-bucket", Key="runs/demo/5/attempt-11/checks-before.json",
+                  Body=json.dumps([{**check("test", 1), "stdout": "", "stderr": "No module named pytest"}]).encode())
+    seen = api.factory_checks("demo", "5")
+    assert [c["state"] for c in seen["checks"]] == ["failed", "already_failing"]
+    assert seen["checks"][1]["before"]["stderr"] == "No module named pytest" and seen["checks"][0]["before"] is None
+
+
+def test_a_closed_issue_does_not_come_back_as_backlog_while_the_tracker_catches_up(api, tracker, monkeypatch):
+    """GitHub's list of open issues lags a close by a few seconds. The item is off the board by then,
+    so the issue used to show up in Backlog for one refresh and then vanish."""
+    lagging = {}                                   # what the tracker's list still says: every issue, open
+    tracker.list_backlog = lambda label, limit=100: [i for i in lagging.values() if label not in i.labels]
+    task = api.factory_create_issue("demo", "Not wanted after all")["item_id"]
+    other = tracker.add(900, "Someday", labels=())
+    lagging.update({task: tracker.issues[task], other.id: other})
+    store.update_unlocked("demo", task, (store.READY,), status=store.FAILED)
+    assert [i["id"] for i in api.factory_backlog("demo", True)["issues"]] == ["900"]       # the failed item is on the board
+
+    api.factory_close_issue("demo", task)
+    assert not tracker.issues[task].open and store.get_item("demo", task)["status"] == store.CANCELLED
+    assert [i["id"] for i in api.factory_backlog("demo", True)["issues"]] == ["900"]       # the stale list is not believed
+    assert [i["id"] for i in api.factory_backlog("demo")["issues"]] == ["900"]
+
+    # Once the tracker has had time to catch up it is believed again: an issue reopened there is backlog.
+    FactoryApi._factory_closed = {key: 0 for key in FactoryApi._factory_closed}                # once that time has passed
+    assert [i["id"] for i in api.factory_backlog("demo", True)["issues"]] == [task, "900"]

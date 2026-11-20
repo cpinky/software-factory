@@ -82,3 +82,90 @@ def test_saving_the_configuration_tab_saves(demo):
     # And it is what the app shows the next time it is opened.
     again = browser.check_page(demo, OPEN_CONFIGURATION + "return { shown: form.elements.max_tokens.value };", wait_seconds=1, timeout_seconds=40)
     assert returned(again) == {"shown": "10000000"}
+
+
+def test_the_review_says_which_checks_were_already_failing_and_shows_their_output(demo):
+    """A check that failed before the agent's change isn't "1 failing"; and what it printed is one click away."""
+    report = browser.check_page(demo, """
+        await until(() => $('#f-project-list [data-project="demo"]'), "the demo project").then((row) => row.click());
+        const card = await until(() => $$(".f-card").find((c) => c.innerText.includes("Fix the login redirect")), "the item in review");
+        card.click();
+        const review = await until(() => $('[data-item-action="review"]'), "the Review button");
+        review.click();
+        const chip = await until(() => $("#f-review-status [data-checks]"), "the Factory checks chip");
+        const label = chip.innerText, cls = chip.className;
+        chip.click();
+        await until(() => $("#f-checks-body .f-check"), "the checks");
+        const shown = { label, cls, checks: $$("#f-checks-body .f-check").map((c) => c.textContent.replace(/\\s+/g, " ")),
+                        open: $$("#f-checks-body details[open]").length, over: !$("#f-review-modal").hidden };
+        $("[data-close-checks]").click();
+        return { ...shown, closed: $("#f-checks-modal").hidden, reviewStillOpen: !$("#f-review-modal").hidden };
+    """, wait_seconds=1, timeout_seconds=40)
+    seen = returned(report)
+    assert seen["label"] == "Factory checks: 1 already failing before this change" and "warn" in seen["cls"] and "bad" not in seen["cls"]
+    compile_, test = seen["checks"]
+    assert "compile" in compile_ and "Passed" in compile_
+    assert "Already failing before this change · exit 1" in test and "9 failed, 34 passed, 46 errors" in test
+    assert "No module named pytest" in test and "Setup commands" in test
+    assert seen["open"] == 1 and seen["over"] and seen["closed"] and seen["reviewStillOpen"]
+    assert "Uncaught errors" not in report
+
+
+@pytest.mark.parametrize("width,height", [(1400, 900), (900, 600), (640, 480)])
+def test_dialogs_fit_inside_a_small_window(demo, width, height):
+    """The review once ran off the right edge: its column grew to fit the widest line in it instead of the window."""
+    report = browser.check_page(demo, """
+        await until(() => $('#f-project-list [data-project="demo"]'), "the demo project").then((row) => row.click());
+        (await until(() => $$(".f-card").find((c) => c.innerText.includes("Fix the login redirect")), "the item in review")).click();
+        (await until(() => $('[data-item-action="review"]'), "the Review button")).click();
+        await until(() => $("#f-review-status [data-checks]"), "the review");
+        await until(() => $$("#f-review-body .shots img").length >= 10, "the screenshots");
+        const box = (el) => { const r = el.getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom) }; };
+        const review = box($("#f-review-modal .modal-card"));
+        const inside = ["#f-review-github", "#f-review-modal [data-close]", "#f-review-foot .btn", "#f-review-status .rv-chip:nth-child(2)"].map((s) => box($(s)));
+        $("#f-review-status [data-checks]").click();
+        await until(() => $("#f-checks-body .f-check"), "the checks");
+        return { window: [innerWidth, innerHeight], review, inside, checks: box($("#f-checks-modal .modal-card")) };
+    """, wait_seconds=1, timeout_seconds=40, width=width, height=height)
+    seen = returned(report)
+    assert seen["window"] == [width, height]
+    for card in (seen["review"], seen["checks"]):
+        assert card["left"] >= 0 and card["top"] >= 0 and card["right"] <= width and card["bottom"] <= height, seen
+    for part in seen["inside"]:     # the buttons and the long "Agent review" chip stay within the dialog
+        assert seen["review"]["left"] <= part["left"] and part["right"] <= seen["review"]["right"] and part["bottom"] <= seen["review"]["bottom"], seen
+
+
+def test_scrolled_details_in_an_items_history_stay_where_they_were_when_the_panel_repaints(demo):
+    """The panel is repainted whole when anything in it changes; a long detail box used to jump back to its top."""
+    report = browser.check_page(demo, """
+        await until(() => $('#f-project-list [data-project="demo"]'), "the demo project").then((row) => row.click());
+        (await until(() => $$(".f-card").find((c) => c.innerText.includes("Speed up the search page")), "the failed item")).click();
+        const toggles = () => $$("#f-drawer .tl-toggle");
+        await until(() => toggles().length >= 2, "two history entries with details");
+        const failed = () => toggles().find((t) => t.closest(".tl-more").parentElement.innerText.includes("needs a human"));
+        failed().click();
+        const box = () => failed().closest(".tl-more").querySelector("pre");
+        await until(() => box() && box().scrollHeight > box().clientHeight + 200, "a long detail box");
+        const panel = $("#f-drawer .dr-body");
+        box().scrollTop = 300; panel.scrollTop = 120;
+        const first = box(), before = { box: box().scrollTop, panel: panel.scrollTop };
+        toggles().find((t) => t !== failed()).click();          // anything that changes the panel repaints all of it
+        await until(() => box() !== first, "the panel to repaint");
+        return { before, box: box().scrollTop, panel: $("#f-drawer .dr-body").scrollTop };
+    """, wait_seconds=1, timeout_seconds=40, width=1200, height=560)
+    assert returned(report) == {"before": {"box": 300, "panel": 120}, "box": 300, "panel": 120}
+
+
+def test_clicking_a_notification_opens_the_item_it_was_about(demo):
+    """The click brings the window forward; the window then asks what was clicked and opens it."""
+    report = browser.check_page(demo, """
+        await until(() => $('#f-project-list [data-project="demo"]'), "the demo project");
+        await sleep(500);
+        await pywebview.api.notify("demo #102 needs you", "Fix the login redirect", { project: "demo", item_id: "102" });
+        window.dispatchEvent(new Event("focus"));
+        await until(() => $("#f-drawer h3")?.innerText.includes("Fix the login redirect"), "the item to open");
+        window.dispatchEvent(new Event("focus"));           // coming forward again without a click changes nothing
+        await sleep(300);
+        return { title: $("#f-drawer h3").innerText, asked: (await demo.calls()).filter((c) => c.name === "notification_clicked").length };
+    """, wait_seconds=1, timeout_seconds=40)
+    assert returned(report) == {"title": "Fix the login redirect", "asked": 2}

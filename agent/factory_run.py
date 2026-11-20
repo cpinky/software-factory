@@ -406,6 +406,8 @@ async def _implement(run: Run) -> None:
     baseline = {r.name for r in baseline_results if not r.passed and not r.unavailable}
     run.note("baseline", f"{len(check_list)} checks ({source}); already failing: {', '.join(sorted(baseline)) or 'none'}",
              checks=[r.summary() for r in baseline_results])
+    # With the output, so a check that can't pass in the sandbox can be told from one the code breaks.
+    run.keep("checks-before.json", json.dumps([{**r.summary(), "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]} for r in baseline_results]))
     factory_tools.gate_checks, factory_tools.check_timeout, factory_tools.baseline_failing = check_list, timeout, baseline
 
     run.phase("context", "gathering code context for the issue")
@@ -447,9 +449,13 @@ async def _implement(run: Run) -> None:
                 report += ("\n\n" if report else "") + (
                     f"## uncommitted changes in {repo['path']}\nCommit them inside that repository (or undo them):\n" + left[:2000])
         failing = [r.name for r in checks.blocking_failures(results, baseline)] + (["uncommitted changes"] if dirty else [])
-        run.keep("checks.json", json.dumps([{**r.summary(), "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]} for r in results]))
-        run.note("checks", "all checks passed" if not failing else f"failing: {', '.join(failing)}",
-                 checks=[r.summary() for r in results], round=fix_rounds)
+        # A check that failed before the agent touched anything isn't held against it, but it didn't pass either: say so.
+        summaries = [{**r.summary(), "already_failing": r.name in baseline and not r.passed} for r in results]
+        excused = [s["name"] for s in summaries if s["already_failing"]]
+        run.keep("checks.json", json.dumps([{**s, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]} for s, r in zip(summaries, results)]))
+        run.note("checks", f"failing: {', '.join(failing)}" if failing
+                 else f"passed, except {', '.join(excused)}: already failing before the change, so not held against it" if excused
+                 else "all checks passed", checks=summaries, round=fix_rounds)
 
         if failing:
             fix_rounds += 1

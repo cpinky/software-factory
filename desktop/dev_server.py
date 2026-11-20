@@ -20,6 +20,7 @@ Needs the dev extras: pip install -e '.[desktop,dev]'
 """
 
 import argparse
+import base64
 import json
 import os
 import sys
@@ -31,8 +32,8 @@ from pathlib import Path
 # Before anything imports boto3, cli.sessions or factory.config: a throwaway home folder and fake credentials.
 HOME = tempfile.mkdtemp(prefix="cloudagent-demo-")
 os.environ.update({
-    "HOME": HOME, "AWS_REGION": "us-west-2", "AWS_DEFAULT_REGION": "us-west-2", "AWS_ACCESS_KEY_ID": "demo",
-    "AWS_SECRET_ACCESS_KEY": "demo", "FACTORY_TABLE": "factory-demo", "FACTORY_BUCKET": "",
+    "HOME": HOME, "AWS_REGION": "us-west-2", "AWS_DEFAULT_REGION": "us-west-2", "FACTORY_REGION": "us-west-2", "AWS_ACCESS_KEY_ID": "demo",
+    "AWS_SECRET_ACCESS_KEY": "demo", "FACTORY_TABLE": "factory-demo", "FACTORY_BUCKET": "factory-demo",
     "GITHUB_TOKEN_SECRET_ID": "cloudagent/github-token",
 })
 for name in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "GITHUB_TOKEN", "CLOUDAGENT_ARN"):
@@ -50,6 +51,7 @@ UI = Path(__file__).parent / "ui"
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".svg": "image/svg+xml", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2"}
 MAX_CALLS = 500
+PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="   # a 1x1 PNG
 
 # Runs before the app's own scripts: the bridge the desktop window would provide, and the helpers for scripts.
 BRIDGE = """<script>
@@ -112,7 +114,7 @@ class DemoApi(app.Api):
     """The app's Api with the deployment it would look up in AWS already answered."""
 
     def _factory(self) -> dict:
-        return {"TableName": "factory-demo", "BucketName": "", "WebhookUrl": "https://demo.invalid/webhook/"}
+        return {"TableName": "factory-demo", "BucketName": "factory-demo", "WebhookUrl": "https://demo.invalid/webhook/"}
 
     def check_connection(self) -> dict:
         return {"account": ACCOUNT, "arn": f"arn:aws:iam::{ACCOUNT}:user/demo",
@@ -120,6 +122,14 @@ class DemoApi(app.Api):
 
     def open_url(self, url: str) -> None:   # no browser windows from a demo
         return None
+
+    def notify(self, title: str, body: str = "", about: dict | None = None) -> None:   # nor notifications
+        self.notified = about
+
+    def notification_clicked(self) -> dict | None:
+        """The last notification's subject, once, as if the person had clicked it."""
+        about, self.notified = getattr(self, "notified", None), None
+        return about
 
     # Bedrock and GitHub aren't there to ask, so the pickers that list from them are empty.
     def setup_models(self) -> dict:
@@ -166,6 +176,31 @@ def seed() -> None:
             store.update_unlocked("demo", issue.id, (item["status"],), status=status, **extra)
         store.add_event("demo", issue.id, "synced", "Picked up from the tracker")
     tracker.create_issue("Write a changelog", "Not handed to the agents yet.", [])
+    store.add_event("demo", "103", "failed", "the checks failed three times; needs a human",
+                    detail="\n".join(f"| Step {n} | What the agent reported about the search page on line {n} of its summary. |" for n in range(1, 81)))
+    store.add_event("demo", "103", "context", "3 relevant files: search.py, index.py, tests/test_search.py", files=["search.py", "index.py", "tests/test_search.py"])
+
+    def check(name, command, code, seconds, **more):
+        return {"name": name, "command": command, "exit_code": code, "seconds": seconds, "timed_out": False, "passed": code == 0, **more}
+
+    compile_, test = ("compile", "python -m py_compile app.py"), ("test", "python -m pytest -q")
+    store.add_event("demo", "102", "baseline", "2 checks (detected); already failing: test", checks=[check(*compile_, 0, 0.2), check(*test, 1, 0.0)])
+    after = [check(*compile_, 0, 0.2, already_failing=False), check(*test, 1, 12.8, already_failing=True)]
+    store.add_event("demo", "102", "checks", "passed, except test: already failing before the change, so not held against it", checks=after, round=0)
+    store.add_event("demo", "102", "review", "approve: The redirect now keeps the page the person asked for, the tests cover a missing and an external "
+                    "target, and I found no blocking defects. One note: the default page is still hard-coded in two places.")
+    bucket = boto3.client("s3", region_name=REGION)
+    bucket.create_bucket(Bucket="factory-demo", CreateBucketConfiguration={"LocationConstraint": REGION})
+    outputs = {"checks-before.json": [{**check(*test, 1, 0.0), "stdout": "", "stderr": "/usr/local/bin/python: No module named pytest"}],
+               "checks.json": [{**after[0], "stdout": "", "stderr": ""},
+                               {**after[1], "stdout": "E   ResourceNotFoundException: Requested resource not found\n9 failed, 34 passed, 46 errors in 12.07s", "stderr": ""}],
+               "diff.patch": "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def after_login(next_page):\n-    return '/'\n+    return next_page or '/'"
+                             "   # a long line, as real diffs have: " + "the page the person asked for before signing in, " * 6 + "\n"}
+    for name, body in outputs.items():
+        bucket.put_object(Bucket="factory-demo", Key=f"runs/demo/102/attempt-1/{name}", Body=(body if isinstance(body, str) else json.dumps(body)).encode())
+    for n in range(1, 11):   # what the agent saw: a row of screenshots, wider than a small window
+        bucket.put_object(Bucket="factory-demo", Key=f"runs/demo/102/attempt-1/screenshot-{n:02d}.png", Body=base64.b64decode(PIXEL),
+                          Metadata={"page": "http://localhost:3000/login", "size": "1280x800"})
 
 
 def make_handler(api: DemoApi):

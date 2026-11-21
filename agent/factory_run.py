@@ -541,6 +541,7 @@ async def _publish(run: Run, description: str, results: list, baseline: set[str]
         # diff and opens the pull request (sync.open_pending_pr) - or sends it back for changes.
         run.note("ready", f"changes pushed to `{branch}`; waiting for a person to approve the pull request")
         run.save(status=store.IN_REVIEW, release=True, phase="awaiting approval", branch=branch, rework=None,
+                 conflicted=None, conflict_key=None,
                  pending_pr={"title": title, "body": "\n".join(body)[:60000], "base": workspace.base_branch, "linked": linked},
                  tokens=run.tokens, seconds=int(time.time() - run.started))
         metrics.emit("ApprovalsRequested", project=run.pid)
@@ -557,8 +558,11 @@ async def _publish(run: Run, description: str, results: list, baseline: set[str]
         run.save(linked_prs=opened)
 
     run.note("published", f"pull request {'updated' if rework else 'opened'}: {pr['html_url']}", pr_url=pr["html_url"])
+    # The branch just changed (a rework for a conflict merged the base branch in), so an earlier "it conflicts" no
+    # longer describes it. The next sync flags it again if it still doesn't merge.
     run.save(status=store.IN_REVIEW, release=True, phase="in review", pr_url=pr["html_url"], pr_number=pr["number"],
-             branch=branch, rework=None, pending_pr=None, tokens=run.tokens, seconds=int(time.time() - run.started))
+             branch=branch, rework=None, pending_pr=None, conflicted=None, conflict_key=None,
+             tokens=run.tokens, seconds=int(time.time() - run.started))
     metrics.emit("PullRequestsOpened", project=run.pid)
     comment = (f"Pushed changes addressing the feedback ({rework.get('source')}): {pr['html_url']}" if rework
                else f"An agent opened a pull request for this: {pr['html_url']}")

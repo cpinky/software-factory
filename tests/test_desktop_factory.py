@@ -786,3 +786,43 @@ def test_a_closed_issue_does_not_come_back_as_backlog_while_the_tracker_catches_
     # Once the tracker has had time to catch up it is believed again: an issue reopened there is backlog.
     FactoryApi._factory_closed = {key: 0 for key in FactoryApi._factory_closed}                # once that time has passed
     assert [i["id"] for i in api.factory_backlog("demo", True)["issues"]] == [task, "900"]
+
+
+def test_a_conflict_an_agent_already_resolved_is_not_still_shown(api, tracker, monkeypatch):
+    """The flag is set by a sync and used to stay until the next one that got an answer from GitHub.
+    A pull request an agent had already brought up to date said "merge conflict" for minutes."""
+    state = {"mergeable": False, "calls": 0}
+
+    class Host:
+        def call(self, method, path):
+            state["calls"] += 1
+            if state["mergeable"] == "down":
+                raise RuntimeError("GitHub didn't answer")
+            return {"state": "open", "mergeable": state["mergeable"], "head": {"sha": "h2"}, "base": {"sha": "b2", "ref": "main"}}, {}
+
+    monkeypatch.setattr(sync, "code_host", lambda p: Host())
+    task = api.factory_create_issue("demo", "Attach screenshots")["item_id"]
+    store.update_unlocked("demo", task, (store.READY,), status=store.IN_REVIEW, pr_number=23, conflicted=True, conflict_key="h1:b1")
+    other = api.factory_create_issue("demo", "No conflict here")["item_id"]
+    store.update_unlocked("demo", other, (store.READY,), status=store.IN_REVIEW, pr_number=24)
+
+    def flagged():
+        return next(i for i in api.factory_board("demo")["items"] if i["item_id"] == task)["conflicted"]
+
+    assert flagged() and state["calls"] == 1                    # it really conflicts; only the flagged one is asked about
+    assert flagged() and state["calls"] == 1                    # and not again on every refresh of the board
+    FactoryApi._factory_conflict_checks.clear()
+    state["mergeable"] = None                                   # GitHub is still working it out: no change
+    assert flagged()
+    FactoryApi._factory_conflict_checks.clear()
+    state["mergeable"] = "down"
+    assert flagged()
+    FactoryApi._factory_conflict_checks.clear()
+    state["mergeable"] = True                                   # the agent's rework has landed
+    assert api.factory_item("demo", task)["conflicted"] is False and not flagged()
+    assert "conflicted" not in store.get_item("demo", task)
+    assert [e["message"] for e in store.list_events("demo", task) if e["kind"] == "conflict"] == ["the pull request merges cleanly again"]
+    assert not any(n["kind"] == "conflict" for n in api.factory_overview()["needs"])
+    calls = state["calls"]
+    api.factory_board("demo")
+    assert state["calls"] == calls                              # nothing is flagged any more, so GitHub isn't asked

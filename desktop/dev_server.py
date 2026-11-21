@@ -135,8 +135,8 @@ class DemoApi(app.Api):
     def setup_models(self) -> dict:
         return {"region": REGION, "current": store.default_model(), "models": [], "error": "The demo has no Bedrock to list models from."}
 
-    def assistant_models(self) -> list[dict]:
-        return []
+    def assistant_models(self) -> dict:
+        return {"models": [], "error": "The demo has no Bedrock to list models from."}
 
     def factory_related_repos(self, project_id: str) -> dict:
         return {"candidates": [], "suggested": []}

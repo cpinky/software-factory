@@ -1592,19 +1592,19 @@
     $("#f-checks-meta").textContent = data.at ? `last run ${timeAgo(data.at)}` : "";
     const output = (run, open) => {
       const text = [run.stdout, run.stderr].filter((s) => s && s.trim()).join("\n\n");
-      if (!run.has_output) return `<p class="f-check-note">The output of this run wasn’t kept.</p>`;
+      if (!run.has_output) return `<p class="f-run-check-note">The output of this run wasn’t kept.</p>`;
       return `<details${open ? " open" : ""}><summary>Output</summary><pre>${esc(text.trim() || "It printed nothing.")}</pre></details>`;
     };
     $("#f-checks-body").innerHTML = data.checks.length ? data.checks.map((c) => {
       const [cls, label] = CHECK_STATE_LABEL[c.state] || ["bad", c.state];
       const ended = c.state === "passed" || c.state === "not_installed" ? "" : ` · exit ${c.exit_code}`;
       const note = c.state === "already_failing"
-        ? `<p class="f-check-note">This check failed before the agent changed anything${c.before ? ` (exit ${esc(c.before.exit_code)})` : ""}, so the factory didn’t hold it against the change. It also means nothing checked the change this way: usually the check can’t run in the sandbox, for example because something it needs isn’t installed. Add what it needs under Setup commands in the project’s Configuration.</p>`
-        : c.state === "not_installed" ? `<p class="f-check-note">The command isn’t available in the sandbox, so this check was skipped.</p>` : "";
-      return `<div class="f-check">
-        <div class="f-check-head"><b>${esc(c.name)}</b><code>${esc(c.command)}</code><span class="f-check-state ${cls}">${label}${ended}</span><span class="muted">${Number(c.seconds || 0).toFixed(1)}s</span></div>
+        ? `<p class="f-run-check-note">This check failed before the agent changed anything${c.before ? ` (exit ${esc(c.before.exit_code)})` : ""}, so the factory didn’t hold it against the change. It also means nothing checked the change this way: usually the check can’t run in the sandbox, for example because something it needs isn’t installed. Add what it needs under Setup commands in the project’s Configuration.</p>`
+        : c.state === "not_installed" ? `<p class="f-run-check-note">The command isn’t available in the sandbox, so this check was skipped.</p>` : "";
+      return `<div class="f-run-check">
+        <div class="f-run-check-head"><b>${esc(c.name)}</b><code>${esc(c.command)}</code><span class="f-run-check-state ${cls}">${label}${ended}</span><span class="muted">${Number(c.seconds || 0).toFixed(1)}s</span></div>
         ${note}${output(c, c.state !== "passed")}
-        ${c.before ? `<details><summary>Output before the agent’s change</summary>${c.before.has_output ? `<pre>${esc([c.before.stdout, c.before.stderr].filter((s) => s && s.trim()).join("\n\n").trim() || "It printed nothing.")}</pre>` : `<p class="f-check-note" style="padding-top:9px">The output of that run wasn’t kept.</p>`}</details>` : ""}
+        ${c.before ? `<details><summary>Output before the agent’s change</summary>${c.before.has_output ? `<pre>${esc([c.before.stdout, c.before.stderr].filter((s) => s && s.trim()).join("\n\n").trim() || "It printed nothing.")}</pre>` : `<p class="f-run-check-note" style="padding-top:9px">The output of that run wasn’t kept.</p>`}</details>` : ""}
       </div>`;
     }).join("") : `<div class="muted">The factory hasn’t run its checks on this item yet.</div>`;
   }

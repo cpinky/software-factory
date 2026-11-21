@@ -165,6 +165,22 @@ CONFLICT_FEEDBACK = (
     "3. Leave no conflict markers, commit the merge, and confirm with run_checks that everything still passes.")
 
 
+def recheck_conflict(project: dict, item: dict) -> bool:
+    """Ask GitHub now whether an item flagged as conflicting still is, and clear the flag if it
+    merges cleanly. The flag is otherwise only looked at on the next sync, so for a while after an
+    agent resolves a conflict (or someone does on GitHub) it says something that is no longer true.
+    Returns True when the flag was cleared."""
+    if not (item.get("conflicted") and item.get("pr_number") and item.get("status") == store.IN_REVIEW):
+        return False
+    pr, _ = code_host(project).call("GET", f"/pulls/{int(item['pr_number'])}")
+    if pr.get("mergeable") is not True or pr.get("state") != "open":      # still conflicting, or GitHub hasn't worked it out
+        return False
+    if not store.update_unlocked(project["id"], item["item_id"], (store.IN_REVIEW,), removes=("conflicted", "conflict_key")):
+        return False
+    store.add_event(project["id"], item["item_id"], "conflict", "the pull request merges cleanly again")
+    return True
+
+
 def check_conflicts(project: dict) -> int:
     """Notice pull requests that stopped merging cleanly (another one merged first)
     and send each back to an agent to merge the base branch in. Returns how many were sent."""

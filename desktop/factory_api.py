@@ -34,6 +34,7 @@ STACK_CACHE_SECONDS = 300
 MAX_ARTIFACT_BYTES = 600_000
 ACTIVITY_ITEMS = 12        # items whose history feeds a project's Activity tab
 DONE_ON_BOARD = 5          # finished items kept on the board, newest first; "See all" lists the rest
+CONFLICT_RECHECK_SECONDS = 20   # how often GitHub is asked whether a pull request flagged as conflicting still is
 CLOSED_LAG_SECONDS = 30    # how long a tracker's issue list may still show an issue this app just closed
 BACKLOG_CACHE_SECONDS = 20 # the board polls every few seconds; the tracker's API shouldn't be
 
@@ -91,6 +92,7 @@ class FactoryApi:
     _factory_lock = threading.RLock()
     _factory_stack: tuple[float, str, dict] | None = None   # (expires, cache key, outputs)
     _factory_backlogs: dict[str, tuple[float, dict]] = {}   # project id -> (expires, backlog)
+    _factory_conflict_checks: dict[tuple[str, str], float] = {}   # (project id, item id) -> when GitHub may be asked again
     # Issues closed from here moments ago: (project id, issue id) -> until when the tracker's list isn't trusted about them.
     # A tracker's list of open issues lags its own writes by a few seconds, so a just-closed issue is still in it.
     _factory_closed: dict[tuple[str, str], float] = {}
@@ -189,6 +191,24 @@ class FactoryApi:
         return needs
 
     @staticmethod
+    def _refresh_conflicts(project: dict, items: list[dict]) -> list[dict]:
+        """Items flagged as conflicting are checked against GitHub as they are shown, a few times a minute at most,
+        so "merge conflict" doesn't stay on a pull request that an agent has already brought up to date."""
+        now, changed = time.time(), False
+        for item in items:
+            if not (item.get("conflicted") and item.get("pr_number") and item["status"] == store.IN_REVIEW):
+                continue
+            key = (project["id"], item["item_id"])
+            if FactoryApi._factory_conflict_checks.get(key, 0) > now:
+                continue
+            FactoryApi._factory_conflict_checks[key] = now + CONFLICT_RECHECK_SECONDS
+            try:
+                changed = sync.recheck_conflict(project, item) or changed
+            except Exception:  # noqa: BLE001 - GitHub not answering leaves the flag as the last sync set it
+                pass
+        return store.list_items(project["id"]) if changed else items
+
+    @staticmethod
     def _item_view(item: dict, by_id: dict | None = None, full: bool = False) -> dict:
         view = {key: item.get(key) for key in (
             "item_id", "title", "kind", "status", "phase", "attempts", "url", "pr_url", "pr_number", "branch", "deps",
@@ -225,7 +245,7 @@ class FactoryApi:
                 paused = bool(store.get_settings().get("paused"))
                 projects, working, needs = [], [], []
                 for project in store.list_projects():
-                    items = store.list_items(project["id"])
+                    items = self._refresh_conflicts(project, store.list_items(project["id"]))   # Home and the notifications read these
                     # Projects connected before created_at was recorded are placed by their first item.
                     created = project.get("created_at") or min((i["created_at"] for i in items if i.get("created_at")),
                                                                default=project.get("updated_at") or "")
@@ -247,7 +267,7 @@ class FactoryApi:
     def factory_board(self, project_id: str) -> dict:
         self._factory()
         project = self._factory_project(project_id)
-        items = store.list_items(project_id)
+        items = self._refresh_conflicts(project, store.list_items(project_id))
         by_id = {i["item_id"]: i for i in items}
         views = [self._item_view(i, by_id) for i in items]
         view = self._project_view(project, items)
@@ -285,10 +305,10 @@ class FactoryApi:
     def factory_item(self, project_id: str, item_id: str) -> dict:
         """One item with its history and the artifacts its runs left behind."""
         self._factory()
-        item = store.get_item(project_id, item_id)
-        if not item:
+        if not store.get_item(project_id, item_id):
             raise KeyError(f"There's no item '{item_id}' in '{project_id}'.")
-        by_id = {i["item_id"]: i for i in store.list_items(project_id)}
+        by_id = {i["item_id"]: i for i in self._refresh_conflicts(self._factory_project(project_id), store.list_items(project_id))}
+        item = by_id.get(str(item_id)) or store.get_item(project_id, item_id)
         view = self._item_view(item, by_id, full=True)
         view["deps_detail"] = [{"item_id": d, "title": by_id.get(d, {}).get("title"), "status": by_id.get(d, {}).get("status")}
                                for d in view["deps"]]

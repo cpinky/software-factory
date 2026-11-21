@@ -1079,18 +1079,18 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .f-artifact-head h3 { margin: 0; font-family: var(--mono); font-size: 14px; }
 #f-checks-title { font-family: inherit; font-size: 15px; }
 .f-checks-body { flex: 1; min-height: 0; overflow: auto; user-select: text; -webkit-user-select: text; }
-.f-check { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; }
-.f-check-head { display: flex; align-items: baseline; gap: 10px; padding: 9px 12px; }
-.f-check-head b { font-size: 13.5px; }
-.f-check-head code { flex: 1; min-width: 0; font-family: var(--mono); font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
-.f-check-state { font-weight: 700; font-size: 12.5px; white-space: nowrap; }
-.f-check-state.ok { color: var(--green); }
-.f-check-state.bad { color: var(--red); }
-.f-check-state.skip { color: var(--amber); }
-.f-check-note { margin: 0; padding: 0 12px 9px; font-size: 12.5px; color: var(--muted); }
-.f-check details { border-top: 1px solid var(--border); }
-.f-check summary { padding: 7px 12px; font-size: 12.5px; font-weight: 650; cursor: pointer; }
-.f-check pre { margin: 0; padding: 10px 12px; max-height: 420px; overflow: auto; background: var(--bg-subtle); font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.f-run-check { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; }
+.f-run-check-head { display: flex; align-items: baseline; gap: 10px; padding: 9px 12px; }
+.f-run-check-head b { font-size: 13.5px; }
+.f-run-check-head code { flex: 1; min-width: 0; font-family: var(--mono); font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.f-run-check-state { font-weight: 700; font-size: 12.5px; white-space: nowrap; }
+.f-run-check-state.ok { color: var(--green); }
+.f-run-check-state.bad { color: var(--red); }
+.f-run-check-state.skip { color: var(--amber); }
+.f-run-check-note { margin: 0; padding: 0 12px 9px; font-size: 12.5px; color: var(--muted); }
+.f-run-check details { border-top: 1px solid var(--border); }
+.f-run-check summary { padding: 7px 12px; font-size: 12.5px; font-weight: 650; cursor: pointer; }
+.f-run-check pre { margin: 0; padding: 10px 12px; max-height: 420px; overflow: auto; background: var(--bg-subtle); font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .checks-more { margin-top: 6px; }
 .f-artifact-body {
   flex: 1; min-height: 0; margin: 0; overflow: auto; padding: 12px 14px; border-radius: 12px;

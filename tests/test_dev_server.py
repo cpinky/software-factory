@@ -95,8 +95,9 @@ def test_the_review_says_which_checks_were_already_failing_and_shows_their_outpu
         const chip = await until(() => $("#f-review-status [data-checks]"), "the Factory checks chip");
         const label = chip.innerText, cls = chip.className;
         chip.click();
-        await until(() => $("#f-checks-body .f-check"), "the checks");
-        const shown = { label, cls, checks: $$("#f-checks-body .f-check").map((c) => c.textContent.replace(/\\s+/g, " ")),
+        await until(() => $("#f-checks-body .f-run-check"), "the checks");
+        const rows = $$("#f-checks-body .f-run-check").map((c) => [...c.children].map((part) => Math.round(part.getBoundingClientRect().top)));
+        const shown = { label, cls, stacked: rows.every((tops) => tops.every((top, k) => k === 0 || top > tops[k - 1])), checks: $$("#f-checks-body .f-run-check").map((c) => c.textContent.replace(/\\s+/g, " ")),
                         open: $$("#f-checks-body details[open]").length, over: !$("#f-review-modal").hidden };
         $("[data-close-checks]").click();
         return { ...shown, closed: $("#f-checks-modal").hidden, reviewStillOpen: !$("#f-review-modal").hidden };
@@ -108,6 +109,7 @@ def test_the_review_says_which_checks_were_already_failing_and_shows_their_outpu
     assert "Already failing before this change · exit 1" in test and "9 failed, 34 passed, 46 errors" in test
     assert "No module named pytest" in test and "Setup commands" in test
     assert seen["open"] == 1 and seen["over"] and seen["closed"] and seen["reviewStillOpen"]
+    assert seen["stacked"]      # each check reads top to bottom: its heading, the note, then the output
     assert "Uncaught errors" not in report
 
 
@@ -124,7 +126,7 @@ def test_dialogs_fit_inside_a_small_window(demo, width, height):
         const review = box($("#f-review-modal .modal-card"));
         const inside = ["#f-review-github", "#f-review-modal [data-close]", "#f-review-foot .btn", "#f-review-status .rv-chip:nth-child(2)"].map((s) => box($(s)));
         $("#f-review-status [data-checks]").click();
-        await until(() => $("#f-checks-body .f-check"), "the checks");
+        await until(() => $("#f-checks-body .f-run-check"), "the checks");
         return { window: [innerWidth, innerHeight], review, inside, checks: box($("#f-checks-modal .modal-card")) };
     """, wait_seconds=1, timeout_seconds=40, width=width, height=height)
     seen = returned(report)

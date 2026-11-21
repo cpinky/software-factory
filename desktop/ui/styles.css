@@ -886,6 +886,23 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 }
 .f-main .tabs { min-height: 53px; }
 .f-actions { display: flex; align-items: center; gap: 8px; }
+/* The project tab bar is one row at any width. Nothing in it shrinks but the spacer, so factory.js (fitTabs)
+   can tell when the row is too wide for the panel; it sets data-fit to how much has to collapse:
+   1 leaves Pause as an icon, 2 also folds the four tabs into one control with a menu. */
+.f-main .tabs > :not(.spacer) { flex: none; }
+.f-actions .btn-icon, .tabs[data-fit="1"] .f-pause, .tabs[data-fit="2"] .f-pause { width: 29px; padding: 0; justify-content: center; }
+.f-actions .btn-icon { color: inherit; }
+.tabs[data-fit="1"] .f-pause .lbl, .tabs[data-fit="2"] .f-pause .lbl { display: none; }
+.f-tabpick { display: none; }
+.tabs[data-fit="2"] > .tab { display: none; }
+.tabs[data-fit="2"] > .f-tabpick { display: block; flex: 0 1 auto; min-width: 0; }   /* the one thing that gives, should even this be too wide */
+.tab.f-tabpick-btn, .tab.f-tabpick-btn:hover { max-width: 100%; color: var(--panel); background: var(--ink); }
+.f-tabpick-btn .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.f-tabpick-btn .chev { color: inherit; opacity: 0.7; transform: rotate(90deg); }
+.f-tabpick-btn[aria-expanded="true"] .chev { transform: rotate(-90deg); }
+.f-tabpick .menu { left: 0; right: auto; min-width: 190px; }
+.f-tabpick .menu button { display: flex; align-items: center; }
+.f-tabpick .menu button[aria-checked="true"] { background: var(--bg-active); font-weight: 650; }
 .f-body { overflow: hidden; }
 .status-pill.paused { background: var(--amber-soft); color: var(--amber); }
 .status-pill.paused .dot { background: var(--amber); }
@@ -1266,11 +1283,49 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-bar { display: flex; align-items: center; gap: 14px; padding: 9px 20px; border-bottom: 1.5px solid var(--line); font-size: 12.5px; }
 .as-model { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-muted); font-weight: 650; }
 .as-model label { flex: none; }
-.as-model select, .as-model input { min-width: 0; height: 30px; padding: 0 9px; border: 1.5px solid var(--line); border-radius: 9px; background: var(--bg-subtle); color: var(--text); outline: 0; }
-.as-model select { max-width: 300px; font: inherit; font-weight: 500; }
+.as-model select, .as-model input { min-width: 130px; height: 30px; padding: 0 9px; border: 1.5px solid var(--line); border-radius: 9px; background: var(--bg-subtle); color: var(--text); outline: 0; }
+.as-model select { max-width: 300px; font: inherit; font-weight: 500; text-overflow: ellipsis; }
 .as-model input { width: 290px; font: 12px var(--mono); }
 .as-model select:focus, .as-model input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.as-model-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--amber); white-space: nowrap; }
+.as-model-note { flex-shrink: 100; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--amber); white-space: nowrap; }
+/* A narrow panel takes room from the bar in this order: the checkout path (cut short, then gone), the
+   dropdown and the "Other model id…" box down to their 130px floor, the "Model" label, the bar's own
+   padding. "New chat" never moves out. An item's compact bar has no model picker and is left alone. */
+.as-ws-slot { display: flex; min-width: 0; container: as-ws / inline-size; }   /* the spacer, with the path in it: it gets only what is left over */
+.as-ws-slot .meta-link { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container as-ws (max-width: 72px) { .as-ws-slot .meta-link { display: none; } }   /* too little left to say anything */
+/* These widths are the bar's content box, 40px less than the panel. A container can't restyle itself,
+   so its padding and gaps are pulled in from its children. With the text box showing, each step comes
+   140px sooner, and under 400px of panel the two fields share what is left rather than push "New chat" out. */
+.as-bar:not(.compact) { container: as-bar / inline-size; }
+/* "Turn into issues" gives way before the model picker does: a shorter label first, then out of a bar too
+   narrow to hold it beside the picker's 130px floor. Widen the panel to get it back. */
+#as-issues { flex: none; white-space: nowrap; }
+#as-issues .as-short { display: none; }
+@container as-bar (max-width: 600px) {
+  #as-issues .as-long { display: none; }
+  #as-issues .as-short { display: inline; }
+}
+@container as-bar (max-width: 420px) { #as-issues { display: none; } }
+@container as-bar (max-width: 300px) {
+  .as-model label, .as-model-note { display: none; }   /* the select carries aria-label="Model" */
+}
+@container as-bar (max-width: 250px) {
+  .as-model { margin-left: -8px; }
+  .as-ws-slot { margin-inline: -6px; }
+  #as-reset { margin-right: -8px; }
+}
+@container as-bar (max-width: 440px) {
+  .as-model:has(input:not([hidden])) :is(label, .as-model-note) { display: none; }
+}
+@container as-bar (max-width: 390px) {
+  .as-bar:has(.as-model input:not([hidden])) .as-model { margin-left: -8px; }
+  .as-bar:has(.as-model input:not([hidden])) .as-ws-slot { margin-inline: -6px; }
+  .as-bar:has(.as-model input:not([hidden])) #as-reset { margin-right: -8px; }
+}
+@container as-bar (max-width: 359px) {
+  .as-model:has(input:not([hidden])) :is(select, input) { min-width: 56px; }
+}
 .as .conversation { padding-top: 20px; }
 .as .composer { flex: none; }
 .as-empty { margin: 9vh auto 0; width: min(620px, 100% - 48px); display: flex; flex-direction: column; gap: 10px; text-align: center; }
@@ -1318,7 +1373,6 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 
 /* While the item panel is open the main panel is narrower: drop what won't fit. */
 .has-drawer .f-main .band-scene, .has-drawer .f-main .tab kbd, .has-drawer .f-main .f-actions kbd { display: none; }
-.has-drawer .f-main .tabs { flex-wrap: wrap; row-gap: 8px; }
 .has-drawer .f-main .session-meta { flex-wrap: wrap; row-gap: 4px; }
 /* Beside a wide drawer the "describe a task" box is too tight for one row: its buttons drop below the text. */
 .has-drawer .f-describe { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }

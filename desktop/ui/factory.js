@@ -1885,7 +1885,7 @@
     return `
       <section class="dr-section"><h5>Live</h5>
         ${state ? `<div class="live-state ${state.level}"><span class="dot ${state.level === "ok" ? "running" : "paused"}"></span><span>${esc(state.text)}${facts ? ` <em>${esc(facts)}</em>` : ""}</span></div>` : ""}
-        <div class="live">${steps.join("") || '<div class="muted">The sandbox is starting. The agent’s steps appear here within a minute.</div>'}</div>
+        <div class="dr-live">${steps.join("") || '<div class="muted">The sandbox is starting. The agent’s steps appear here within a minute.</div>'}</div>
       </section>`;
   }
 

@@ -458,7 +458,10 @@ def test_every_model_gets_an_output_limit_and_a_cut_off_response_does_not_fail_t
 
     from agent.coding_agent import FALLBACK_MAX_TOKENS, bedrock_model
 
-    assert bedrock_model("us.anthropic.claude-fable-5-2").get_config()["max_tokens"] == FALLBACK_MAX_TOKENS
+    # A model the installed library has never heard of gets the fallback; one it knows keeps its own, larger limit.
+    # (Which models it knows depends on the library's version: Claude Fable 5.2 is unknown to some, known to others.)
+    assert bedrock_model("us.anthropic.claude-not-released-yet").get_config()["max_tokens"] == FALLBACK_MAX_TOKENS
+    assert bedrock_model("us.anthropic.claude-fable-5-2").get_config()["max_tokens"] >= FALLBACK_MAX_TOKENS
     assert bedrock_model("us.anthropic.claude-sonnet-5").get_config()["max_tokens"] > FALLBACK_MAX_TOKENS   # a known model keeps its own
 
     class CutOff:

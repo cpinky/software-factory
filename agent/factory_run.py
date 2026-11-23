@@ -46,6 +46,7 @@ from . import baseline as baseline_cache
 from . import checks, context, review, steer, workspace
 from . import secrets as agent_secrets
 from .coding_agent import build_agent
+from .coding_agent import stream as model_stream
 from .events import client_events
 from .tools import factory as factory_tools
 from .tools.files import edit_file, list_dir, read_file, write_file
@@ -76,7 +77,9 @@ How you work:
 - Start from the code context you were given; use get_code_context, \
   read_file and list_dir to fill gaps before changing anything.
 - Change existing files with edit_file, one small replacement at a time. Use \
-  write_file only for new files, never to rewrite a large one, and do not \
+  write_file only for new files, never to rewrite a large one. Write a long \
+  new file in parts: create it with its first section, then add the rest \
+  with edit_file. Do not \
   paste long patches or whole files into a shell command: one response has a \
   size limit, and an oversized tool call is cut off and lost.
 - Make focused changes that match the existing code's style. Do exactly what \
@@ -298,7 +301,7 @@ class Run:
         self.transcript.append({"type": "prompt", "text": prompt, "at": time.time()})
         usage = self.turn_usage = {"input_tokens": 0, "output_tokens": 0}
         final: list[str] = []
-        stream = agent.stream_async(prompt)
+        stream = model_stream(agent, prompt)
         try:
             async for event in stream:
                 self.check_lock()

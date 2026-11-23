@@ -71,6 +71,7 @@ from factory import store
 
 from . import factory_run, preview, terminal, workspace
 from .coding_agent import build_agent
+from .coding_agent import stream as model_stream
 from .events import client_events as _client_events
 from .events import preview_event as _preview_event
 from .tools import github
@@ -273,7 +274,7 @@ async def _invoke(payload: dict):
     github.pr_requested = action == "open_pr"
     _agent_busy = True
     try:
-        async for event in agent.stream_async(prompt):
+        async for event in model_stream(agent, prompt):
             for client_event in _client_events(event, usage):
                 yield client_event
     except Exception as exc:  # noqa: BLE001 - report agent failures to the client instead of dropping the stream

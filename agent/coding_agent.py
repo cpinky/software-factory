@@ -1,3 +1,4 @@
+from botocore.config import Config
 from strands import Agent
 from strands.agent.conversation_manager import SlidingWindowConversationManager
 from strands.models import BedrockModel
@@ -83,12 +84,99 @@ def strip_thinking(messages: list) -> None:
 FALLBACK_MAX_TOKENS = 32_000
 
 
-def bedrock_model(model_id: str) -> BedrockModel:
-    """The Bedrock model for an agent, with an output limit set even for models the library has no data on."""
-    model = BedrockModel(model_id=model_id)
+# ---- knowing a working model from a dead connection ------------------------
+#
+# By default a newer Claude model sends nothing at all while it thinks, and a tool call's input arrives in
+# one piece once it is written. Measured on Claude Fable 5.2, asked for one 250-line file: 85 seconds
+# without a single byte. Any timeout short enough to notice a dead connection also kills a response like
+# that, which is how every attempt at "build this from an empty repo" died after exactly 120 seconds.
+#
+# So the model is asked to keep the stream moving: a running summary of its thinking, and tool input as
+# it is written. The same request then never went quiet for more than 6 seconds, and silence means what
+# it should: the connection is dead. Nothing else about the model's behaviour is asked to change.
+#
+# What is asked for, most to least. A model that refuses one is asked for the next (see `stream`):
+#   0  thinking summaries and tool input as written   Claude 4.6 and later
+#   1  tool input as written                           Claude 4.5, which doesn't think unless asked to
+#   2  nothing                                         anything else: it has to be waited for
+_TOOL_INPUT_AS_WRITTEN = {"anthropic_beta": ["fine-grained-tool-streaming-2025-05-14"]}
+LIVE_STREAM_FIELDS = [
+    {"thinking": {"type": "adaptive", "display": "summarized"}, **_TOOL_INPUT_AS_WRITTEN},
+    _TOOL_INPUT_AS_WRITTEN,
+    None,
+]
+MODEL_READ_TIMEOUT_SECONDS = 120       # with a live stream: how long silence is tolerated
+QUIET_READ_TIMEOUT_SECONDS = 900       # without one: a long response is silent, and has to be waited for
+
+
+def bedrock_model(model_id: str, level: int = 0) -> BedrockModel:
+    """The Bedrock model for an agent, with an output limit set even for models the library has no data on.
+    `level` indexes LIVE_STREAM_FIELDS: how much of a live stream this model is asked for."""
+    fields = LIVE_STREAM_FIELDS[level]
+    timeout = MODEL_READ_TIMEOUT_SECONDS if fields else QUIET_READ_TIMEOUT_SECONDS
+    model = BedrockModel(model_id=model_id, boto_client_config=Config(read_timeout=timeout, connect_timeout=10),
+                         **({"additional_request_fields": fields} if fields else {}))
     if not model.get_config().get("max_tokens"):
         model.update_config(max_tokens=FALLBACK_MAX_TOKENS)
     return model
+
+
+def _refused_live_stream(error: BaseException) -> bool:
+    """Whether a model call failed because the model doesn't take LIVE_STREAM_FIELDS (an older model,
+    or one that isn't Claude). Bedrock says so before producing anything, as a validation error."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        text = str(error)
+        if "ValidationException" in text or type(error).__name__ == "ValidationException":
+            if any(word in text for word in ("thinking", "anthropic_beta", "fine-grained", "display", "additionalModelRequestFields",
+                                             "Extra inputs", "extraneous key")):
+                return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def _ask_for_less(agent, error: BaseException, before: list) -> bool:
+    """After a failed call: if the model refused what it was asked to stream, put the conversation back as
+    it was and give the agent a model that is asked for less. False when that isn't what went wrong."""
+    model = getattr(agent, "model", None)
+    config = model.get_config() if hasattr(model, "get_config") else {}
+    asked = config.get("additional_request_fields")
+    if asked not in LIVE_STREAM_FIELDS[:-1] or not _refused_live_stream(error):
+        return False
+    level = LIVE_STREAM_FIELDS.index(asked) + 1
+    print(f"[agent] {config.get('model_id')} refused live-stream level {level - 1}; asking for level {level}")
+    agent.messages[:] = before
+    agent.model = bedrock_model(config["model_id"], level)
+    return True
+
+
+async def stream(agent, prompt: str):
+    """`agent.stream_async(prompt)`, asking the model for less of a live stream each time it refuses one.
+    A refusal comes before the model produces anything, so nothing is repeated to the caller."""
+    before = list(getattr(agent, "messages", None) or [])
+    while True:
+        events = agent.stream_async(prompt)
+        try:
+            async for event in events:
+                yield event
+            return
+        except Exception as error:  # noqa: BLE001 - anything else goes on to the caller
+            if not _ask_for_less(agent, error, before):
+                raise
+        finally:
+            await events.aclose()
+
+
+async def invoke(agent, prompt: str):
+    """`agent.invoke_async(prompt)`, with the same fallback as `stream`."""
+    before = list(getattr(agent, "messages", None) or [])
+    while True:
+        try:
+            return await agent.invoke_async(prompt)
+        except Exception as error:  # noqa: BLE001
+            if not _ask_for_less(agent, error, before):
+                raise
 
 
 def build_agent(model_id: str, tools: list | None = None, system_prompt: str | None = None, quiet: bool = False) -> Agent:

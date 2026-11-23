@@ -632,3 +632,65 @@ def test_a_baseline_is_not_remembered_from_a_broken_setup_or_past_its_time(count
     monkeypatch.setattr(store, "put_baseline", lambda *a: (_ for _ in ()).throw(RuntimeError("no table")))
     results, origin = baseline.results("demo", "9", "key-a", gate, root, 60)
     assert results[0].passed and not results[0].reused and origin is None
+
+
+def test_the_model_is_asked_to_keep_its_stream_alive_and_for_less_when_it_refuses():
+    """A newer Claude model sends nothing while it thinks or writes a tool call, so a 120 second read
+    timeout killed every long response. The stream is kept moving instead, and the timeout stays short."""
+    import asyncio
+
+    from agent import coding_agent
+
+    model = coding_agent.bedrock_model("us.anthropic.claude-fable-5-2")
+    assert model.get_config()["additional_request_fields"] == {
+        "thinking": {"type": "adaptive", "display": "summarized"}, "anthropic_beta": ["fine-grained-tool-streaming-2025-05-14"]}
+    assert model.client.meta.config.read_timeout == 120
+    # Asked for nothing, a long response is silent again: that connection has to be patient.
+    quiet = coding_agent.bedrock_model("some.other-model", 2)
+    assert "additional_request_fields" not in quiet.get_config() and quiet.client.meta.config.read_timeout == 900
+
+    class Picky:
+        """An agent whose model refuses some of what it is asked to stream, as Bedrock does: before producing anything."""
+
+        def __init__(self, refuses):
+            self.model, self.messages, self.refuses, self.asked = coding_agent.bedrock_model("anthropic.claude-old"), [{"role": "user"}], refuses, []
+
+        def _call(self, prompt):
+            fields = self.model.get_config().get("additional_request_fields")
+            self.asked.append(fields)
+            self.messages.append({"role": "user", "content": [{"text": prompt}]})      # as the library does before calling the model
+            if fields and any(key in fields for key in self.refuses):
+                raise RuntimeError("An error occurred (ValidationException) when calling the ConverseStream operation: "
+                                   "thinking.type: adaptive thinking is not supported on this model") from ValueError("inner")
+
+        async def stream_async(self, prompt):
+            self._call(prompt)
+            yield {"event": {"contentBlockDelta": {"delta": {"text": "ok"}}}}
+
+        async def invoke_async(self, prompt):
+            self._call(prompt)
+            return "ok"
+
+    async def collect(agent):
+        return [event async for event in coding_agent.stream(agent, "go")]
+
+    # Claude 4.5: no adaptive thinking, but tool input as it is written. One step down, and the conversation isn't doubled.
+    agent = Picky(refuses=("thinking",))
+    assert len(asyncio.run(collect(agent))) == 1
+    assert agent.asked == coding_agent.LIVE_STREAM_FIELDS[:2] and len(agent.messages) == 2
+    assert agent.model.client.meta.config.read_timeout == 120
+    # A model that takes neither is waited for instead.
+    agent = Picky(refuses=("thinking", "anthropic_beta"))
+    assert asyncio.run(coding_agent.invoke(agent, "go")) == "ok"
+    assert agent.asked == coding_agent.LIVE_STREAM_FIELDS and len(agent.messages) == 2
+    assert agent.model.client.meta.config.read_timeout == 900
+
+    # Any other failure is not a refusal: it goes to the caller, and nothing about the model changes.
+    class Broken(Picky):
+        def _call(self, prompt):
+            raise RuntimeError("An error occurred (ThrottlingException) when calling the ConverseStream operation: slow down")
+
+    agent = Broken(refuses=())
+    with pytest.raises(RuntimeError, match="ThrottlingException"):
+        asyncio.run(collect(agent))
+    assert agent.model.get_config()["additional_request_fields"] == coding_agent.LIVE_STREAM_FIELDS[0]

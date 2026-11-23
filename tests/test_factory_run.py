@@ -447,3 +447,185 @@ def test_trimming_the_conversation_also_drops_the_thinking_bound_to_it():
     assert [m["content"] for m in long.messages if m["role"] == "assistant"] == [[{"text": f"did {n}"}] for n in (2, 3, 4)]
 
     assert isinstance(build_agent("us.anthropic.claude-sonnet-5", quiet=True).conversation_manager, ThinkingSafeWindow)
+
+
+def test_every_model_gets_an_output_limit_and_a_cut_off_response_does_not_fail_the_run(monkeypatch):
+    """A model the agent library has no data on was sent without an output limit, so Bedrock
+    applied a small one and any long tool call ended the attempt with MaxTokensReachedException."""
+    import asyncio
+
+    from strands.types.exceptions import MaxTokensReachedException
+
+    from agent.coding_agent import FALLBACK_MAX_TOKENS, bedrock_model
+
+    assert bedrock_model("us.anthropic.claude-fable-5-2").get_config()["max_tokens"] == FALLBACK_MAX_TOKENS
+    assert bedrock_model("us.anthropic.claude-sonnet-5").get_config()["max_tokens"] > FALLBACK_MAX_TOKENS   # a known model keeps its own
+
+    class CutOff:
+        def __init__(self, cutoffs):
+            self.cutoffs, self.prompts = cutoffs, []
+
+        async def stream_async(self, prompt):
+            self.prompts.append(prompt)
+            if len(self.prompts) <= self.cutoffs:
+                raise MaxTokensReachedException("Model stopped generating due to maximum token limit.")
+            yield {"event": {"contentBlockDelta": {"delta": {"text": "done in smaller steps"}}}}
+
+    monkeypatch.setattr(factory_run.store, "add_event", lambda *a, **k: None)
+    run = factory_run.Run({"project": {"id": "demo", "model_id": "m"}, "item": {"item_id": "1"}, "lock": {"owner": "o", "fence": 1}})
+    agent = CutOff(cutoffs=2)
+    assert asyncio.run(run.ask(agent, "do the task")) == "done in smaller steps"
+    assert agent.prompts == ["do the task", factory_run.CUTOFF_PROMPT, factory_run.CUTOFF_PROMPT]
+    assert [e["kind"] for e in run.transcript if e.get("type") == "status"] == ["cutoff", "cutoff"]
+    with pytest.raises(MaxTokensReachedException):                 # but not forever
+        asyncio.run(run.ask(CutOff(cutoffs=99), "do the task"))
+
+
+def test_the_agent_edits_part_of_a_file_instead_of_rewriting_it(tmp_path, monkeypatch):
+    from agent.tools import files
+
+    monkeypatch.setattr(workspace, "WORKSPACE_ROOT", tmp_path)
+    (tmp_path / "app.js").write_text("const A = 1;\nconst B = 2;\nconst C = 2;\n")
+    assert files.edit_file("app.js", "const B = 2;", "const B = 20;").startswith("edited app.js")
+    assert (tmp_path / "app.js").read_text() == "const A = 1;\nconst B = 20;\nconst C = 2;\n"
+    assert "appears 2 times" in files.edit_file("app.js", " = 2", " = 3")           # ambiguous: nothing changes
+    assert "was not found" in files.edit_file("app.js", "const D", "x")
+    assert "does not exist" in files.edit_file("new.js", "a", "b")
+    assert (tmp_path / "app.js").read_text() == "const A = 1;\nconst B = 20;\nconst C = 2;\n"
+    with pytest.raises(ValueError, match="escapes"):
+        files.edit_file("../outside.txt", "a", "b")
+
+
+# ---- the baseline is reused between runs on the same code (agent/baseline.py) ----
+
+@pytest.fixture
+def counted(sandbox, tmp_path, monkeypatch):
+    """The sandbox, in a deployment that can share check results, counting every check that really runs.
+    `counted.run(item, change)` works an item in a fresh workspace, as a new sandbox would, and returns
+    (the item, the checks that ran before the agent started)."""
+    from agent import checks
+
+    monkeypatch.setenv("FACTORY_IMAGE_ID", "build-1")
+    ran, real = [], checks.run
+    monkeypatch.setattr(checks, "run", lambda command, cwd, timeout, name="": ran.append(name) or real(command, cwd, timeout, name))
+
+    def run(item_id, text):
+        work = tmp_path / f"workspace-{item_id}"
+        monkeypatch.setattr(workspace, "WORKSPACE_ROOT", work)
+        monkeypatch.setattr(factory_run, "repo_ready", False)
+        if item_id not in sandbox.tracker.issues:
+            sandbox.tracker.add(int(item_id), f"change {item_id}", "Another change.")
+        del ran[:]
+        before = []
+
+        def change():
+            before.extend(ran)
+            (work / "calc.py").write_text(text)
+            _git(work, "commit", "-qam", f"change {item_id}")
+
+        return sandbox.start([change, lambda: "Description."], item_id=item_id), before
+
+    sandbox.run, sandbox.ran = run, ran
+    return sandbox
+
+
+def _baseline(item_id):
+    return next(e for e in store.list_events("demo", item_id) if e["kind"] == "baseline")
+
+
+def test_a_run_on_code_an_earlier_run_verified_does_not_run_the_checks_again_first(counted):
+    first, before = counted.run("1", RIGHT)
+    assert before == ["compile", "test"] and "reused" not in _baseline("1")["message"]     # nothing known yet: both ran
+    assert first["status"] == store.IN_REVIEW
+
+    # The pull request is squash-merged while up to date: main now holds the very files that were verified.
+    _git(counted.remote, "update-ref", "refs/heads/main", f"refs/heads/{first['branch']}")
+    second, before = counted.run("2", RIGHT + "# more\n")
+    assert before == []                                                                    # the agent started straight away
+    event = _baseline("2")
+    assert event["message"] == "2 checks (.cloudagent/factory.json); already failing: none; all reused from item 1's verified work on the same code"
+    assert event["data"]["reused"]["checks"] == ["compile", "test"] and all(c["reused"] and c["passed"] for c in event["data"]["checks"])
+    # The work itself is still checked for real, and the pull request says so as before.
+    assert counted.ran == ["compile", "test"] and second["status"] == store.IN_REVIEW
+    assert "| passed |" in counted.opened[-1]["body"]
+
+
+def test_two_runs_from_the_same_commit_share_one_baseline_and_other_code_does_not(counted):
+    _, before = counted.run("1", RIGHT)
+    assert before == ["compile", "test"]
+    _, before = counted.run("2", RIGHT + "# other\n")          # main hasn't moved: the first run's own baseline serves
+    assert before == [] and "all reused from item 1's run on the same code" in _baseline("2")["message"]
+
+    seed = counted.work.parent / "seed"
+    (seed / "notes.txt").write_text("main moved on\n")
+    for args in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "notes"], ["push", "-q", str(counted.remote), "main"]):
+        _git(seed, *args)
+    _, before = counted.run("3", RIGHT + "# third\n")
+    assert before == ["compile", "test"] and "reused" not in _baseline("3")["message"]
+
+
+def test_a_remembered_failure_is_run_again_instead_of_being_trusted(counted):
+    seed = counted.work.parent / "seed"
+    (seed / "test_calc.py").write_text("raise SystemExit('main is broken')\n")
+    (seed / "notes.txt").write_text("notes\n")
+    for args in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "break the test"], ["push", "-q", str(counted.remote), "main"]):
+        _git(seed, *args)
+
+    first, before = counted.run("1", RIGHT)
+    assert before == ["compile", "test"] and "already failing: test" in _baseline("1")["message"]
+    assert first["status"] == store.IN_REVIEW                   # the broken test wasn't held against it
+
+    second, before = counted.run("2", RIGHT + "# other\n")
+    assert before == ["test"]                                    # the pass is reused; the failure is confirmed, not assumed
+    event = _baseline("2")
+    assert "already failing: test; compile reused from item 1's run on the same code" in event["message"]
+    assert [c["reused"] for c in event["data"]["checks"]] == [True, False] and second["status"] == store.IN_REVIEW
+
+
+def test_the_baseline_key_covers_everything_a_result_depends_on(counted, tmp_path, monkeypatch):
+    from agent import baseline, checks
+
+    counted.run("1", RIGHT)
+    root, gate = workspace.WORKSPACE_ROOT, [checks.Check("test", "pytest -q")]
+    key = baseline.key(root, ["pip install -e ."], gate, 900)
+    assert key == baseline.key(root, ["pip install -e ."], gate, 900)
+    others = [baseline.key(root, ["pip install -e .[dev]"], gate, 900), baseline.key(root, ["pip install -e ."], gate, 60),
+              baseline.key(root, ["pip install -e ."], [checks.Check("test", "pytest -q -x")], 900)]
+    related = workspace.related_root() / "api"
+    related.mkdir(parents=True)
+    _git(related, "init", "-q", "-b", "main")
+    _git(related, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+    others.append(baseline.key(root, ["pip install -e ."], gate, 900))            # a related repository's code changed
+    monkeypatch.setenv("FACTORY_IMAGE_ID", "build-2")
+    others.append(baseline.key(root, ["pip install -e ."], gate, 900))            # a new deployment of the sandbox
+    assert len({key, *others}) == 6
+    # Uncommitted edits don't change the key: it describes what is committed, which is why results are
+    # only remembered from a clean checkout.
+    (root / "calc.py").write_text(WRONG)
+    assert baseline.key(root, ["pip install -e ."], gate, 900) == others[-1]
+    monkeypatch.delenv("FACTORY_IMAGE_ID")
+    assert baseline.key(root, ["pip install -e ."], gate, 900) is None             # an older deployment: nothing is shared
+
+
+def test_a_baseline_is_not_remembered_from_a_broken_setup_or_past_its_time(counted, monkeypatch):
+    from agent import baseline, checks
+
+    counted.run("1", RIGHT)
+    root, gate = workspace.WORKSPACE_ROOT, [checks.Check("compile", f"{sys.executable} -m py_compile calc.py")]
+    results, origin = baseline.results("demo", "8", "key-a", gate, root, 60, remember_run=False)
+    assert results[0].passed and origin is None and store.get_baseline("demo", "key-a") is None
+
+    results, origin = baseline.results("demo", "8", "key-a", gate, root, 60)
+    assert origin is None and store.get_baseline("demo", "key-a")["item_id"] == "8"
+    del counted.ran[:]
+    results, origin = baseline.results("demo", "9", "key-a", gate, root, 60)
+    assert counted.ran == [] and results[0].reused and origin["item_id"] == "8" and origin["source"] == "baseline"
+
+    store.table().update_item(Key={"pk": "BASELINE#demo", "sk": "key-a"}, UpdateExpression="SET #t = :t",
+                              ExpressionAttributeNames={"#t": "ttl"}, ExpressionAttributeValues={":t": 1})
+    assert store.get_baseline("demo", "key-a") is None
+    # The table being unreachable costs the saving, never the run.
+    monkeypatch.setattr(store, "get_baseline", lambda *a: (_ for _ in ()).throw(RuntimeError("no table")))
+    monkeypatch.setattr(store, "put_baseline", lambda *a: (_ for _ in ()).throw(RuntimeError("no table")))
+    results, origin = baseline.results("demo", "9", "key-a", gate, root, 60)
+    assert results[0].passed and not results[0].reused and origin is None

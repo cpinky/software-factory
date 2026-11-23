@@ -14,6 +14,8 @@ import calendar
 import json
 import os
 import re
+import shlex
+import sys
 import threading
 import time
 from decimal import Decimal
@@ -32,6 +34,8 @@ STACK_CACHE_SECONDS = 300
 MAX_ARTIFACT_BYTES = 600_000
 ACTIVITY_ITEMS = 12        # items whose history feeds a project's Activity tab
 DONE_ON_BOARD = 5          # finished items kept on the board, newest first; "See all" lists the rest
+CONFLICT_RECHECK_SECONDS = 20   # how often GitHub is asked whether a pull request flagged as conflicting still is
+CLOSED_LAG_SECONDS = 30    # how long a tracker's issue list may still show an issue this app just closed
 BACKLOG_CACHE_SECONDS = 20 # the board polls every few seconds; the tracker's API shouldn't be
 BACKLOG_ALL_CACHE_SECONDS = 120   # the whole backlog ("See all") can take many requests to the tracker: reread it less often
 
@@ -89,6 +93,10 @@ class FactoryApi:
     _factory_lock = threading.RLock()
     _factory_stack: tuple[float, str, dict] | None = None   # (expires, cache key, outputs)
     _factory_backlogs: dict[str, dict[bool, tuple[float, dict]]] = {}   # project id -> {the whole backlog?: (expires, backlog)}
+    _factory_conflict_checks: dict[tuple[str, str], float] = {}   # (project id, item id) -> when GitHub may be asked again
+    # Issues closed from here moments ago: (project id, issue id) -> until when the tracker's list isn't trusted about them.
+    # A tracker's list of open issues lags its own writes by a few seconds, so a just-closed issue is still in it.
+    _factory_closed: dict[tuple[str, str], float] = {}
 
     # ---- connection --------------------------------------------------------
 
@@ -184,6 +192,24 @@ class FactoryApi:
         return needs
 
     @staticmethod
+    def _refresh_conflicts(project: dict, items: list[dict]) -> list[dict]:
+        """Items flagged as conflicting are checked against GitHub as they are shown, a few times a minute at most,
+        so "merge conflict" doesn't stay on a pull request that an agent has already brought up to date."""
+        now, changed = time.time(), False
+        for item in items:
+            if not (item.get("conflicted") and item.get("pr_number") and item["status"] == store.IN_REVIEW):
+                continue
+            key = (project["id"], item["item_id"])
+            if FactoryApi._factory_conflict_checks.get(key, 0) > now:
+                continue
+            FactoryApi._factory_conflict_checks[key] = now + CONFLICT_RECHECK_SECONDS
+            try:
+                changed = sync.recheck_conflict(project, item) or changed
+            except Exception:  # noqa: BLE001 - GitHub not answering leaves the flag as the last sync set it
+                pass
+        return store.list_items(project["id"]) if changed else items
+
+    @staticmethod
     def _item_view(item: dict, by_id: dict | None = None, full: bool = False) -> dict:
         view = {key: item.get(key) for key in (
             "item_id", "title", "kind", "status", "phase", "attempts", "url", "pr_url", "pr_number", "branch", "deps",
@@ -220,7 +246,7 @@ class FactoryApi:
                 paused = bool(store.get_settings().get("paused"))
                 projects, working, needs = [], [], []
                 for project in store.list_projects():
-                    items = store.list_items(project["id"])
+                    items = self._refresh_conflicts(project, store.list_items(project["id"]))   # Home and the notifications read these
                     # Projects connected before created_at was recorded are placed by their first item.
                     created = project.get("created_at") or min((i["created_at"] for i in items if i.get("created_at")),
                                                                default=project.get("updated_at") or "")
@@ -242,7 +268,7 @@ class FactoryApi:
     def factory_board(self, project_id: str) -> dict:
         self._factory()
         project = self._factory_project(project_id)
-        items = store.list_items(project_id)
+        items = self._refresh_conflicts(project, store.list_items(project_id))
         by_id = {i["item_id"]: i for i in items}
         views = [self._item_view(i, by_id) for i in items]
         view = self._project_view(project, items)
@@ -280,10 +306,10 @@ class FactoryApi:
     def factory_item(self, project_id: str, item_id: str) -> dict:
         """One item with its history and the artifacts its runs left behind."""
         self._factory()
-        item = store.get_item(project_id, item_id)
-        if not item:
+        if not store.get_item(project_id, item_id):
             raise KeyError(f"There's no item '{item_id}' in '{project_id}'.")
-        by_id = {i["item_id"]: i for i in store.list_items(project_id)}
+        by_id = {i["item_id"]: i for i in self._refresh_conflicts(self._factory_project(project_id), store.list_items(project_id))}
+        item = by_id.get(str(item_id)) or store.get_item(project_id, item_id)
         view = self._item_view(item, by_id, full=True)
         view["deps_detail"] = [{"item_id": d, "title": by_id.get(d, {}).get("title"), "status": by_id.get(d, {}).get("status")}
                                for d in view["deps"]]
@@ -333,6 +359,56 @@ class FactoryApi:
                 pass
         return {"name": key.rsplit("/", 1)[-1], "text": text, "truncated": truncated, "size": total}
 
+    def factory_checks(self, project_id: str, item_id: str) -> dict:
+        """The factory's own checks from the item's last run: what each one ran, how it ended and what it printed,
+        and the same for the run before the agent changed anything when that is why a failure wasn't held against it."""
+        self._factory()
+        events = store.list_events(project_id, item_id)
+        ran = next((e for e in reversed(events) if e.get("kind") == "checks" and (e.get("data") or {}).get("checks")), None)
+        if not ran:
+            return {"checks": [], "at": None, "message": ""}
+        # By time, not position: events from the same second aren't stored in the order they happened.
+        before = next((e for e in reversed(events) if e.get("kind") == "baseline" and (e.get("data") or {}).get("checks")
+                       and str(e.get("at") or "") <= str(ran.get("at") or "")), None)
+        before_rows = {c.get("name"): c for c in (before or {}).get("data", {}).get("checks", [])}
+
+        def failed(check: dict) -> bool:
+            return not check.get("passed") and check.get("exit_code") != 127
+
+        # The output is in the newest attempt's artifacts; the history only has the summary.
+        newest: dict[str, str] = {}
+        attempts = [a for a in self._artifacts(project_id, item_id) if a["name"] in ("checks.json", "checks-before.json")]
+        for name in ("checks.json", "checks-before.json"):
+            mine = sorted((a for a in attempts if a["name"] == name), key=lambda a: int(a["attempt"]) if a["attempt"].isdigit() else -1)
+            if mine:
+                newest[name] = mine[-1]["key"]
+
+        def output(name: str) -> dict:
+            if name not in newest:
+                return {}
+            try:
+                body = boto3.client("s3", region_name=config.REGION).get_object(Bucket=config.BUCKET_NAME, Key=newest[name])["Body"].read()
+                return {c.get("name"): c for c in json.loads(body)}
+            except (ClientError, BotoCoreError, ValueError):
+                return {}
+
+        after_out, before_out = output("checks.json"), output("checks-before.json")
+        rows = []
+        for check in ran["data"]["checks"]:
+            name = check.get("name")
+            was = before_rows.get(name)
+            excused = check.get("already_failing") if "already_failing" in check else bool(failed(check) and was and failed(was))
+            state = ("passed" if check.get("passed") else "not_installed" if check.get("exit_code") == 127
+                     else "already_failing" if excused else "timed_out" if check.get("timed_out") else "failed")
+            row = {"name": name, "command": check.get("command", ""), "state": state, "exit_code": check.get("exit_code"),
+                   "seconds": float(check.get("seconds") or 0), "has_output": name in after_out,
+                   "stdout": (after_out.get(name) or {}).get("stdout", ""), "stderr": (after_out.get(name) or {}).get("stderr", ""), "before": None}
+            if excused and was:
+                row["before"] = {"exit_code": was.get("exit_code"), "seconds": float(was.get("seconds") or 0), "has_output": name in before_out,
+                                 "stdout": (before_out.get(name) or {}).get("stdout", ""), "stderr": (before_out.get(name) or {}).get("stderr", "")}
+            rows.append(store._plain(row))
+        return {"checks": rows, "at": _ts(ran.get("at")), "message": ran.get("message", "")}
+
     def factory_screenshot(self, project_id: str, item_id: str, key: str) -> dict:
         """One screenshot the agent took of the running app, as a data URL."""
         self._factory()
@@ -358,7 +434,8 @@ class FactoryApi:
             live = json.loads(body)
         except (ClientError, BotoCoreError, ValueError):   # nothing saved yet: the sandbox is still starting
             return {"steps": [], "at": None}
-        return {"steps": live.get("steps") or [], "at": live.get("at"), "tokens": live.get("tokens") or 0}
+        return {"steps": live.get("steps") or [], "at": live.get("at"), "tokens": live.get("tokens") or 0,
+                "active_at": live.get("active_at"), "budget": live.get("budget") or 0, "calls": live.get("calls") or 0}
 
     # ---- reviewing and merging ----------------------------------------------
 
@@ -800,6 +877,9 @@ class FactoryApi:
         in_play = {i["item_id"] for i in store.list_items(project_id)
                    if i["status"] not in (store.CANCELLED, store.DONE)
                    or (i["status"] == store.DONE and i.get("merged") and not i.get("issue_closed"))}
+        now = time.time()
+        FactoryApi._factory_closed = {key: until for key, until in FactoryApi._factory_closed.items() if until > now}
+        in_play |= {issue for pid, issue in FactoryApi._factory_closed if pid == project_id}
         prd_label = project_setting(project, "prd_label")
         backlog = {"supported": True, "issues": [
             {"id": i.id, "title": i.title, "url": i.url, "labels": i.labels, "prd": prd_label in i.labels,
@@ -909,12 +989,28 @@ class FactoryApi:
             raise RuntimeError("Only failed or cancelled items can be retried.")
 
     @_locked
-    def factory_cancel(self, project_id: str, item_id: str) -> None:
+    def factory_cancel(self, project_id: str, item_id: str) -> dict:
+        """Stop an item: take it out of the queue, or away from the agent working on it.
+        The issue stays open and goes back to the backlog; nothing unpublished is pushed."""
         self._factory()
         project = self._factory_project(project_id)
-        if not sync.cancel(project, item_id, "cancelled from the desktop app"):
-            raise RuntimeError("An agent is working on that item right now. Pause the project, then cancel once it stops.")
+        stopped = sync.stop(project, item_id, "stopped from the desktop app")
+        if not stopped:
+            raise RuntimeError("That item is already finished, so there is nothing to stop.")
         FactoryApi._factory_backlogs.pop(project_id, None)    # it is a backlog issue again
+        sandbox = False
+        if stopped["session_id"]:
+            # The agent would notice within a minute that the item is no longer its own; shutting
+            # its sandbox down ends the model calls now. Not fatal if this can't be done.
+            arn = (self._config().get("arn") if hasattr(self, "_config") else "") or os.environ.get("AGENT_RUNTIME_ARN", "")
+            try:
+                if arn:
+                    boto3.client("bedrock-agentcore", region_name=self._factory_config()[0]).stop_runtime_session(
+                        agentRuntimeArn=arn, runtimeSessionId=stopped["session_id"], qualifier="DEFAULT")
+                    sandbox = True
+            except (ClientError, BotoCoreError):
+                pass
+        return {"was": stopped["was"], "sandbox_stopped": sandbox}
 
     @_locked
     def factory_open_pr(self, project_id: str, item_id: str) -> dict:
@@ -945,6 +1041,7 @@ class FactoryApi:
         elif item and item["status"] == store.CANCELLED:
             store.add_event(project_id, issue_id, "cancelled", "issue closed from the desktop app")
         tracker.close_issue(issue_id)
+        FactoryApi._factory_closed[(project_id, str(issue_id))] = time.time() + CLOSED_LAG_SECONDS
         FactoryApi._factory_backlogs.pop(project_id, None)
         result = {"closed": True, "pr_closed": False, "pr_error": ""}
         if close_pr and item and item.get("pr_number"):
@@ -982,6 +1079,10 @@ class FactoryApi:
         if only is not None and not only:
             raise ValueError("Choose at least one sub-task to release.")
         return sync.approve_plan(project, item, only)
+
+    def factory_mcp_command(self) -> dict:
+        """The command that connects Claude Code to this factory (desktop/mcp_server.py)."""
+        return {"command": f"claude mcp add --scope user software-factory -- {shlex.quote(sys.executable)} -m desktop.mcp_server"}
 
     def factory_default_model(self) -> dict:
         """The model agents use unless their project names one. `live` says whether this

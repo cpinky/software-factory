@@ -104,3 +104,10 @@ def project(table):
     p = {"id": "demo", "repo_url": "https://github.com/acme/demo", "tracker": {"type": "github"}, "max_agents": 2}
     store.put_project(p)
     return store.get_project("demo")
+
+
+@pytest.fixture(autouse=True)
+def fresh_desktop_caches():
+    """What the desktop app remembers between calls (the backlog, issues it just closed) is kept on the class."""
+    from desktop.factory_api import FactoryApi
+    FactoryApi._factory_backlogs, FactoryApi._factory_closed, FactoryApi._factory_conflict_checks = {}, {}, {}

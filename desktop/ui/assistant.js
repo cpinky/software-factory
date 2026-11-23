@@ -4,7 +4,7 @@
 (() => {
   "use strict";
 
-  const { $, esc, api, call, toast, errMsg, ICONS, autosize } = window.CA;
+  const { $, $$, esc, api, call, toast, errMsg, ICONS, autosize, openModal, closeModals } = window.CA;
 
   const TOOL = {
     factory_items: { label: "Read the board", icon: "tool" },
@@ -17,6 +17,8 @@
     process_output: { label: "Checked output of", icon: "terminal" },
     stop_process: { label: "Stopped", icon: "terminal" },
     open_url: { label: "Opened", icon: "globe" },
+    check_page: { label: "Checked the page", icon: "globe" },
+    project_settings: { label: "Read the project's settings", icon: "tool" },
     create_issue: { label: "Filed issue", icon: "pr" },
     tell_agent: { label: "Sent to the agent", icon: "pr" },
     request_changes: { label: "Sent back to the agent", icon: "pr" },   // older conversations
@@ -174,7 +176,7 @@
       <div class="tool${A.open.has(e.id) ? " open" : ""}" data-tool="${e.id}">
         <button class="tool-head" type="button">
           <span class="tool-icon">${ICONS[def.icon] || ICONS.tool}</span>
-          <span class="tool-name">${esc(e.state === "running" && e.name === "run_command" ? "Running" : def.label)}</span>
+          <span class="tool-name">${esc(e.state === "running" && e.name === "run_command" ? "Running" : e.state === "running" && e.name === "check_page" ? "Checking the page" : def.label)}</span>
           <span class="tool-summary">${esc(e.summary || "")}</span>
           ${state}${ICONS.chev}
         </button>
@@ -197,6 +199,7 @@
         ${ask.note ? `<span class="muted">${esc(ask.note)}</span>` : ""}
         <div class="f-row-actions">
           <button class="btn btn-primary btn-sm" data-approve="once" data-id="${e.id}" ${off}>${esc(ask.ok || "Allow")}</button>
+          ${ask.alt ? `<button class="btn btn-secondary btn-sm" data-approve="alt" data-id="${e.id}" ${off}>${esc(ask.alt)}</button>` : ""}
           ${ask.always ? `<button class="btn btn-secondary btn-sm" data-approve="always" data-id="${e.id}" ${off}>Run everything in this chat</button>` : ""}
           <button class="btn btn-ghost btn-sm" data-approve="deny" data-id="${e.id}" ${off}>${esc(ask.no || "Don't")}</button>
         </div>
@@ -313,6 +316,7 @@
             <span class="as-model-note" id="as-model-note" hidden>Couldn't load the model list</span>
           </div>`}
           <span class="spacer as-ws-slot">${ws}</span>
+          <button class="btn btn-secondary btn-sm" id="as-issues" title="Turn into issues: draft issues from what you've discussed here. You check them before any is filed." aria-label="Turn into issues"><span class="as-long">Turn into issues</span><span class="as-short">Issues</span></button>
           <button class="btn btn-ghost btn-sm" id="as-reset">New chat</button>
         </div>
         <div class="conversation" id="as-convo"><div class="loading"><span class="spinner"></span>Loading…</div></div>
@@ -367,6 +371,7 @@
     renderModel();
     $("#as-ws").onclick = () => call("assistant_reveal", A.project).catch(() => {});
     $("#as-reset").onclick = reset;
+    $("#as-issues").onclick = draftIssues;
     $("#as-convo").addEventListener("click", (e) => {
       const approve = e.target.closest("[data-approve]");
       if (approve) {
@@ -440,6 +445,86 @@
     schedule();
   }
 
+  // ---------------------------------------------------------------- conversation -> issues
+  /** Draft the issues this conversation adds up to and show them for checking. Nothing is filed yet. */
+  async function draftIssues() {
+    if (A.running) return void toast("Wait for the assistant to finish answering first.", "error");
+    if (!A.events.some((e) => e.type === "user")) return void toast("Talk through what you want first, then turn it into issues.", "error");
+    const key = chatKey();
+    const [list, lede, submit] = [$("#as-issues-list"), $("#as-issues-lede"), $("#as-issues-submit")];
+    lede.textContent = "";
+    list.innerHTML = '<div class="loading" style="justify-content:flex-start"><span class="spinner"></span>Reading the conversation…</div>';
+    submit.disabled = true;
+    submit.textContent = "Hand to agents";
+    $("#as-issues-queue-row").hidden = true;
+    openModal("#as-issues-modal");
+    let drafted;
+    try { drafted = await api().assistant_draft_issues(A.project, A.item); } catch (e) {
+      list.innerHTML = `<div class="dr-note bad">${esc(errMsg(e))}</div>`;
+      return;
+    }
+    if (key !== chatKey()) return;
+    if (!drafted.issues.length) {
+      list.innerHTML = '<p class="muted">Nothing in this conversation reads as work to hand off yet. Say what you want changed, then try again.</p>';
+      return;
+    }
+    $("#as-issues-queue-row").hidden = false;
+    lede.textContent = `Drafted by ${drafted.model_id}. Untick any you don't want and edit the rest; the agents see only what's written here, not the conversation.`;
+    list.innerHTML = drafted.issues.map((d, n) => `
+      <div class="as-draft" data-draft="${n}">
+        <div class="as-draft-head">
+          <input type="checkbox" checked aria-label="File this issue">
+          <input class="as-draft-title" value="${esc(d.title)}" spellcheck="false" aria-label="Title">
+          <select aria-label="Kind" title="Task: one agent, one pull request. PRD: planned into sub-tasks first.">
+            <option value="task" ${d.kind === "prd" ? "" : "selected"}>Task</option><option value="prd" ${d.kind === "prd" ? "selected" : ""}>PRD</option>
+          </select>
+        </div>
+        <textarea rows="6" aria-label="Description">${esc(d.body)}</textarea>
+      </div>`).join("");
+    $("#as-issues-queue").checked = true;
+    const count = () => {
+      const n = $$("#as-issues-list .as-draft-head input[type=checkbox]:checked").length;
+      const queue = $("#as-issues-queue").checked;
+      submit.disabled = !n;
+      submit.textContent = !n ? (queue ? "Hand to agents" : "File to backlog")
+        : queue ? `Hand ${n} issue${n === 1 ? "" : "s"} to agents` : `File ${n} issue${n === 1 ? "" : "s"} to backlog`;
+      $("#as-issues-queue-text").textContent = queue ? "Agents start on them right away."
+        : "They are only created. Hand each over from the board's Backlog column when you want it done.";
+    };
+    list.onchange = $("#as-issues-queue").onchange = count;
+    count();
+  }
+
+  async function fileIssues(e) {
+    e.preventDefault();
+    const submit = $("#as-issues-submit");
+    const issues = $$("#as-issues-list .as-draft").filter((d) => $("input[type=checkbox]", d).checked).map((d) => ({
+      title: $(".as-draft-title", d).value, body: $("textarea", d).value, kind: $("select", d).value }));
+    if (!issues.length || submit.disabled) return;
+    submit.disabled = true;
+    submit.innerHTML = '<span class="spinner"></span>Filing…';
+    let result;
+    const queue = $("#as-issues-queue").checked;
+    try { result = await call("assistant_file_issues", A.project, issues, A.item, queue); } catch { submit.disabled = false; submit.textContent = "Try again"; return; }
+    const n = result.filed.length;
+    if (result.failed.length) {
+      // Keep the ones that didn't go through on screen, with the reason.
+      const failed = new Map(result.failed.map((f) => [f.title.trim(), f.error]));
+      for (const d of $$("#as-issues-list .as-draft")) {
+        const why = failed.get($(".as-draft-title", d).value.trim().replace(/\s+/g, " "));
+        if (why && $("input[type=checkbox]", d).checked) d.insertAdjacentHTML("beforeend", `<div class="dr-note bad">${esc(why)}</div>`); else d.remove();
+      }
+      submit.disabled = false;
+      submit.textContent = "Try the rest again";
+      toast(n ? `Filed ${n}; ${result.failed.length} couldn't be filed` : "None could be filed", "error");
+    } else {
+      closeModals();
+      toast(queue ? `Handed ${n} issue${n === 1 ? "" : "s"} to the agents` : `Filed ${n} issue${n === 1 ? "" : "s"} to the backlog`, "success");
+    }
+    poll();
+    window.Factory?.refresh?.();
+  }
+
   async function reset() {
     if (!A.events.length) return;
     if (!(await window.CA.confirmDialog({ title: "Start a new chat?", body: "This clears the conversation and stops anything the assistant left running. The local checkout stays.", ok: "New chat" }))) return;
@@ -509,6 +594,9 @@
     const input = $("#as-input");
     if (input && A.shown && chatKey(project, item) === chatKey()) { input.value = text; autosize(input); input.focus(); }
   }
+
+  document.addEventListener("DOMContentLoaded", () => $("#as-issues-form")?.addEventListener("submit", fileIssues));
+  if (document.readyState !== "loading") $("#as-issues-form")?.addEventListener("submit", fileIssues);
 
   window.Assistant = { show, hide, prefill };
 })();

@@ -160,7 +160,7 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   all projects: diffs to approve, pull requests to review and merge, plans to
   approve, failures, and conflicts the agents couldn't resolve. The badge is
   the count. While the app is open, something new landing there also raises a
-  macOS notification (set `"ui": {"notifications": "off"}` in
+  macOS notification from the app itself: clicking it brings the window forward and opens that item (set `"ui": {"notifications": "off"}` in
   `~/.cloudagent/config.json` to turn that off).
 - **Review and merge** on an item in review opens the review screen: the diff
   as GitHub has it now, the factory's check results, the reviewer agent's
@@ -173,9 +173,14 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   request** merges it (squash by default) and marks the item done. On a
   project that asks before opening pull requests the same screen has **Open
   pull request** instead.
-- **While an agent is working**, the item shows a **Live** section: its recent
-  steps (files read and written, commands, what it said), refreshed every few
-  seconds. **Send a note to the agent** reaches it between two tool calls, so
+- **While an agent is working**, the item shows a **Live** section near the
+  top, newest first like the History below it: its recent
+  steps (files read and written, commands, what it said), each with how long
+  ago it happened, refreshed every few seconds. A line above them says whether
+  the agent is working, writing its next step, or has gone quiet, with the
+  number of steps and the tokens used against the budget, and warns when the
+  sandbox has stopped reporting (90 seconds) or the agent has produced nothing
+  for four minutes. **Send a note to the agent** reaches it between two tool calls, so
   it can change course without starting over; the note and its delivery are in
   the item's history. A note on a queued item is read when the agent starts.
 - **Request changes**, **Retry**, **Retry with instructions**, **Try it
@@ -192,6 +197,12 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   sub-task's size and what it waits for. Untick sub-tasks to release only
   part of the plan; a task brings the tasks it depends on with it, and the
   rest stay proposed until you release them.
+- **Stop agent**, on an item an agent is working on, takes the item away from
+  the agent and shuts its sandbox down. Nothing it hadn't already published is
+  pushed, and an open pull request is left as it is. **Remove from queue**
+  does the same for an item no agent has started. Either way the issue stays
+  open and returns to the backlog; **Retry** starts it again from the
+  beginning.
 - **Move to backlog** (beside the item's tabs) takes an item back from the
   agents without closing anything: the issue stays open, its trigger label is
   removed, and it returns to the Backlog column, where **Hand to agents**
@@ -377,14 +388,22 @@ works out what should change and hands it over, after you confirm:
   updates the pull request (the same thing **Request changes** does);
 - for an item an agent is working on, or one that is queued, it reaches that
   agent as a note;
-- for anything else it files a new issue.
+- for anything else it files a new issue. The confirmation offers **File and
+  hand to agents**, which starts work on it right away, or **File to backlog
+  only**, which just creates it for you to hand over later from the board.
 
 For looking and trying things out it has tools that run on your Mac:
 
 - it reads the project's board, so "the Tetris pull request" resolves to a branch and PR number;
 - it clones the repo into `~/.cloudagent/workspaces/<project>` with the project's GitHub token (used for the clone and fetch only, never written into the checkout) and switches to a branch or a pull request;
 - it lists, reads and searches the checked-out code;
-- it runs shell commands in the checkout, including long-running ones such as a dev server, and opens `localhost` URLs in your browser.
+- it runs shell commands in the checkout, including long-running ones such as a dev server, and opens `localhost` URLs in your browser;
+- it checks a page served from your Mac in a hidden browser: it loads a `localhost` URL in the Chrome, Edge, Chromium or Brave you already have, runs a script it wrote (click this, type that, read the page) and gets back what the script returned, the console, uncaught errors, failed requests and every navigation. That is how it reproduces a bug that only exists in a running page, such as a button whose click never reaches the code behind it. It asks first and shows you the script; only `localhost` pages can be loaded;
+- it reads the project's settings as the factory has them stored, with the time they were last saved, without asking. "Did my change save?" is answered from the table, not from the code.
+
+When you report a bug it is told to ask what you saw, check what is stored,
+and reproduce the problem where you saw it (in the page, for a page) before it
+reads much code or files anything.
 
 A message can carry screenshots, so you can ask about what you see ("what is
 wrong with this column?"): paste one into the message box, drop it there, or
@@ -400,7 +419,7 @@ test" need no further explanation. While an agent is working on the item, the
 chat shows what it is doing. Sending work to an agent and filing issues each
 ask first, every time.
 
-Every command waits for you: **Run**, **Run everything in this chat**, or
+Every command and every page check waits for you: **Run**, **Run everything in this chat**, or
 **Don't run**. The file tools only read, and cannot leave the checkout. "Try it locally" on an
 item with a pull request opens the chat with that request filled in. **New
 chat** clears the conversation and stops anything left running; processes are
@@ -410,6 +429,32 @@ also stopped when the app quits. Conversations are kept in
 screenshots in a `.images` folder beside it. All of a project's
 chats share one checkout, so let one finish before starting another that
 switches branches.
+
+**Turn into issues**, at the top of the chat, reads the conversation and drafts
+the issues it adds up to: one per change that can ship as its own pull request,
+leaving out ideas you rejected and work already on the board. Nothing is filed
+until you have checked them: untick the ones you don't want, edit the rest, and
+either hand them to the agents together or, with **Hand to agents now** off,
+only add them to the backlog. The chat notes what was filed, so the
+assistant doesn't file the same work again.
+
+### From Claude Code
+
+If you work in Claude Code, it can hand work to the factory from your own
+terminal. The app's Settings shows a command under **Claude Code**; run it once:
+
+```
+claude mcp add --scope user software-factory -- /path/to/.venv/bin/python -m desktop.mcp_server
+```
+
+That registers `desktop/mcp_server.py`, a small MCP server that uses the same
+AWS account, region and stack as the app. It gives Claude Code five tools:
+`list_projects`, `list_items` and `get_item` to read the board, `create_issue`
+to file an issue (queued for the agents or backlog only, which it asks you), and `tell_agent` to send instructions about an
+existing item to its agent. There is deliberately no tool that changes a
+project's code: that stays with the agents, behind the checks and the reviewer.
+Claude Code asks before it calls a tool, which is the confirmation step for the
+two that start agent work.
 
 ### Other trackers
 
@@ -447,11 +492,30 @@ The gate's checks come from the first of these that exists:
    typecheck, build, test), `pyproject.toml` (py_compile, ruff, mypy,
    pytest), `go.mod`, `Cargo.toml`, or `Makefile` targets.
 
-Checks are run once before the agent starts. One that was already failing is
+Detection also installs what the checks need. For Python that is the
+requirements files, the package itself together with its test extras
+(`pip install -e '.[dev,test]'` for extras or dependency groups named `dev`,
+`test`, `tests`, `testing`, `lint` or `ci`), and pytest when the repo has
+tests. Setup commands given on their own, without checks, run after the
+detected ones, so a project can add the one thing the sandbox is missing
+without spelling out every check.
+
+Checks are run once before the agent starts, unless an earlier run already found that they pass on
+exactly this code: then the agent starts straight away, and the item's history says whose result
+was reused. A remembered failure is never reused; that check is run again. One that was already failing is
 reported but not held against the agent, so a broken main branch doesn't
-trap every task. A check whose tool isn't installed in the sandbox image
-(exit code 127) is skipped and called out in the pull request; add the
+trap every task. It is not counted as passed either: the item's history says
+which checks were excused, and a pull request that got through that way shows
+**Factory checks: 1 already failing before this change** when you review it.
+That usually means the check cannot run in the sandbox at all, and nothing
+checked the change that way. A check whose tool isn't installed in the sandbox
+image (exit code 127) is skipped and called out in the pull request; add the
 toolchain to the `Dockerfile` to enforce it.
+
+Click the **Factory checks** chip in the review, or **View the output** under
+the checks in an item's history, to see each check from the last run: the
+command, how it ended, what it printed, and, for one that was already
+failing, what it printed before the agent's change.
 
 ## Steering it
 
@@ -460,7 +524,7 @@ toolchain to the `Dockerfile` to enforce it.
 | `/factory retry` | `factory retry <project> <item>` | Queue a failed or cancelled item again |
 | `/factory fix <instructions>` | | Rework an open pull request |
 | `/factory approve` (on a PRD) | `factory approve <project> <issue>` | Release planned sub-tasks |
-| `/factory cancel` | `factory cancel <project> <item>` | Take an item back from the agents: the issue stays open, loses the trigger label and returns to the backlog |
+| `/factory cancel` | `factory cancel <project> <item>` | Take an item back from the agents, stopping the one working on it if there is one: the issue stays open, loses the trigger label and returns to the backlog |
 | | `factory pause [project]` / `resume` | Stop starting new agents; running ones finish |
 | | `factory sync` | Run a scheduler tick now |
 
@@ -511,6 +575,7 @@ agent/
   factory_run.py          the in-sandbox pipeline for one item
   context.py              code context: ranking, import graph, API routes
   checks.py               check detection, runner, failure reports
+  baseline.py             what the checks did before the agent started, reused between runs
   review.py               the reviewer agent
 deploy/factory.yaml     the CloudFormation stack
 cli/factory.py          `cloudagent factory ...`

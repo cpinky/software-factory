@@ -532,11 +532,14 @@ code { font-family: var(--mono); font-size: 0.92em; }
 /* Modal */
 .modal {
   position: fixed; inset: 0; z-index: 50; display: grid; place-items: center;
+  /* One column exactly as wide as the window. Left to size itself, the column grows to fit the widest
+     thing in a dialog (a long line, a row of screenshots) and the dialog runs off the edge of a small window. */
+  grid-template-columns: minmax(0, 1fr);
   background: color-mix(in srgb, var(--ink) 30%, transparent);
   animation: fade 0.15s ease-out;
 }
 .modal-card {
-  width: min(520px, 100% - 40px); padding: 22px 24px 20px;
+  width: min(520px, 100% - 40px); min-width: 0; max-height: calc(100vh - 24px); padding: 22px 24px 20px;
   border: 1.5px solid var(--line); border-radius: 20px; background: var(--panel);
   box-shadow: 0 5px 0 var(--line), var(--shadow-lg);
   animation: pop 0.25s cubic-bezier(0.2, 0.9, 0.3, 1.25);
@@ -1027,6 +1030,12 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .f-chip.warn { background: var(--amber-soft); color: var(--amber); }
 .f-chip.bad { background: var(--red-soft); color: var(--red); }
 .f-chip.ok { background: var(--green-soft); color: var(--green); }
+.live-state { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; font-size: 12.5px; line-height: 1.45; }
+.live-state .dot { flex: none; position: relative; top: -1px; }
+.live-state em { font-style: normal; color: var(--text-faint); }
+.live-state.warn { color: var(--accent-ink); }
+.live-state.bad { color: var(--red); }
+.dr-live .lv time { margin-left: auto; padding-left: 10px; flex: none; color: var(--text-faint); font: 11px var(--font); white-space: nowrap; }
 .f-card-err { font-size: 11.5px; color: var(--red); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .f-pipe { display: flex; gap: 3px; }
 .f-pipe i { flex: 1; height: 4px; border-radius: 2px; background: var(--bg-active); }
@@ -1108,6 +1117,21 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .modal-xl { width: min(980px, 100% - 40px); height: min(760px, 100vh - 60px); display: flex; flex-direction: column; padding-bottom: 16px; }
 .f-artifact-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .f-artifact-head h3 { margin: 0; font-family: var(--mono); font-size: 14px; }
+#f-checks-title { font-family: inherit; font-size: 15px; }
+.f-checks-body { flex: 1; min-height: 0; overflow: auto; user-select: text; -webkit-user-select: text; }
+.f-run-check { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; }
+.f-run-check-head { display: flex; align-items: baseline; gap: 10px; padding: 9px 12px; }
+.f-run-check-head b { font-size: 13.5px; }
+.f-run-check-head code { flex: 1; min-width: 0; font-family: var(--mono); font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.f-run-check-state { font-weight: 700; font-size: 12.5px; white-space: nowrap; }
+.f-run-check-state.ok { color: var(--green); }
+.f-run-check-state.bad { color: var(--red); }
+.f-run-check-state.skip { color: var(--amber); }
+.f-run-check-note { margin: 0; padding: 0 12px 9px; font-size: 12.5px; color: var(--muted); }
+.f-run-check details { border-top: 1px solid var(--border); }
+.f-run-check summary { padding: 7px 12px; font-size: 12.5px; font-weight: 650; cursor: pointer; }
+.f-run-check pre { margin: 0; padding: 10px 12px; max-height: 420px; overflow: auto; background: var(--bg-subtle); font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.checks-more { margin-top: 6px; }
 .f-artifact-body {
   flex: 1; min-height: 0; margin: 0; overflow: auto; padding: 12px 14px; border-radius: 12px;
   background: var(--code-bg); border: 1.5px solid var(--line); font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
@@ -1296,6 +1320,15 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
    so its padding and gaps are pulled in from its children. With the text box showing, each step comes
    140px sooner, and under 400px of panel the two fields share what is left rather than push "New chat" out. */
 .as-bar:not(.compact) { container: as-bar / inline-size; }
+/* "Turn into issues" gives way before the model picker does: a shorter label first, then out of a bar too
+   narrow to hold it beside the picker's 130px floor. Widen the panel to get it back. */
+#as-issues { flex: none; white-space: nowrap; }
+#as-issues .as-short { display: none; }
+@container as-bar (max-width: 600px) {
+  #as-issues .as-long { display: none; }
+  #as-issues .as-short { display: inline; }
+}
+@container as-bar (max-width: 420px) { #as-issues { display: none; } }
 @container as-bar (max-width: 300px) {
   .as-model label, .as-model-note { display: none; }   /* the select carries aria-label="Model" */
 }
@@ -1324,6 +1357,24 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-approve { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 14px; padding: 14px 16px; border: 2px solid var(--accent); border-radius: 14px; background: var(--panel); box-shadow: 0 3px 0 color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .as-approve pre { margin: 0; padding: 9px 11px; border-radius: 8px; background: var(--code-bg); font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
 .as-note { margin: 0 0 12px; color: var(--text-faint); font-size: 12.5px; }
+.modal-card.wide { width: min(720px, 100% - 40px); }
+.as-drafts { display: flex; flex-direction: column; gap: 12px; max-height: min(58vh, 560px); overflow-y: auto; padding-right: 2px; }
+.as-draft { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); }
+.as-draft-head { display: flex; align-items: center; gap: 10px; }
+.as-draft-head .as-draft-title { flex: 1; min-width: 0; font-weight: 600; }
+.as-draft-head select { width: auto; }
+.as-draft .as-draft-title, .as-draft select, .as-draft textarea {
+  border: 1.5px solid var(--line); border-radius: var(--radius); background: var(--paper); color: inherit; font: inherit; outline: 0;
+}
+.as-draft .as-draft-title, .as-draft select { height: 34px; padding: 0 10px; }
+.as-draft textarea { padding: 9px 11px; }
+.as-draft .as-draft-title:focus, .as-draft select:focus, .as-draft textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.as-draft-head input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
+.as-draft textarea { width: 100%; font-size: 12.5px; line-height: 1.5; resize: vertical; }
+.as-draft:has(.as-draft-head input[type=checkbox]:not(:checked)) > textarea,
+.as-draft:has(.as-draft-head input[type=checkbox]:not(:checked)) .as-draft-title { opacity: 0.45; }
+.set-copy { display: flex; align-items: center; gap: 8px; }
+.set-copy code { flex: 1; min-width: 0; padding: 7px 10px; border-radius: var(--radius); background: var(--bg-subtle); font: 12px var(--mono); overflow-x: auto; white-space: nowrap; user-select: text; -webkit-user-select: text; }
 .as-declined { font-size: 11px; font-weight: 650; color: var(--text-faint); }
 .as .md, .as .msg-user, .as .tool-body pre { user-select: text; -webkit-user-select: text; }
 /* Screenshots: waiting in the composer, and on the message they were sent with. */
@@ -1488,10 +1539,9 @@ body.side-collapsed .sidebar-footer .side-toggle { order: -1; }
 .tag-chip.over { background: var(--red-soft); color: var(--red); }
 
 /* ---- item panel: live steps, plan, notes ---- */
-.live-when { margin-left: 8px; font-weight: 500; color: var(--text-faint); text-transform: none; letter-spacing: 0; }
 .dr-live { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border-radius: 12px; background: var(--bg-subtle); font-size: 12px; line-height: 1.45; }
 .lv { min-width: 0; overflow-wrap: anywhere; }
-.lv.st { color: var(--muted); font-weight: 650; }
+.lv.st { display: flex; gap: 8px; align-items: baseline; color: var(--muted); font-weight: 650; }
 .lv.call { display: flex; gap: 8px; align-items: baseline; }
 .lv.call b { flex: none; font: 700 11.5px var(--mono); color: var(--accent-ink); }
 .lv.call code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11.5px var(--mono); }
@@ -1517,15 +1567,17 @@ body.side-collapsed .sidebar-footer .side-toggle { order: -1; }
 
 /* ---- review: diff, line comments, open or merge ---- */
 .modal-review { width: min(1120px, 100% - 40px); height: calc(100vh - 48px); display: flex; flex-direction: column; padding: 18px 20px 14px; }
+.modal-review > * { min-width: 0; }
 .rv-head { display: flex; align-items: flex-start; gap: 10px; }
-.rv-title { min-width: 0; }
+.rv-head .btn { flex: none; white-space: nowrap; }
+.rv-title { flex: 1; min-width: 0; }
 .rv-title h3 { margin: 0 0 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rv-title .muted { font-size: 12.5px; }
 .rv-status { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
-.rv-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 0; border-radius: 999px; background: var(--bg-subtle); font: 650 12px inherit; font-family: inherit; color: inherit; }
+.rv-chip { display: inline-block; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 10px; border: 0; border-radius: 999px; background: var(--bg-subtle); font: 650 12px inherit; font-family: inherit; color: inherit; }
 button.rv-chip { cursor: pointer; }
 button.rv-chip:hover { text-decoration: underline; }
-.rv-chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--text-faint); }
+.rv-chip::before { content: ""; display: inline-block; margin-right: 6px; vertical-align: 1px; width: 7px; height: 7px; border-radius: 50%; background: var(--text-faint); }
 .rv-chip.ok::before { background: var(--green); }
 .rv-chip.bad { background: var(--red-soft); color: var(--red); }
 .rv-chip.bad::before { background: var(--red); }
@@ -1534,7 +1586,8 @@ button.rv-chip:hover { text-decoration: underline; }
 .rv-body { flex: 1; min-height: 0; overflow: auto; padding: 16px 2px 4px; border-top: 1.5px solid var(--line); }
 .rv-foot { padding-top: 10px; border-top: 1.5px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
 .rv-foot textarea { width: 100%; resize: vertical; }
-.rv-actions { display: flex; align-items: center; gap: 8px; }
+.rv-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.rv-actions .btn { white-space: nowrap; }
 .rv-actions .muted { font-size: 12.5px; }
 .rv-confirm > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .rv-confirm strong { font-size: 14px; }

@@ -1,0 +1,174 @@
+"""The factory as an MCP server, so Claude Code (or any MCP client) in your own
+terminal can see the board, file issues and talk to the agents.
+
+    claude mcp add --scope user software-factory -- /path/to/python -m desktop.mcp_server
+
+It speaks MCP over stdio: one JSON-RPC message per line on stdin and stdout.
+It uses the same AWS account, region and stack as the desktop app, read from
+~/.cloudagent/config.json, and does everything through `FactoryApi`, so an
+issue filed from here is exactly an issue filed from the app.
+
+It only hands work to the factory. It has no tool that edits code: changes are
+still made by the agents in their sandboxes, behind the checks and the reviewer.
+"""
+
+import json
+import sys
+
+from desktop import setup_api
+from desktop.factory_api import FactoryApi
+
+PROTOCOL_VERSION = "2025-06-18"
+INSTRUCTIONS = (
+    "AWS Software Factory runs AI agents that work a project's issues in cloud sandboxes and open pull requests. "
+    "Use these tools to see what the agents are doing and to hand them work. To get code changed in a factory "
+    "project, file an issue with create_issue or send instructions about an existing item with tell_agent, rather "
+    "than editing it yourself. Both can start paid agent work, so confirm the wording with the person first, and ask whether a new issue should go to the agents now or only into the backlog. "
+    "Write issues an agent can act on without this conversation: what should change, why, and how to tell it works."
+)
+
+
+class Factory(FactoryApi):
+    """FactoryApi with the desktop app's saved settings."""
+
+    def _config(self) -> dict:
+        try:
+            return json.loads(setup_api.CONFIG_FILE.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+
+def _tool(name: str, description: str, properties: dict, required: tuple = (), read_only: bool = False) -> dict:
+    return {"name": name, "description": description,
+            "inputSchema": {"type": "object", "properties": properties, "required": list(required)},
+            "annotations": {"readOnlyHint": read_only, "destructiveHint": False, "openWorldHint": True}}
+
+
+PROJECT = {"type": "string", "description": "The project's name. Optional when the factory has only one project."}
+TOOLS = [
+    _tool("list_projects", "The projects connected to the factory: name, repository, whether it is paused, and how "
+                           "many items are in each state.", {}, read_only=True),
+    _tool("list_items", "A project's board: every work item with its id, status, kind, title, branch and pull request.",
+          {"project": PROJECT}, read_only=True),
+    _tool("get_item", "One work item in full: description, status, error, pull request and recent history.",
+          {"project": PROJECT, "item_id": {"type": "string"}}, ("item_id",), read_only=True),
+    _tool("create_issue", "File an issue in the project's tracker. Show the person the title and body first, and ask "
+                          "whether to hand it to the agents now (queue=true, which starts paid agent work right away) or "
+                          "only add it to the backlog (queue=false), to hand over later from the app. Use kind \"prd\" "
+                          "only for a feature that needs several pull requests.",
+          {"project": PROJECT, "title": {"type": "string", "description": "Short and imperative."},
+           "body": {"type": "string", "description": "Markdown: what should change, why, and acceptance criteria."},
+           "kind": {"type": "string", "enum": ["task", "prd"]},
+           "queue": {"type": "boolean", "description": "true: hand it to the agents now. false: backlog only. The person's choice."}},
+          ("title", "body", "queue")),
+    _tool("tell_agent", "Send instructions about an existing work item to its agent. In review or failed: an agent "
+                        "reworks the same branch and updates the pull request. Working or queued: the agent gets it "
+                        "as a note mid-run. This starts paid agent work: get the person's go-ahead first.",
+          {"project": PROJECT, "item_id": {"type": "string"}, "instructions": {"type": "string"}}, ("item_id", "instructions")),
+]
+
+
+def _project(api, args: dict) -> str:
+    """The project a call is about: the one named, or the only one there is."""
+    name = str(args.get("project") or "").strip()
+    if name:
+        return name
+    overview = api.factory_overview()
+    if not overview.get("connected"):
+        raise RuntimeError(overview.get("error") or "The factory isn't reachable.")
+    names = [p["id"] for p in overview["projects"]]
+    if len(names) == 1:
+        return names[0]
+    raise ValueError("Say which project: " + ", ".join(names) if names else "The factory has no projects yet. Connect one in the desktop app.")
+
+
+def call_tool(api, name: str, args: dict) -> str:
+    """Run one tool and return its result as text. Raises with a message meant for the model."""
+    if name == "list_projects":
+        overview = api.factory_overview()
+        if not overview.get("connected"):
+            raise RuntimeError(overview.get("error") or "The factory isn't reachable.")
+        rows = [{"project": p["id"], "repository": p.get("repo_url"), "paused": bool(p.get("paused")),
+                 "items": p.get("counts") or {}} for p in overview["projects"]]
+        return json.dumps({"factory_paused": overview.get("paused", False), "projects": rows}, indent=1)
+    project = _project(api, args)
+    if name == "list_items":
+        items = api.factory_board(project)["items"]
+        if not items:
+            return f"{project} has no work items yet."
+        rows = [f"{i['item_id']} | {i['status']}{'/' + i['phase'] if i.get('phase') else ''} | {i.get('kind')} | {i.get('title')}"
+                f"{' | branch ' + i['branch'] if i.get('branch') else ''}{' | PR #' + str(i['pr_number']) if i.get('pr_number') else ''}"
+                for i in items]
+        return f"Project {project}\nid | status | kind | title | branch | pull request\n" + "\n".join(rows)
+    if name == "get_item":
+        item = api.factory_item(project, str(args.get("item_id", "")))
+        history = [f"- {e.get('kind')}: {e.get('message')}" for e in item.get("events", [])[-15:]]
+        fields = {k: item.get(k) for k in ("item_id", "title", "kind", "status", "phase", "attempts", "branch", "pr_number", "pr_url", "url", "error")}
+        return json.dumps({k: v for k, v in fields.items() if v}, indent=1) + "\n\nDescription:\n" + (item.get("body") or "(none)") \
+            + "\n\nRecent history:\n" + ("\n".join(history) or "(none)")
+    if name == "create_issue":
+        if not isinstance(args.get("queue"), bool):
+            raise ValueError("Say queue=true to hand it to the agents now, or queue=false to only add it to the backlog. Ask the person which.")
+        made = api.factory_create_issue(project, str(args.get("title", "")), str(args.get("body", "")), args.get("kind") == "prd", args["queue"])
+        link = f" {made['url']}" if made.get("url") else ""
+        if args["queue"]:
+            return f"Filed issue {made['item_id']} in {project} and queued it for the agents.{link}"
+        return f"Filed issue {made['item_id']} in {project}'s backlog.{link} No agent is working on it until it is handed over from the app."
+    if name == "tell_agent":
+        item_id = str(args.get("item_id", ""))
+        how = api.factory_tell_agent(project, item_id, str(args.get("instructions", "")))["how"]
+        return (f"The note is on its way to the agent working on item {item_id}." if how == "note"
+                else f"Item {item_id} is queued for an agent to rework; its pull request is updated when the checks pass.")
+    raise ValueError(f"There's no tool named '{name}'.")
+
+
+def handle(api, message: dict) -> dict | None:
+    """Answer one JSON-RPC message; None for notifications, which get no reply."""
+    method, ident = message.get("method"), message.get("id")
+    if ident is None:
+        return None
+    params = message.get("params") or {}
+
+    def reply(result: dict) -> dict:
+        return {"jsonrpc": "2.0", "id": ident, "result": result}
+
+    if method == "initialize":
+        return reply({"protocolVersion": params.get("protocolVersion") or PROTOCOL_VERSION, "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "software-factory", "title": "AWS Software Factory", "version": "0.1.0"},
+                      "instructions": INSTRUCTIONS})
+    if method == "ping":
+        return reply({})
+    if method == "tools/list":
+        return reply({"tools": TOOLS})
+    if method == "tools/call":
+        try:
+            text, failed = call_tool(api, str(params.get("name", "")), params.get("arguments") or {}), False
+        except Exception as exc:  # noqa: BLE001 - the model reads the reason and can act on it
+            text, failed = (str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)) or type(exc).__name__, True
+        return reply({"content": [{"type": "text", "text": text}], "isError": failed})
+    return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def main() -> None:
+    out = sys.stdout
+    sys.stdout = sys.stderr           # stdout carries the protocol; anything a library prints goes to stderr
+    api = Factory()
+    config = api._config()
+    setup_api.apply_aws(config.get("profile", ""), config.get("region") or "us-west-2")
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            answer = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        else:
+            answer = handle(api, message) if isinstance(message, dict) else None
+        if answer is not None:
+            out.write(json.dumps(answer) + "\n")
+            out.flush()
+
+
+if __name__ == "__main__":
+    main()

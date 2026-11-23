@@ -57,7 +57,7 @@ def test_checks_are_detected_from_manifests(tmp_path):
         "pyproject.toml": "[build-system]\n[tool.ruff]\n[tool.mypy]\n", "tests/test_a.py": "",
     })
     setup, found = checks.detect(tmp_path)
-    assert setup == ["pnpm install --frozen-lockfile", "pip install -q -e ."]
+    assert setup == ["pnpm install --frozen-lockfile", "pip install -q -e .", "python -c 'import pytest' 2>/dev/null || pip install -q pytest"]
     commands = {c.name: c.command for c in found}
     assert commands["lint"] == "pnpm run lint" and commands["typecheck"] == "npx tsc --noEmit"
     assert commands["lint-2"] == "ruff check ." and commands["typecheck-2"] == "python -m mypy ."
@@ -70,6 +70,12 @@ def test_configured_checks_override_detection(tmp_path):
     assert checks.load(tmp_path) == (["make deps"], [checks.Check("ci", "make ci")], ".cloudagent/factory.json")
     setup, found, source = checks.load(tmp_path, {"checks": [{"command": "tox"}]})
     assert (setup, found[0].command, source) == ([], "tox", "project config")
+    # Setup commands on their own keep the detected checks and run after the detected setup.
+    setup, found, source = checks.load(tmp_path / "py", {"setup": ["apt-get install -y libpq-dev"]})
+    assert (setup, found, source) == (["apt-get install -y libpq-dev"], [], "detected")
+    _write(tmp_path / "py", {"requirements.txt": "boto3\n"})
+    setup, found, source = checks.load(tmp_path / "py", {"setup": ["apt-get install -y libpq-dev"], "checks": None})
+    assert setup == ["pip install -q -r requirements.txt", "apt-get install -y libpq-dev"] and [c.name for c in found] == ["compile"]
 
 
 def _repo(tmp_path) -> Path:
@@ -126,3 +132,20 @@ def test_a_file_named_in_the_issue_ranks_first_and_budget_is_respected(tmp_path)
     pack = context.build(root, "Please tidy up web/src/http.ts", budget=900)
     assert pack.files[0] == "web/src/http.ts" and len(pack.markdown) < 1000
     assert context.build(root, "zzzqqq").files == []
+
+
+def test_a_python_projects_test_tools_are_installed_with_it(tmp_path):
+    """The checks run the tests, so setup has to install what the tests need, not only what the package needs."""
+    _write(tmp_path, {
+        "pyproject.toml": "[build-system]\nrequires = ['setuptools']\n[project]\nname = 'x'\n"
+                          "[project.optional-dependencies]\ndesktop = ['pywebview']\ndev = ['pytest', 'moto']\ntest = ['hypothesis']\n"
+                          "[dependency-groups]\nlint = ['ruff']\ndocs = ['sphinx']\n",
+        "requirements.txt": "boto3\n", "tests/test_a.py": "",
+    })
+    setup, found = checks.detect(tmp_path)
+    assert setup == ["pip install -q -r requirements.txt", "pip install -q -e '.[dev,test]'", "pip install -q --group lint", "python -c 'import pytest' 2>/dev/null || pip install -q pytest"]
+    assert [c.name for c in found] == ["compile", "test"]
+
+    # No extras, no tests: nothing extra. A manifest that doesn't parse is treated as having none.
+    _write(tmp_path / "plain", {"pyproject.toml": "[build-system]\n[project.optional-dependencies\n"})
+    assert checks.detect(tmp_path / "plain")[0] == ["pip install -q -e ."]

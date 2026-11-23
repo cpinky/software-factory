@@ -35,6 +35,29 @@ def cancel(project: dict, item_id: str, message: str) -> bool:
     return True
 
 
+def stop(project: dict, item_id: str, message: str) -> dict | None:
+    """Take an item back from the agents whether it is waiting or being worked on right now.
+    Like `cancel`, the issue stays open and becomes a backlog issue again. For an item an agent
+    holds, the agent loses its lock: it stops at its next step without pushing or opening
+    anything, and `session_id` in the result is its sandbox, for the caller to shut down.
+    None when the item is already finished."""
+    pid = project["id"]
+    if cancel(project, item_id, message):
+        return {"was": "waiting", "session_id": None}
+    item = store.get_item(pid, item_id)
+    if not item or item["status"] not in store.ACTIVE:
+        return None
+    if not store.revoke_lock(item, store.CANCELLED):
+        # The agent finished or failed in the moment between reading and writing.
+        return {"was": "waiting", "session_id": None} if cancel(project, item_id, message) else None
+    owner = item.get("lock_owner") or ""
+    if item.get("slot") is not None and owner:
+        store.release_slot(pid, int(item["slot"]), owner)      # let the next queued item start
+    store.add_event(pid, item_id, "cancelled", message)
+    board.reflect(project, item_id, None, previous=(*board.STATE_LABELS, project_setting(project, "trigger_label")))
+    return {"was": "working", "session_id": item.get("session_id") or owner or None}
+
+
 def requeue(project: dict, item_id: str, message: str) -> bool:
     """Queue a failed or cancelled item again, putting back the trigger label a cancel removed."""
     if not store.update_unlocked(project["id"], item_id, (store.FAILED, store.CANCELLED), status=store.READY, attempts=0):
@@ -140,6 +163,22 @@ CONFLICT_FEEDBACK = (
     "2. Resolve every conflict so that BOTH changes survive: keep what `{base}` now does and re-apply what this "
     "issue asked for on top of it. Read both sides before choosing; never just take one side wholesale.\n"
     "3. Leave no conflict markers, commit the merge, and confirm with run_checks that everything still passes.")
+
+
+def recheck_conflict(project: dict, item: dict) -> bool:
+    """Ask GitHub now whether an item flagged as conflicting still is, and clear the flag if it
+    merges cleanly. The flag is otherwise only looked at on the next sync, so for a while after an
+    agent resolves a conflict (or someone does on GitHub) it says something that is no longer true.
+    Returns True when the flag was cleared."""
+    if not (item.get("conflicted") and item.get("pr_number") and item.get("status") == store.IN_REVIEW):
+        return False
+    pr, _ = code_host(project).call("GET", f"/pulls/{int(item['pr_number'])}")
+    if pr.get("mergeable") is not True or pr.get("state") != "open":      # still conflicting, or GitHub hasn't worked it out
+        return False
+    if not store.update_unlocked(project["id"], item["item_id"], (store.IN_REVIEW,), removes=("conflicted", "conflict_key")):
+        return False
+    store.add_event(project["id"], item["item_id"], "conflict", "the pull request merges cleanly again")
+    return True
 
 
 def check_conflicts(project: dict) -> int:
@@ -333,7 +372,7 @@ def _command(project: dict, event: dict) -> None:
             item.get("rework_count", 0), project_setting(project, "max_rework_rounds") - 1)},
             f"comment from {event.get('user')}", rest.strip())
     elif verb == "cancel":
-        cancel(project, item_id, f"cancelled by {event.get('user')}")
+        stop(project, item_id, f"cancelled by {event.get('user')}")    # a working agent stops once it sees it lost the item
     elif verb == "approve" and item.get("kind") == "prd":
         approve_plan(project, item)
 

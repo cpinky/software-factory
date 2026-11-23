@@ -346,6 +346,7 @@ def test_the_chat_files_an_issue_only_after_confirmation(origin):
     api = Api(origin, [
         [use("create_issue", title="Add a pause button", body="Pause with P.", kind="task")],
         [use("create_issue", title="Add sound", body="Beep on line clear.")],
+        [use("create_issue", title="Add a high score table", body="Top ten.", kind="prd")],
         [{"text": "Filed."}],
     ])
     filed = []
@@ -367,10 +368,17 @@ def test_the_chat_files_an_issue_only_after_confirmation(origin):
     api.assistant_approve("demo", first["id"], "once")
     second = pending(skip=first["id"])
     api.assistant_approve("demo", second["id"], "deny")
+    # The person can also keep it out of the queue: filed, but no agent starts on it.
+    third = pending(skip=second["id"])
+    assert (third["ask"]["ok"], third["ask"]["alt"]) == ("File and hand to agents", "File to backlog only")
+    api.assistant_approve("demo", third["id"], "alt")
     finish(api)
-    assert filed == [("demo", "Add a pause button", "Pause with P.", False, True)]
-    ok, declined = results(api)
-    assert "Filed issue 9" in ok["content"][0]["text"] and declined["status"] == "error"
+    assert filed == [("demo", "Add a pause button", "Pause with P.", False, True), ("demo", "Add a high score table", "Top ten.", True, False)]
+    told = [m["content"][0]["toolResult"] for _, _, messages in api.sent[-1:] for m in messages
+            if m["role"] == "user" and "toolResult" in m["content"][0]]
+    ok, declined, backlog = told
+    assert "queued it for the agents" in ok["content"][0]["text"] and declined["status"] == "error"
+    assert "in the backlog only" in backlog["content"][0]["text"] and "No agent is working on it" in backlog["content"][0]["text"]
 
 
 def test_an_item_chat_sends_changes_to_a_sandbox_agent_and_never_edits_locally(origin):
@@ -499,6 +507,142 @@ def test_a_cut_off_tool_call_is_reported_instead_of_run(origin):
     # The same failure over and over ends the turn instead of running to the step limit.
     assert len([e for e in events if e["type"] == "tool"]) == assistant_api.MAX_FAILED_ROUNDS
     assert events[-1]["type"] == "note" and "all failed" in events[-1]["text"]
+
+
+def test_a_conversation_is_turned_into_issues_the_person_checks_before_filing(origin):
+    api = Api(origin, [[{"text": "The board needs a dark theme and the score should persist."}]])
+    asked, filed = [], []
+
+    def complete(model_id, system, messages, tools, tool_name, max_tokens=2000):
+        asked.append((system, messages[0]["content"][0]["text"], tool_name))
+        return {"issues": [{"title": "Add a  dark theme", "body": "Follow the system setting.", "kind": "task"},
+                           {"title": "Persist the score", "body": "Keep it across reloads.", "kind": "prd"},
+                           {"title": " ", "body": "no title"}]}
+    api._assistant_complete = complete
+
+    def create(project_id, title, body, prd, queue):
+        if "score" in title:
+            raise RuntimeError("GitHub said no")
+        filed.append((project_id, title, body, prd, queue))
+        return {"item_id": "12", "url": "https://github.com/acme/demo/issues/12"}
+    api.factory_create_issue = create
+
+    with pytest.raises(ValueError, match="no conversation"):
+        api.assistant_draft_issues("demo")
+    api.assistant_send("demo", "I want a dark theme, and keep my score between games.")
+    finish(api)
+
+    drafted = api.assistant_draft_issues("demo")
+    assert [(d["title"], d["kind"]) for d in drafted["issues"]] == [("Add a dark theme", "task"), ("Persist the score", "prd")]
+    system, transcript, tool = asked[0]
+    assert tool == "draft_issues" and "Tetris" in system                      # the board, so nothing is filed twice
+    assert "Person: I want a dark theme" in transcript and "Assistant: The board needs a dark theme" in transcript
+    assert filed == []                                                        # drafting files nothing
+
+    with pytest.raises(ValueError, match="at least one"):
+        api.assistant_file_issues("demo", [])
+    result = api.assistant_file_issues("demo", drafted["issues"])
+    assert filed == [("demo", "Add a dark theme", "Follow the system setting.", False, True)]
+    assert [f["item_id"] for f in result["filed"]] == ["12"] and result["failed"] == [{"title": "Persist the score", "error": "GitHub said no"}]
+    # The chat records it, and the assistant is told, so it doesn't file the same work again.
+    events = api.assistant_poll("demo")["events"]
+    assert events[-1]["type"] == "note" and "#12 Add a dark theme" in events[-1]["text"]
+    chat = api._assistant_chat("demo")
+    assert "don't file them again: #12 Add a dark theme" in chat.messages[-1]["content"][-1]["text"]
+
+    # They can also be filed without handing them to the agents.
+    api.assistant_file_issues("demo", drafted["issues"][:1], "", False)
+    assert filed[-1] == ("demo", "Add a dark theme", "Follow the system setting.", False, False)
+    assert "added to the backlog" in api.assistant_poll("demo")["events"][-1]["text"]
+    assert "in the backlog, not yet with the agents" in chat.messages[-1]["content"][-1]["text"]
+
+
+def test_project_settings_shows_what_is_stored_without_asking(origin, table):
+    table.put_project({"id": "demo", "repo_url": "https://github.com/acme/demo", "max_tokens": 4_000_000,
+                       "tracker": {"type": "jira", "token": "s3cret", "site": "acme"}}, new=True)
+    table.set_default_model("us.anthropic.claude-sonnet-5")
+    api = Api(origin, [[use("project_settings")], [{"text": "Still 4,000,000."}]])
+    api._assistant_project = lambda project_id: table.get_project(project_id)
+    api.assistant_send("demo", "did my token budget save?")
+    events = finish(api)
+
+    text = results(api)[0]["content"][0]["text"]
+    assert '"max_tokens": 4000000' in text and "Last saved: 20" in text and "Created: 20" in text
+    assert '"max_agents"' in text.split("Not stored")[1]                      # a default, labelled as one
+    assert "us.anthropic.claude-sonnet-5 (the factory's default)" in text
+    assert "s3cret" not in text and '"token": "(hidden)"' in text and '"site": "acme"' in text
+    assert [e["state"] for e in events if e["type"] == "tool"] == ["done"]    # read-only: no approval card
+
+
+PAGE = """<!doctype html><title>Settings</title>
+<div id="view"><form id="settings"><input name="id" value="demo" disabled><input name="max_tokens" value="4000000">
+<button type="submit">Save</button></form></div>
+<script>
+  // The bug this tool exists to catch: a field named "id" shadows the form's own id, so the handler never matches.
+  document.getElementById("view").addEventListener("submit", (e) => {
+    if (e.target.CHECK) { e.preventDefault(); console.log("saved", e.target.elements.max_tokens.value); }
+  });
+</script>"""
+CLICK_SAVE = """const form = $("#settings"); form.elements.max_tokens.value = "10000000";
+$("button", form).click(); await sleep(400); return {shown: $("#settings").elements.max_tokens.value};"""
+
+
+@pytest.fixture
+def page(tmp_path):
+    """A local web server for one page; `serve(html)` returns its URL."""
+    import functools
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    try:
+        assistant_api.browser.find_browser()
+    except RuntimeError:
+        pytest.skip("no Chrome-family browser installed")
+    site = tmp_path / "site"
+    site.mkdir()
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(site))
+    handler.log_message = lambda *a, **k: None
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def serve(html):
+        (site / "index.html").write_text(html)
+        return f"http://127.0.0.1:{server.server_address[1]}/"
+    yield serve
+    server.shutdown()
+
+
+def test_check_page_sees_a_save_that_reloads_the_page(origin, page):
+    broken = page(PAGE.replace("e.target.CHECK", 'e.target.id === "settings"'))
+    api = Api(origin, [
+        [use("check_page", url=broken, script=CLICK_SAVE)],
+        [use("check_page", url="https://example.com/", script="return 1")],
+        [{"text": "The save reloads the page."}],
+    ])
+    api.assistant_send("demo", "saving reverts my change")
+    deadline = time.time() + 20
+    while not (waiting := [e for e in api.assistant_poll("demo")["events"] if e["type"] == "tool" and e["state"] == "pending"]):
+        assert time.time() < deadline, "the page check never asked for approval"
+        time.sleep(0.02)
+    assert waiting[0]["ask"]["heading"] == broken and waiting[0]["ask"]["code"] == CLICK_SAVE   # the person sees the script first
+    api.assistant_approve("demo", waiting[0]["id"], "once")
+    finish(api, timeout=90)
+
+    report, remote = results(api)
+    text = report["content"][0]["text"]
+    assert "navigated 1 time(s) after it first loaded" in text and "?max_tokens=10000000" in text
+    assert "ended the script" in text and "[log] saved" not in text
+    assert remote["status"] == "error" and "served from this Mac" in remote["content"][0]["text"]
+
+
+def test_check_page_reports_the_result_console_and_errors(page):
+    url = page(PAGE.replace("e.target.CHECK", 'e.target.matches("#settings")') + "<script>setTimeout(() => missing(), 0)</script>")
+    text = assistant_api.browser.check_page(url, CLICK_SAVE, wait_seconds=0.3)
+    assert 'The script returned:\n{"shown": "10000000"}' in text and "[log] saved 10000000" in text
+    assert "navigated" not in text.split("Navigations")[0]                    # it stayed on the page
+    assert "ReferenceError: missing is not defined" in text
+    assert "The script threw: Error: no button" in assistant_api.browser.check_page(url, 'throw new Error("no button")', wait_seconds=0)
+    with pytest.raises(RuntimeError, match="Nothing is listening"):
+        assistant_api.browser.check_page("http://127.0.0.1:9/")
 
 
 PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="

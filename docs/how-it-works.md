@@ -1,0 +1,590 @@
+# How AWS Software Factory works
+
+This is the implementation, end to end: what runs where, in what order, and why each part is built
+the way it is. Read it top to bottom to understand the whole system, or jump to a section.
+
+- [`factory.md`](factory.md) is the guide for someone *using* the factory (setting it up, steering it).
+- This file is for someone *changing* it. When the implementation changes, this file changes with it.
+
+Internal names (`cloudagent`, the `factory/` and `agent/` packages, the `cloudagent-factory` table)
+predate the product name and stay as they are.
+
+## Contents
+
+1. [The shape of it](#1-the-shape-of-it)
+2. [The one table](#2-the-one-table)
+3. [The life of an item](#3-the-life-of-an-item)
+4. [The lock](#4-the-lock)
+5. [The tick](#5-the-tick)
+6. [Getting issues in: sync and webhooks](#6-getting-issues-in-sync-and-webhooks)
+7. [The sandbox](#7-the-sandbox)
+8. [A run, phase by phase](#8-a-run-phase-by-phase)
+9. [The agent loop](#9-the-agent-loop)
+10. [Checks and the baseline](#10-checks-and-the-baseline)
+11. [Leaving the sandbox: publishing](#11-leaving-the-sandbox-publishing)
+12. [After the pull request: rework, conflicts, merging](#12-after-the-pull-request-rework-conflicts-merging)
+13. [PRDs](#13-prds)
+14. [Watching and steering a working agent](#14-watching-and-steering-a-working-agent)
+15. [How a run ends](#15-how-a-run-ends)
+16. [The desktop app](#16-the-desktop-app)
+17. [Deployment](#17-deployment)
+18. [Tests](#18-tests)
+19. [Timings and limits](#19-timings-and-limits)
+20. [Things that are easy to get wrong](#20-things-that-are-easy-to-get-wrong)
+
+---
+
+## 1. The shape of it
+
+Three programs share one DynamoDB table.
+
+| Program | Where it runs | Code | What it does |
+| --- | --- | --- | --- |
+| The orchestrator | Three Lambda functions | `factory/` | Reads the tracker, decides what runs, starts and stops sandboxes |
+| The sandbox | One AgentCore Runtime session per task | `agent/` (plus `factory/`) | Does one task: clone, code, check, review, publish |
+| The clients | Your Mac | `desktop/`, `cli/` | Show the table, and change it when you steer |
+
+None of them calls another directly, with one exception: the orchestrator starts a sandbox with one
+`InvokeAgentRuntime` call and waits only for it to say "accepted". After that the sandbox and the
+orchestrator talk through the table. The desktop app has no server of its own: it reads and writes
+the same table with your AWS credentials.
+
+`factory/` is imported by all three, so it depends only on boto3 and the standard library.
+
+Everything is in your AWS account:
+
+- **DynamoDB**: all state (section 2).
+- **S3**: what each run leaves behind (`runs/<project>/<item>/attempt-<n>/`), expired by a lifecycle rule.
+- **Lambda**: `webhook` (10 s), `events` and `tick` (300 s each).
+- **EventBridge**: runs `tick` every minute.
+- **API Gateway + SQS**: receive tracker webhooks and queue them, with a dead-letter queue.
+- **Bedrock AgentCore Runtime**: the sandboxes.
+- **Bedrock**: the models, called from inside the sandbox.
+- **Secrets Manager**: GitHub tokens and the webhook secret.
+- **CloudWatch**: metrics in the `CloudAgent/Factory` namespace, alarms, a dashboard.
+
+## 2. The one table
+
+`factory/store.py`. One table, keyed by `pk` / `sk`:
+
+| pk | sk | What |
+| --- | --- | --- |
+| `PROJECT` | project id | A project's configuration |
+| `ITEMS#<project>` | item id | One work item per tracker issue |
+| `SLOTS#<project>` | `000`, `001`, ... | Concurrency slots, each a lease |
+| `PRS#<project>` | pull request number | Which item a pull request belongs to |
+| `EVENTS#<project>#<item>` | time + random | The item's history; expires after 90 days |
+| `BASELINE#<project>` | cache key | What the checks do on one exact state of the code; expires after 7 days |
+| `SESSIONS` | session id | Sandboxes that finished and are waiting to be shut down |
+| `FACTORY` | `SETTINGS` | The global pause switch and the default model |
+
+A global index, `status-index`, lists items by status, highest priority first and oldest first within
+a priority. It is how the tick finds READY items without scanning.
+
+The item is the source of truth. Labels and comments on the tracker issue are a courtesy to people
+looking at the tracker (`factory/board.py`): every write there is best effort and never fails the
+work it reports on.
+
+## 3. The life of an item
+
+| Status | Meaning |
+| --- | --- |
+| `READY` | Waiting for an agent |
+| `CLAIMED` | Locked by the dispatcher; the sandbox is starting |
+| `RUNNING` | An agent is working on it (its `phase` says which step) |
+| `IN_REVIEW` | Work is pushed: a pull request is open, or one is waiting for a person to approve it |
+| `PLANNED` | A PRD whose sub-task issues have been created |
+| `DONE` | Merged, or the issue was closed |
+| `FAILED` | The factory gave up; a person has to act |
+| `CANCELLED` | Taken back from the agents; the issue is an ordinary backlog issue again |
+
+The usual path is `READY → CLAIMED → RUNNING → IN_REVIEW → DONE`. The side paths:
+
+- **Retry**: a run that hit infrastructure trouble goes back to `READY` for a fresh sandbox, up to
+  `max_attempts` (3). Then `FAILED`.
+- **Rework**: an `IN_REVIEW` item goes back to `READY` carrying `rework` (who asked, what for, which
+  branch). The next agent resumes that branch (section 12).
+- **Cancel**: `READY`, `FAILED` or `IN_REVIEW` becomes `CANCELLED`, and the issue loses its trigger
+  label. Leaving the label on would make the next sync queue it straight back.
+- **Stop**: the same for an item an agent is working on right now. The agent's lock is revoked; it
+  stops at its next step and publishes nothing.
+
+Two kinds of write exist, and the difference matters:
+
+- `update_locked`: by the agent that holds the item. Applies only while it still owns the lock.
+- `update_unlocked`: by everything else (sync, the desktop app). Applies only when the item is in one
+  of the statuses the caller expects **and** carries no live lock.
+
+So nothing outside a sandbox can change an item an agent holds, except by revoking the lock.
+
+## 4. The lock
+
+An agent may only work an item it has claimed. Claiming is one conditional write
+(`store.claim_item`): the item must be `READY` and unlocked, or its lock must have expired. DynamoDB
+decides which of two racing dispatchers wins.
+
+- **Lease.** The lock is a lease of 300 seconds. The sandbox renews it every 60 seconds, so it has
+  to miss several renewals in a row to lose the item. A failed renewal call is survivable; being
+  told "you no longer own this" is not.
+- **Fence.** Every claim adds one to `fence`, a counter that only goes up. Every write by a worker
+  is conditional on its owner id and its fence. A sandbox that stalls, loses its lease and wakes up
+  later still carries the old fence, so all of its writes fail from then on. It can't overwrite the
+  agent that replaced it.
+- **Before publishing.** `Run.save` checks the lock before every write, and publishing begins with
+  one. An agent that lost its item does not push.
+- **Slots.** A project's concurrency limit (`max_agents`, 3) is a set of slot rows, each a lease
+  like the lock. A crashed sandbox's slot frees itself when its lease runs out.
+
+The fence is also the attempt number: artifacts live under `attempt-<fence>`, and the working branch
+ends in `-a<fence>`, so a retry never collides with a branch an earlier attempt pushed.
+
+## 5. The tick
+
+`factory/dispatch.py`. One function, `tick()`, run every minute by EventBridge, after every batch of
+webhook events, and on demand by the CLI and the desktop app ("Sync"). Ticks may overlap; that is
+safe because every decision that matters is a conditional write.
+
+In order:
+
+1. **Reap.** Items in `CLAIMED` or `RUNNING` whose lease ran out go back to `READY`, or to `FAILED`
+   if they have used up their attempts.
+2. **Clean up.** Call `StopRuntimeSession` for every sandbox that recorded itself as finished.
+3. **Sync** each project that is due (`poll_seconds`, 120): pull issues from the tracker, look for
+   pull requests that stopped merging cleanly, work through the merge queue. One project's failure
+   doesn't stop the others.
+4. **Dispatch.** For each `READY` item, in index order, skip it when:
+   - the project or the whole factory is paused;
+   - it has used up its attempts (it becomes `FAILED`);
+   - an issue it depends on isn't finished;
+   - the project's monthly token budget is spent;
+   - the project has no free slot (the rest of that project's items are skipped too).
+
+   Otherwise take a slot, claim the item, and start a sandbox. If the sandbox can't be started, the
+   item goes back to `READY` and the slot is released.
+
+Two details:
+
+- The call that starts a sandbox is **never retried** (`retries={"total_max_attempts": 1}`). A retry
+  would start the same task twice.
+- The tick stops starting sandboxes 45 seconds before Lambda would cut it off.
+
+## 6. Getting issues in: sync and webhooks
+
+`factory/sync.py`, `factory/trackers/`, `factory/handlers.py`.
+
+**Sync** reconciles one project with its tracker:
+
+- Every open issue carrying the trigger label (`factory` by default) is upserted. A new one becomes a
+  `READY` item. An existing one only has its description refreshed: sync never touches status or lock.
+- An issue with the PRD label (`prd`) is a PRD, planned and not coded. That can only change before
+  work starts.
+- An item whose issue was closed becomes `DONE`. One whose issue lost the label becomes `CANCELLED`.
+  A cancelled item whose label came back is queued again.
+- `Depends on #12` lines in an issue body become the item's `deps`; the dispatcher holds the item
+  until each is done.
+
+**Webhooks** make this immediate instead of waiting for the poll:
+
+1. API Gateway calls the `webhook` Lambda. It verifies the HMAC-SHA256 signature against the shared
+   secret, reduces the payload to a compact event, puts it on SQS and answers. It makes no outbound
+   calls, so the tracker always gets a quick reply.
+2. The `events` Lambda takes events off the queue, acts on each (`sync.process_event`), then runs a
+   tick without the sync step. A failed event is retried by SQS and then dead-lettered.
+
+Events from GitHub: an issue changed, a pull request was merged or closed, a review requested
+changes, CI failed, or someone commented a command (`/factory retry`, `/factory fix <text>`,
+`/factory cancel`, `/factory approve`). For other trackers a signed webhook only means "something
+changed", which triggers a sync.
+
+A tracker adapter is a small class (`trackers/base.py`): list the issues waiting, read one, comment,
+label, create, close. GitHub, Jira and Linear exist. The code always lives on GitHub whatever the
+tracker, so pull requests and CI always go through `trackers/github.py`.
+
+## 7. The sandbox
+
+`Dockerfile`, `agent/main.py`, `deploy/create_runtime.py`.
+
+- **One session, one microVM.** The dispatcher calls `InvokeAgentRuntime` with a new session id.
+  AgentCore starts the container image in its own isolated microVM for that session. That is why
+  one fixed workspace path (`/app/workspace`) is safe.
+- **The image is the whole sandbox.** Python 3.12, Node 22, git, build tools, headless Chromium (for
+  screenshots), ruff, and the `agent/` and `factory/` code. A repo's own dependencies are installed
+  at the start of each run.
+- **The contract.** The container serves `POST /invocations` and `GET /ping` on port 8080
+  (`BedrockAgentCoreApp`).
+- **A factory task runs in the background.** On a `factory_run` payload the container checks it is
+  unused, replies `{"type": "accepted"}` and does the work on a thread. It registers the work as an
+  async task, so `/ping` reports busy and AgentCore doesn't idle the session out while nobody is
+  connected.
+- **Lifetime.** 15 minutes idle, 8 hours at most.
+- **What AgentCore doesn't do.** It doesn't run the agent loop or call the model. It provides the
+  isolated machine, the IAM role and the network. The loop is our code, and the model calls go from
+  the container to Bedrock.
+
+The sandbox's IAM role can: call Bedrock models, read its GitHub tokens from Secrets Manager, read
+and write the factory table, put objects under `runs/` in the bucket (it cannot read them back),
+and write logs and metrics.
+
+The same container also serves interactive sessions (a person chatting with one agent from the CLI
+or the desktop app's session view): `prompt`, `diff`, `exec`, `preview` and `open_pr` actions. While
+a factory task owns a sandbox only `diff` and the preview reads are allowed.
+
+## 8. A run, phase by phase
+
+`agent/factory_run.py`. `run(payload)` never raises: every outcome ends with the item released, or
+already taken by someone else.
+
+Three threads start first: the lock heartbeat, the live view writer and the steering watcher
+(sections 4 and 14).
+
+| Phase | What happens |
+| --- | --- |
+| `setup` | Clone the base branch and create `factory/<issue>-<title>-a<attempt>` (or resume the rework branch). Clone related repositories. Install dependencies. Establish the baseline (section 10). |
+| `context` | Build the code context pack for the issue (`agent/context.py`). |
+| `coding` | One agent turn: the issue, the checks, project instructions, the context pack. |
+| `verifying` | The harness runs every check. No changes at all ends the run. |
+| `fixing` | Failures, or uncommitted files, go back to the same agent. Up to `max_fix_iterations` (5) rounds, each followed by `verifying`. |
+| `reviewing` | A second agent reads the diff. Blocking findings go back to the coding agent, then `verifying` again. Up to `max_review_rounds` (2). |
+| `publishing` | The agent writes the pull request description. The harness pushes and opens the pull request, or leaves it at the review gate. |
+
+Notes on each:
+
+- **The clone has no token in it.** The token is used for the clone and then removed from the
+  checkout's remote. Only the harness can push; the agent's own shell cannot.
+- **Related repositories** are cloned next to the checkout. By default they are read-only context.
+  One marked writable is put on the same branch name, and the harness pushes it and opens a linked
+  pull request.
+- **The context pack** is lexical (BM25 over identifiers, boosted by paths and symbols the issue
+  mentions), widened one hop along the import graph. No embeddings, no index service; the same
+  answer every time, in a second or two.
+- **"No changes"** means no commits beyond the fork point and nothing uncommitted. It is a
+  `GaveUp`: retrying in a fresh sandbox wouldn't help, so the item goes to `FAILED` with the
+  agent's explanation.
+- **The reviewer** (`agent/review.py`) has a fresh context: the issue and the diff, not the coding
+  agent's reasoning. It can read files and can't change anything.
+
+## 9. The agent loop
+
+Two loops, one inside the other.
+
+**The inner loop is the model and its tools** (`agent/coding_agent.py`, a Strands `Agent`). The
+model is sent the system prompt, the conversation and the tool list. It answers with text or a tool
+call. A tool call is run and its result appended, and the model is called again. A reply with no
+tool call ends the turn.
+
+- **Tools for a coding run:** `shell`, `read_file`, `edit_file`, `write_file`, `list_dir`,
+  `get_code_context`, `run_checks`, `start_preview_server`, `screenshot_preview`,
+  `stop_preview_server`. There is no tool that pushes or opens a pull request.
+- **Tools for a planning run:** `shell`, `read_file`, `list_dir`, `get_code_context`, `submit_plan`.
+- **Conversation length.** A sliding window drops the oldest messages. Newer Claude models sign
+  each thinking block against everything before it, and refuse a request that replays one after
+  earlier content changed. So whenever the history is cut, the thinking blocks left in it are
+  removed too (`ThinkingSafeWindow`).
+- **Output limit.** A model the agent library has no data on gets `max_tokens = 32000`. Without it
+  Bedrock applies a small default, and a response cut off mid tool call fails the turn.
+
+**The outer loop is the harness** (section 8): plain code that decides what the agent is asked next
+and when it is done. The model cannot declare success; the checks do.
+
+What wraps every turn (`Run._ask`):
+
+- Each streamed event checks the lock, so a revoked agent stops within a step.
+- Tokens are counted as they stream. Passing the per-attempt budget (`max_tokens`, 4,000,000) ends
+  the turn and fails the run.
+- A response cut off for length doesn't fail the attempt: the agent is told why and asked to take
+  smaller steps, up to three times.
+- Text before a tool call is treated as thinking aloud. Only the text after the last tool call is
+  the turn's answer.
+- Everything goes into the transcript, which is uploaded when the run ends.
+
+## 10. Checks and the baseline
+
+`agent/checks.py`, `agent/baseline.py`.
+
+**Which checks.** First match wins:
+
+1. The project's configuration in the factory: `{"setup": [...], "checks": [...]}`.
+2. `.cloudagent/factory.json` in the repo, same shape.
+3. Detection from the repo's manifests: `package.json` scripts, `pyproject.toml`, `go.mod`,
+   `Cargo.toml`, a `Makefile`.
+
+Setup commands given in the project without checks are *added* to what detection installs. That is
+the way to supply the one thing a sandbox is missing without spelling out every check.
+
+For Python, detection installs the project with its conventional test extras (`dev`, `test`, ...),
+its dependency groups, and pytest itself if the repo lists it nowhere. The checks run the tests, so
+the tools have to be there.
+
+**How a check runs.** `bash -lc <command>` in the checkout, its own process group, stdout and
+stderr kept apart, killed as a group on timeout (`check_timeout_seconds`, 900).
+
+**Who is responsible for a failure.** A failing check is held against the agent unless:
+
+- it was already failing in the baseline, or
+- the tool isn't installed in the image (exit code 127), which is a gap in the image.
+
+**The baseline** is what the checks do before the agent touches anything. It is what lets a failure
+the agent didn't cause be excused, and it is reported: a check that was "already failing" is shown
+as that, never as passed.
+
+**The baseline is remembered.** Running the whole suite up front was most of the wait before an
+agent started (about two minutes of two and a half on this repo). The answer depends only on the
+code, the commands and the sandbox, so it is stored in the table under a key made from exactly
+those:
+
+- the checkout's **tree hash** (the files' contents, not the commit);
+- the related repositories' commits;
+- the setup commands, the checks, and the check timeout;
+- the sandbox image's id (`FACTORY_IMAGE_ID`, a new value on every deployment).
+
+How it is used:
+
+- **Read.** A remembered *pass* is reused. A remembered *failure* is not trusted: it would excuse
+  the agent from that check, so that check, and only that one, is run again. One flaky failure can't
+  excuse every later run.
+- **Written** after a baseline run, and after a verify run in which every check passed on a clean
+  checkout.
+- **Why the tree hash.** A pull request squash-merged while up to date gives the base branch a new
+  commit with the very tree the sandbox verified. So the next run on that base starts warm. A
+  rework resumes a branch whose tip was verified, so it starts warm too.
+- **Nothing is invalidated.** Any input changing is a different key. An old entry is simply never
+  found again, and expires after 7 days. The expiry also bounds the one thing the key can't see: an
+  unpinned dependency releasing a new version.
+- **Not remembered** from a run whose dependency setup reported problems.
+- **Best effort.** With no image id (a deployment from before this existed), or when the table
+  can't be reached, the checks just run.
+- **Visible.** The item's history says when a baseline was reused and from which item. Reused
+  results carry `reused: true`. CloudWatch gets `BaselineReused` or `BaselineRun` per run.
+
+One judgment call to know about: a pass recorded by a *verify* run comes from a sandbox the agent
+worked in. If the agent installed something by hand without declaring it, the checks could pass
+there and fail in a fresh sandbox. The next run on that code would then be asked to fix a failure
+it didn't cause. The fix it would make (declaring the dependency) is the right one, but it lands on
+the wrong issue.
+
+## 11. Leaving the sandbox: publishing
+
+`factory_run._publish` is the only place work leaves the sandbox.
+
+1. Save the lock-checked state. Lost the lock: stop here.
+2. Push the branch (the harness adds the token for this one command).
+3. Push any writable related repositories the agent committed to.
+4. Then one of two things:
+   - **`approve_before_pr` is on** (the review gate): the item becomes `IN_REVIEW` with a
+     `pending_pr` holding the title and body. A person reads the diff in the app and opens the pull
+     request (`sync.open_pending_pr`), or sends it back.
+   - **Otherwise**: open the linked pull requests, then the main one, and record
+     pull request → item.
+5. Release the lock and report on the issue.
+
+The pull request body carries the agent's description, the closing reference, a verification table
+(each check and how it ended), how many fix rounds were needed, and the reviewer's verdict.
+
+Publishing clears `conflicted`: the branch just changed, so an earlier "it conflicts" no longer
+describes it.
+
+## 12. After the pull request: rework, conflicts, merging
+
+All in `factory/sync.py`.
+
+**Rework** sends an `IN_REVIEW` item back to `READY` with `rework = {source, feedback, branch,
+pr_number}`. The next agent checks out the same branch and is told to add commits, not rewrite
+history. Sources:
+
+- a review on GitHub that requests changes;
+- CI failing on the pull request;
+- a `/factory fix <text>` comment, or the same from the app;
+- a merge conflict.
+
+After `max_rework_rounds` (3) the factory stops reworking on its own and says so on the issue.
+
+**Conflicts.** Each sync asks GitHub whether every open pull request still merges.
+
+- One that doesn't is flagged `conflicted` and, when `resolve_conflicts` is on, reworked with
+  instructions to merge the base branch in and keep both changes.
+- The factory acts once per (branch tip, base tip) pair, so an agent that couldn't fix it isn't
+  asked again until one of them moves.
+- GitHub answers "not known yet" for a while after a push; that is treated as no answer, not as a
+  conflict.
+- The flag is otherwise only refreshed by a sync, so the desktop app re-asks GitHub when it shows a
+  flagged item (`sync.recheck_conflict`, at most every 20 seconds per item).
+
+**The merge queue.** "Merge all" marks items with `automerge` (the merge method). Each pass, oldest
+pull request first: merge what merges cleanly, send a conflicted one back to an agent and keep it
+queued, and drop from the queue anything that needs a person. A pull request that merged a moment
+ago can make the next one conflict before GitHub has noticed, so a refused merge is looked at again
+before it is treated as final.
+
+**Merged.** A merged pull request makes the item `DONE` from any of `IN_REVIEW`, `READY`, `FAILED`
+or `CANCELLED`: the work landed, so it is done. The factory then closes the issue itself, because
+GitHub only does that when the issue is in the same repo and the merge went into the default
+branch. A pull request closed without merging makes the item `CANCELLED`.
+
+## 13. PRDs
+
+An issue with the PRD label is planned, not coded.
+
+1. A planning agent reads the repo (it can't change files) and calls `submit_plan` with a task list:
+   key, title, description, acceptance criteria, dependencies. At most `max_plan_tasks` (20).
+2. `factory/planner.py` validates the plan and creates one issue per task in dependency order,
+   writing `Depends on` lines so the dispatcher holds each until the ones before it merge.
+3. The plan and the issues created so far are saved on the item as it goes, so a retry after a
+   crash reuses them and doesn't create duplicates.
+4. The PRD becomes `PLANNED`. Its sub-tasks carry a "proposed" label, not the trigger label, until
+   a person approves all or some of them. With `auto_approve_plans` they start at once.
+
+## 14. Watching and steering a working agent
+
+**Live view.** Every 10 seconds the sandbox writes `live.json` under the attempt's S3 prefix: when
+it was last alive, when the model last produced anything, tokens so far, and the last 80 transcript
+entries shortened. The desktop app reads it. From the two timestamps it tells "working" from "the
+sandbox is up but the agent is quiet" from "no word from the sandbox".
+
+**Notes to a working agent** (`agent/steer.py`). The app records a note as a `steer` event on the
+item. The sandbox polls for new ones at most every 8 seconds and attaches them to the output of the
+agent's next tool call, so a note lands within a step or two. A note that arrives when no tool call
+is left to carry it gets a follow-up turn. `steer_seen` on the item stops a later run from acting on
+the same note twice.
+
+**The same box in the app does different things by status**: a note while the item is queued or
+being worked on; a rework once it is in review or failed.
+
+## 15. How a run ends
+
+| Outcome | Item becomes | Notes |
+| --- | --- | --- |
+| Published | `IN_REVIEW` | Lock released by the same write |
+| Planned (a PRD) | `PLANNED` | |
+| `GaveUp`: no changes, checks still failing, over budget | `FAILED` | A fresh sandbox wouldn't help |
+| Any other exception | `READY`, or `FAILED` after `max_attempts` | Infrastructure trouble; a fresh sandbox may do better |
+| Lost the lock | Not written | Someone else owns it; publish nothing |
+
+Whatever the outcome, the `finally` block:
+
+- keeps unpublished work as `diff.patch`, so it isn't thrown away;
+- uploads the artifacts: `transcript.json`, `context.md`, `checks-before.json`, `checks.json`,
+  `diff.patch`, up to 12 screenshots, `plan.json`;
+- adds the tokens used to the project's month;
+- releases the slot and records the session as finished. The next tick shuts the microVM down.
+
+If the sandbox dies without reaching `finally`, the lease runs out and the tick's reap step does
+the equivalent.
+
+## 16. The desktop app
+
+`desktop/`. A native window (pywebview) over plain HTML, CSS and JavaScript in `desktop/ui/`.
+
+- **The bridge.** JavaScript calls methods on `Api` (`desktop/app.py`), which is three mixins:
+  `FactoryApi`, `SetupApi`, `AssistantApi`. Each call runs on its own thread and resolves a Promise.
+- **No local factory state.** The Factory view reads and writes the deployed table and bucket
+  directly. Local files hold only settings, chats and checkouts (`~/.cloudagent/`).
+- **It runs from the repo.** The app starts from the repo's `.venv`, so a change to `desktop/` takes
+  effect on quit and reopen.
+
+Things in it that aren't obvious:
+
+- **The Backlog column** is read from the tracker, not the table: open issues without the trigger
+  label. GitHub's issue list lags a close by a few seconds, so an issue the app just closed is
+  hidden for 30 seconds (`_factory_closed`); otherwise it would reappear in Backlog and then vanish.
+- **Repainting.** The item panel is redrawn on a timer only when its HTML changed, and scroll
+  positions inside it are saved and restored around a repaint.
+- **The checks view** reads `checks.json` and `checks-before.json` from the newest attempt, and
+  shows each check as passed, failed, timed out, already failing, or not installed.
+- **The Assistant** (`assistant_api.py`) is a Bedrock model with tools that run on your Mac: read
+  the board, check the repo out, read and search code, run commands (each waits for approval), load
+  a local page in a headless browser (`browser.py`), read a project's stored settings with secrets
+  redacted. It can draft issues from a conversation. It never edits the factory's work.
+- **The MCP server** (`mcp_server.py`) exposes the same `FactoryApi` over stdio so Claude Code can
+  see the board and file issues. It has no tool that edits code.
+- **Notifications** (`notifier.py`). `osascript display notification` is attributed to Script
+  Editor, so the app builds a tiny helper app of its own in `~/.cloudagent/notifier/` and posts
+  through it. Clicking a notification starts the helper with nothing to post; it brings the window
+  forward and leaves a marker, and the window opens the item when it gets focus.
+- **The demo server** (`python -m desktop.dev_server`) serves the real UI over the real `Api` on a
+  pretend factory: moto for AWS, no network, a throwaway home folder. It is for reproducing UI
+  behaviour in a browser, by hand or from a test.
+
+## 17. Deployment
+
+`deploy/deploy.sh`, run by the setup wizard (`desktop/setup_api.py`) or by hand.
+
+1. Make sure the ECR repository and the sandbox's IAM role exist.
+2. Build the ARM64 image and push it to ECR as `:latest`.
+3. Create or update the AgentCore runtime (`deploy/create_runtime.py`) with its environment:
+   table, bucket, region, token secret, and a fresh `FACTORY_IMAGE_ID`.
+4. Package the Lambdas and create or update the CloudFormation stack (`deploy/factory.yaml`):
+   table, bucket, queues, Lambdas, API, schedule, alarms, dashboard.
+
+The image tag is always `:latest`, so it can't tell two builds apart. `FACTORY_IMAGE_ID` (the
+deployment's timestamp) is what does.
+
+What takes effect when:
+
+| You changed | It takes effect |
+| --- | --- |
+| `desktop/` | On quitting and reopening the app |
+| `factory/` (the Lambdas) | After "Update the deployment" |
+| `agent/`, or `factory/` as used in the sandbox | After "Update the deployment", for sandboxes started afterwards |
+| The default model | On the next run: each sandbox reads it from the table as it starts |
+
+One more thing follows from the design: agents work on a clone of the project's base branch. When
+the project *is* this repo, a fix on a feature branch isn't in what agents see, or in the tests
+they run, until it is merged.
+
+## 18. Tests
+
+`pytest` from the repo root, on moto's in-memory AWS. No account needed.
+
+- `tests/test_factory_run.py` runs the whole in-sandbox pipeline against a real git repository with
+  a scripted stand-in for the model.
+- `tests/test_orchestration.py`, `test_store.py`, `test_trackers.py` cover the tick, the lock and
+  the adapters.
+- `tests/test_desktop_*.py` cover the desktop API. Those that drive a page need Playwright and are
+  skipped without it; `tests/test_dev_server.py` drives the demo server with the app's own headless
+  browser client and needs only Chrome.
+- `tests/conftest.py` sets the environment before anything imports the factory, including
+  `FACTORY_REGION`, which the sandbox sets and the code prefers over `AWS_REGION`.
+
+## 19. Timings and limits
+
+| What | Value | Where |
+| --- | --- | --- |
+| Tick | every minute | `deploy/factory.yaml` |
+| Tracker poll per project | 120 s | `poll_seconds` |
+| Lock lease / renewal | 300 s / 60 s | `factory/config.py` |
+| Live view written | every 10 s | `factory_run.LIVE_SECONDS` |
+| Steering notes polled | at most every 8 s | `steer.POLL_SECONDS` |
+| Agents per project | 3 | `max_agents` |
+| Attempts per item | 3 | `max_attempts` |
+| Fix rounds / review rounds / rework rounds | 5 / 2 / 3 | project settings |
+| Tokens per attempt | 4,000,000 | `max_tokens` |
+| Tokens per month | no limit unless set | `monthly_token_budget` |
+| Check timeout / setup timeout | 900 s / 1200 s | `check_timeout_seconds`, `checks.py` |
+| Sandbox idle / lifetime | 15 min / 8 h | `deploy/create_runtime.py` |
+| History kept | 90 days | `EVENT_TTL_DAYS` |
+| Baseline results kept | 7 days | `baseline.TTL_DAYS` |
+
+Every project setting has a default in `factory/config.py` and can be overridden per project.
+
+Measured on this repo in November 2026, from claim to the agent's first prompt: the sandbox
+accepting the task took 1 to 3 seconds, clone and install about 10, and the baseline test run 94 to
+144. The baseline cache exists because of that last number.
+
+## 20. Things that are easy to get wrong
+
+- **A form field named `id` shadows `form.id`.** The Configuration form has one, so its submit
+  handler matches the form with a selector, not by `e.target.id`.
+- **A "passed" baseline is not the same as "nothing excused".** Checks already failing are excused
+  but reported as already failing, everywhere: history, the checks view, the pull request body.
+- **The tracker is not the source of truth.** Labels are written best effort. Read the item.
+- **Sync never moves an item an agent holds.** To take work away from a running agent, revoke the
+  lock (`sync.stop`); don't write the status.
+- **Never retry the call that starts a sandbox.**
+- **Class names in `styles.css` are global.** Two features have collided on short names before
+  (`.f-check`, `.live`). Prefix by area: `.f-run-check`, `.dr-live`.
+- **Event sort keys are only second-precise.** Two events in the same second can come back in
+  either order; compare `at`, and don't rely on position.
+- **The sandbox can write artifacts but not read them.** Anything a later sandbox needs to read
+  goes in the table, which is why the baseline cache lives there and not in S3.
+- **Don't trust a cached failure.** Anything that excuses the agent has to be confirmed in the
+  sandbox that relies on it.

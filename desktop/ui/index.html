@@ -307,6 +307,11 @@
         <div id="set-accounts"></div>
         <small>New projects use the default; each project can choose another in its Configuration tab. Add accounts in setup's GitHub step, or from a project's GitHub account menu.</small>
       </div>
+      <div class="field">
+        <span>Claude Code</span>
+        <div class="set-copy"><code id="set-mcp"></code><button type="button" class="btn btn-secondary btn-sm" id="set-mcp-copy">Copy</button></div>
+        <small>Run this once in Terminal. Claude Code can then read the board, file issues and send instructions to the agents from any folder. It can't change a project's code through this; that stays with the agents.</small>
+      </div>
       <div id="conn-result" class="conn-result"></div>
       <div class="modal-actions">
         <button type="button" id="test-conn" class="btn btn-secondary">Test connection</button>
@@ -348,6 +353,22 @@
 </div>
 
 <!-- Factory: new issue -->
+<div id="as-issues-modal" class="modal" hidden>
+  <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="as-issues-title">
+    <h3 id="as-issues-title">Issues from this conversation</h3>
+    <p class="muted" id="as-issues-lede"></p>
+    <form id="as-issues-form" autocomplete="off">
+      <div id="as-issues-list" class="as-drafts"></div>
+      <label class="f-toggle" id="as-issues-queue-row" hidden><input type="checkbox" id="as-issues-queue" checked><div><b>Hand to agents now</b><span id="as-issues-queue-text"></span></div></label>
+      <div class="modal-actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary" id="as-issues-submit" disabled>Hand to agents</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div id="f-issue-modal" class="modal" hidden>
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="f-issue-title">
     <h3 id="f-issue-title">New issue</h3>
@@ -423,6 +444,19 @@
     <div class="rv-status" id="f-review-status"></div>
     <div class="rv-body" id="f-review-body"></div>
     <div class="rv-foot" id="f-review-foot"></div>
+  </div>
+</div>
+
+<!-- Factory: the factory's own checks from an item's last run, with their output. After the review so it opens over it. -->
+<div id="f-checks-modal" class="modal" hidden>
+  <div class="modal-card modal-xl" role="dialog" aria-modal="true" aria-labelledby="f-checks-title">
+    <div class="f-artifact-head">
+      <h3 id="f-checks-title">Factory checks</h3>
+      <span class="muted" id="f-checks-meta"></span>
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-checks>Close</button>
+    </div>
+    <div id="f-checks-body" class="f-checks-body"></div>
   </div>
 </div>
 

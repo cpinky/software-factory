@@ -197,8 +197,8 @@ def related_overview(related: list[dict], max_chars: int = 6000) -> str:
     rules = ("You cannot change them and nothing in them is published; if the issue needs a change over there, do your "
              "side here and say what is needed there in your summary.")
     if changeable:
-        rules = (f"You may change {', '.join(changeable)} when the issue needs a change there: edit the files (write_file "
-                 "takes the paths below), then commit inside that repository (`cd <path> && git add -A && git commit -m ...`). "
+        rules = (f"You may change {', '.join(changeable)} when the issue needs a change there: edit the files (edit_file and write_file "
+                 "take the paths below), then commit inside that repository (`cd <path> && git add -A && git commit -m ...`). "
                  "The factory opens a pull request there, linked to this one. Its own tests are not part of this project's "
                  "checks, so run them yourself if it has any. Change it only for what this issue needs, and always make "
                  "this repository's side of the change too. The others are read-only.")

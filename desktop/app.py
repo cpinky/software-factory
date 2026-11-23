@@ -33,6 +33,7 @@ import boto3
 import webview
 
 from cli import runtime, sessions
+from desktop import notifier
 from desktop.assistant_api import AssistantApi
 from desktop.factory_api import FactoryApi
 from desktop.setup_api import SetupApi, apply_aws
@@ -300,11 +301,15 @@ class Api(FactoryApi, SetupApi, AssistantApi):
             (RUNS_DIR / f"{record['session_id']}.json").unlink(missing_ok=True)
             shutil.rmtree(PREVIEWS_DIR / record["session_id"], ignore_errors=True)
 
-    def notify(self, title: str, body: str = "") -> None:
+    def notify(self, title: str, body: str = "", about: dict | None = None) -> None:
         """A macOS notification, for when something starts waiting for the person
-        while the app is in the background. Off with the "notifications" preference."""
+        while the app is in the background. Off with the "notifications" preference.
+        `about` ({"project", "item_id"}) is what to open if the person clicks it."""
         if sys.platform != "darwin" or (self._config().get("ui") or {}).get("notifications") == "off":
             return
+        if notifier.post(f"{title}", body, about if isinstance(about, dict) else None):
+            return
+        # The helper couldn't be built on this Mac. This still tells the person, but macOS files it under Script Editor.
         text = lambda value: json.dumps(" ".join(str(value or "").split())[:180])  # noqa: E731 - quoted for AppleScript
         try:
             subprocess.Popen(["osascript", "-e", f"display notification {text(body)} with title \"AWS Software Factory\" "
@@ -312,6 +317,10 @@ class Api(FactoryApi, SetupApi, AssistantApi):
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             pass
+
+    def notification_clicked(self) -> dict | None:
+        """What the last notification was about, once, if the person clicked it. The window asks when it comes forward."""
+        return notifier.clicked()
 
     def open_url(self, url: str) -> None:
         if url.startswith("https://"):

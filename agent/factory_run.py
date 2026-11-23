@@ -6,8 +6,9 @@ runs `run()` in the background; from then on this session owns the item for
 as long as it keeps renewing the lock.
 
 A coding task goes through:
-    setup      clone, install dependencies, run the checks once to learn
-               which were already failing before we touched anything
+    setup      clone, install dependencies, and learn which checks were already
+               failing before we touched anything: by running them, or from an
+               earlier run on exactly this code (agent/baseline.py)
     context    build the code context pack for the issue (agent/context.py)
     coding     the agent works the issue
     verifying  the harness runs compiler / linter / tests (agent/checks.py);
@@ -35,17 +36,19 @@ import time
 import traceback
 
 import boto3
+from strands.types.exceptions import MaxTokensReachedException
 
 from factory import board, config, metrics, planner, secrets, store, sync, trackers
 from factory.config import project_setting
 from factory.trackers.github import GitHub, repo_from_url
 
+from . import baseline as baseline_cache
 from . import checks, context, review, steer, workspace
 from . import secrets as agent_secrets
 from .coding_agent import build_agent
 from .events import client_events
 from .tools import factory as factory_tools
-from .tools.files import list_dir, read_file, write_file
+from .tools.files import edit_file, list_dir, read_file, write_file
 from .tools.preview import screenshot_preview, start_preview_server, stop_preview_server
 from .tools.shell import shell
 
@@ -72,6 +75,10 @@ How you work:
   the sandbox yourself - the factory does that after verification.
 - Start from the code context you were given; use get_code_context, \
   read_file and list_dir to fill gaps before changing anything.
+- Change existing files with edit_file, one small replacement at a time. Use \
+  write_file only for new files, never to rewrite a large one, and do not \
+  paste long patches or whole files into a shell command: one response has a \
+  size limit, and an oversized tool call is cut off and lost.
 - Make focused changes that match the existing code's style. Do exactly what \
   the issue asks: no drive-by refactors, no unrelated fixes.
 - Add or update tests for behavior you change when the repo has tests.
@@ -118,6 +125,15 @@ class LostLock(Exception):
     """Another agent now owns this item; stop and publish nothing."""
 
 
+MAX_CUTOFFS = 3     # times one turn may be cut off for length before the attempt fails
+CUTOFF_PROMPT = (
+    "Your last response was cut off because it was too long, so the tool call in it never ran and nothing from it "
+    "was saved. Carry on with the task from where things stand (check with git status and git diff if unsure), in "
+    "smaller steps: change one part of a file at a time with edit_file, and never put a long patch or a whole file "
+    "into a single tool call."
+)
+
+
 class GaveUp(Exception):
     """The run can't succeed and a fresh sandbox wouldn't help."""
 
@@ -147,6 +163,8 @@ class Run:
         self.lost = threading.Event()
         self._stop = threading.Event()
         self.started = time.time()
+        self.active_at = self.started         # when the model last produced anything, steps or not
+        self.turn_usage: dict = {}            # tokens of the turn in progress; folded into self.tokens when it ends
 
     def setting(self, key: str):
         return project_setting(self.project, key)
@@ -182,7 +200,12 @@ class Run:
         key = f"runs/{self.pid}/{self.item_id}/attempt-{self.fence}/live.json"
         while not self._stop.wait(LIVE_SECONDS):
             try:
-                body = json.dumps({"at": time.time(), "tokens": sum(self.tokens.values()), "steps": self.recent_steps()}, default=str)
+                body = json.dumps({
+                    "at": time.time(),                       # the sandbox is alive
+                    "active_at": self.active_at,             # the model is producing output
+                    "tokens": sum(self.tokens.values()) + sum(self.turn_usage.values()), "budget": self.setting("max_tokens"),
+                    "calls": sum(1 for entry in list(self.transcript) if entry.get("type") == "tool_call"),
+                    "steps": self.recent_steps()}, default=str)
                 if body != last:
                     s3.put_object(Bucket=config.BUCKET_NAME, Key=key, Body=body.encode(), ContentType="application/json")
                     last = body
@@ -194,15 +217,17 @@ class Run:
         for entry in list(self.transcript[-LIVE_ENTRIES:]):
             kind = entry.get("type")
             if kind == "text":
-                steps.append({"type": "text", "text": entry.get("text", "")[-1500:]})
+                steps.append({"type": "text", "text": entry.get("text", "")[-1500:], "at": entry.get("at")})
             elif kind == "tool_call":
-                steps.append({"type": "tool", "name": entry.get("name"), "input": json.dumps(entry.get("input") or {}, default=str)[:400]})
+                steps.append({"type": "tool", "name": entry.get("name"), "input": json.dumps(entry.get("input") or {}, default=str)[:400],
+                              "at": entry.get("at")})
             elif kind == "tool_result":
-                steps.append({"type": "result", "ok": entry.get("status") != "error", "output": str(entry.get("output") or "")[:500]})
+                steps.append({"type": "result", "ok": entry.get("status") != "error", "output": str(entry.get("output") or "")[:500],
+                              "at": entry.get("at")})
             elif kind == "status":
                 steps.append({"type": "status", "kind": entry.get("kind"), "text": entry.get("message", "")[:300], "at": entry.get("at")})
             elif kind == "preview":
-                steps.append({"type": "screenshot", "name": entry.get("name"), "text": entry.get("url", "")})
+                steps.append({"type": "screenshot", "name": entry.get("name"), "text": entry.get("url", ""), "at": entry.get("at")})
         return steps
 
     def steered(self, notes: list[str], seen: str) -> None:
@@ -249,22 +274,34 @@ class Run:
         if the lock is lost or the token budget runs out. With `steerable`, a
         note from the person that arrived too late for a tool call to carry
         it gets a follow-up turn."""
-        answer = await self._ask(agent, prompt)
+        answer = await self._ask_whole(agent, prompt)
         for _ in range(3):
             notes = steer.pending(force=True) if steerable else []
             if not notes:
                 break
-            answer = await self._ask(agent, steer.wrap(notes) + "\n\nAct on it now, commit, and finish with an updated summary.")
+            answer = await self._ask_whole(agent, steer.wrap(notes) + "\n\nAct on it now, commit, and finish with an updated summary.")
         return answer
+
+    async def _ask_whole(self, agent, prompt: str) -> str:
+        """`_ask`, carrying on when a response was cut off for being too long instead of
+        failing the attempt: the agent is told why and asked to take smaller steps."""
+        for _ in range(MAX_CUTOFFS):
+            try:
+                return await self._ask(agent, prompt)
+            except MaxTokensReachedException:
+                self.note("cutoff", "a response was too long and was cut off; continuing in smaller steps")
+                prompt = CUTOFF_PROMPT
+        return await self._ask(agent, prompt)
 
     async def _ask(self, agent, prompt: str) -> str:
         self.transcript.append({"type": "prompt", "text": prompt, "at": time.time()})
-        usage = {"input_tokens": 0, "output_tokens": 0}
+        usage = self.turn_usage = {"input_tokens": 0, "output_tokens": 0}
         final: list[str] = []
         stream = agent.stream_async(prompt)
         try:
             async for event in stream:
                 self.check_lock()
+                self.active_at = time.time()
                 for client_event in client_events(event, usage):
                     kind = client_event["type"]
                     if kind == "text":
@@ -280,11 +317,12 @@ class Run:
                         if image:
                             client_event["name"] = f"screenshot-{sum(1 for e in self.transcript if e.get('type') == 'preview') + 1:02d}.jpg"
                             self.screenshots = (self.screenshots + [(client_event, base64.b64decode(image))])[-MAX_SCREENSHOTS:]
-                    self.transcript.append(client_event)
+                    self.transcript.append({**client_event, "at": time.time()})
                 if sum(usage.values()) + sum(self.tokens.values()) > self.setting("max_tokens"):
                     break
         finally:
             await stream.aclose()
+        self.turn_usage = {}
         self.spend(usage)
         return "".join(final).strip()
 
@@ -366,10 +404,23 @@ async def _implement(run: Run) -> None:
         result = await asyncio.to_thread(checks.run, command, root, checks.SETUP_TIMEOUT_SECONDS)
         if not result.passed:
             setup_problems.append(f"$ {command}\n{checks._clip(result.stderr or result.stdout, 1500)}")
-    baseline_results = await asyncio.to_thread(checks.run_all, check_list, root, timeout)
+    # What the checks do before the agent touches anything. Passes an earlier run recorded for exactly this
+    # code are reused, which is most of the wait before the agent starts; the rest are run now.
+    cache_key = baseline_cache.key(root, setup, check_list, timeout)
+    baseline_results, origin = await asyncio.to_thread(
+        baseline_cache.results, run.pid, run.item_id, cache_key, check_list, root, timeout, not setup_problems)
     baseline = {r.name for r in baseline_results if not r.passed and not r.unavailable}
-    run.note("baseline", f"{len(check_list)} checks ({source}); already failing: {', '.join(sorted(baseline)) or 'none'}",
-             checks=[r.summary() for r in baseline_results])
+    reused = ""
+    if origin:
+        whose = "this item's" if origin["item_id"] == run.item_id else f"item {origin['item_id']}'s"
+        reused = (f"; {'all' if len(origin['checks']) == len(check_list) else ', '.join(origin['checks'])} reused from {whose} "
+                  f"{'verified work' if origin['source'] == 'verify' else 'run'} on the same code")
+    run.note("baseline", f"{len(check_list)} checks ({source}); already failing: {', '.join(sorted(baseline)) or 'none'}{reused}",
+             checks=[r.summary() for r in baseline_results], reused=origin)
+    if check_list and cache_key:
+        metrics.emit("BaselineReused" if origin and len(origin["checks"]) == len(check_list) else "BaselineRun", project=run.pid)
+    # With the output, so a check that can't pass in the sandbox can be told from one the code breaks.
+    run.keep("checks-before.json", json.dumps([{**r.summary(), "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]} for r in baseline_results]))
     factory_tools.gate_checks, factory_tools.check_timeout, factory_tools.baseline_failing = check_list, timeout, baseline
 
     run.phase("context", "gathering code context for the issue")
@@ -379,7 +430,7 @@ async def _implement(run: Run) -> None:
     run.note("context", f"{len(pack.files)} relevant files: {', '.join(pack.files[:6])}", files=pack.files)
 
     agent = build_agent(run.model_id, quiet=True, system_prompt=CODING_PROMPT, tools=[
-        shell, read_file, write_file, list_dir, factory_tools.get_code_context, factory_tools.run_checks,
+        shell, read_file, edit_file, write_file, list_dir, factory_tools.get_code_context, factory_tools.run_checks,
         start_preview_server, screenshot_preview, stop_preview_server,
     ])
     run.phase("coding", "agent is working the issue")
@@ -411,9 +462,19 @@ async def _implement(run: Run) -> None:
                 report += ("\n\n" if report else "") + (
                     f"## uncommitted changes in {repo['path']}\nCommit them inside that repository (or undo them):\n" + left[:2000])
         failing = [r.name for r in checks.blocking_failures(results, baseline)] + (["uncommitted changes"] if dirty else [])
-        run.keep("checks.json", json.dumps([{**r.summary(), "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]} for r in results]))
-        run.note("checks", "all checks passed" if not failing else f"failing: {', '.join(failing)}",
-                 checks=[r.summary() for r in results], round=fix_rounds)
+        # A check that failed before the agent touched anything isn't held against it, but it didn't pass either: say so.
+        summaries = [{**r.summary(), "already_failing": r.name in baseline and not r.passed} for r in results]
+        excused = [s["name"] for s in summaries if s["already_failing"]]
+        run.keep("checks.json", json.dumps([{**s, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]} for s, r in zip(summaries, results)]))
+        run.note("checks", f"failing: {', '.join(failing)}" if failing
+                 else f"passed, except {', '.join(excused)}: already failing before the change, so not held against it" if excused
+                 else "all checks passed", checks=summaries, round=fix_rounds)
+
+        if not dirty and all(r.passed for r in results):
+            # Every check passes on exactly what is committed: the next run that starts from this code (this branch
+            # reworked, or the base branch once this is squash-merged while up to date) needn't find that out again.
+            await asyncio.to_thread(baseline_cache.remember, run.pid, baseline_cache.key(root, setup, check_list, timeout),
+                                    results, run.item_id, "verify")
 
         if failing:
             fix_rounds += 1
@@ -499,6 +560,7 @@ async def _publish(run: Run, description: str, results: list, baseline: set[str]
         # diff and opens the pull request (sync.open_pending_pr) - or sends it back for changes.
         run.note("ready", f"changes pushed to `{branch}`; waiting for a person to approve the pull request")
         run.save(status=store.IN_REVIEW, release=True, phase="awaiting approval", branch=branch, rework=None,
+                 conflicted=None, conflict_key=None,
                  pending_pr={"title": title, "body": "\n".join(body)[:60000], "base": workspace.base_branch, "linked": linked},
                  tokens=run.tokens, seconds=int(time.time() - run.started))
         metrics.emit("ApprovalsRequested", project=run.pid)
@@ -515,8 +577,11 @@ async def _publish(run: Run, description: str, results: list, baseline: set[str]
         run.save(linked_prs=opened)
 
     run.note("published", f"pull request {'updated' if rework else 'opened'}: {pr['html_url']}", pr_url=pr["html_url"])
+    # The branch just changed (a rework for a conflict merged the base branch in), so an earlier "it conflicts" no
+    # longer describes it. The next sync flags it again if it still doesn't merge.
     run.save(status=store.IN_REVIEW, release=True, phase="in review", pr_url=pr["html_url"], pr_number=pr["number"],
-             branch=branch, rework=None, pending_pr=None, tokens=run.tokens, seconds=int(time.time() - run.started))
+             branch=branch, rework=None, pending_pr=None, conflicted=None, conflict_key=None,
+             tokens=run.tokens, seconds=int(time.time() - run.started))
     metrics.emit("PullRequestsOpened", project=run.pid)
     comment = (f"Pushed changes addressing the feedback ({rework.get('source')}): {pr['html_url']}" if rework
                else f"An agent opened a pull request for this: {pr['html_url']}")

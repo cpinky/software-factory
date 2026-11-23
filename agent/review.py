@@ -12,8 +12,8 @@ way failing checks do.
 import json
 
 from strands import Agent
-from strands.models import BedrockModel
 
+from .coding_agent import bedrock_model
 from .tools.factory import get_code_context
 from .tools.files import list_dir, read_file
 
@@ -76,7 +76,7 @@ def findings_report(verdict: dict, blocking_only: bool = True) -> str:
 
 async def review(model_id: str, title: str, body: str, diff: str) -> tuple[dict, dict]:
     """Returns (verdict, token usage)."""
-    reviewer = Agent(model=BedrockModel(model_id=model_id), system_prompt=REVIEW_PROMPT,
+    reviewer = Agent(model=bedrock_model(model_id), system_prompt=REVIEW_PROMPT,
                      tools=[read_file, list_dir, get_code_context], callback_handler=None)
     clipped = diff[:MAX_DIFF_CHARS] + ("\n... [diff truncated; read the files for the rest]" if len(diff) > MAX_DIFF_CHARS else "")
     result = await reviewer.invoke_async(

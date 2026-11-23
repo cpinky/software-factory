@@ -166,7 +166,7 @@ def test_the_item_panels_live_box_looks_as_before(browser, scheme):
     steps = page.locator("#f-drawer .dr-live > .lv").evaluate_all("(all) => all.map((el) => el.getBoundingClientRect()).map((b) => [b.top, b.bottom, b.width])")
     assert len(steps) == 3 and all(above[1] <= below[0] for above, below in zip(steps, steps[1:])), steps
     assert len({width for _, _, width in steps}) == 1 and steps[0][2] == live["width"] - 24, (steps, live)
-    assert page.locator("#f-drawer .live-when").inner_text().strip() == "just now"
+    assert page.locator("#f-drawer .live-state").inner_text().strip().startswith("Working.")   # the status line above the steps says how fresh they are
     assert page.locator('#f-drawer [class="live"]').count() == 0   # nothing is left with the bare class the chips share
     assert page.errors == []
     page.close()

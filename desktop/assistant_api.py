@@ -32,8 +32,11 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from cli import sessions
+from desktop import browser
+from desktop.factory_api import _LIMITS
 from desktop.setup_api import _aws_message, list_claude_models, model_for_region, tool_path
-from factory import secrets
+from factory import secrets, store
+from factory.config import project_setting
 
 WORKSPACES = sessions.STATE_DIR / "workspaces"
 CHATS = sessions.STATE_DIR / "assistant"
@@ -65,8 +68,9 @@ to change files or git history. Your tools:
 - tell_agent sends instructions about an item to its agent, after the person confirms. If the item is in review or \
 failed, an agent picks the same branch up again, makes the change, re-runs the checks and updates the pull request. \
 If an agent is working on it right now, or it is queued, the instructions reach that agent as a note mid-run.
-- create_issue files a new issue and hands it to the agents, after the person confirms. Use it for work that is not \
-part of an existing item.
+- create_issue files a new issue, after the person confirms. They choose there whether it goes straight to the \
+agents or only into the backlog, to hand over later; the result tells you which. Use it for work that is not part of \
+an existing item.
 - checkout clones the repository onto this Mac (a read-only copy for looking and running) and switches it to a branch \
 or a pull request.
 - list_files, read_file and search look at the checked-out code. Paths are relative to the checkout.
@@ -74,6 +78,11 @@ or a pull request.
 server. The person approves each command. Use background=true for anything that keeps running, then read it with \
 process_output.
 - open_url opens a localhost URL or a github.com page in their browser.
+- check_page loads a page served from this Mac in a hidden browser, runs a script you write in it (click, type, \
+read the page) and reports what the script returned, the console, uncaught errors, failed requests and every \
+navigation. The person approves it. It is how you see what a web page really does.
+- project_settings shows this project's settings exactly as the factory has them stored, when the record was last \
+saved, and the factory-wide settings. Reading it needs no approval.
 
 How to work:
 - Look before you answer. Read the code instead of guessing; say which files you looked at.
@@ -86,6 +95,19 @@ goes back to Working on the board and the pull request is updated when the check
 README and the package or build files to learn how it starts, install what it needs, start it in the background, \
 confirm from its output that it is up, then open it with open_url and tell the person the URL.
 - A plain static site can be served with `python3 -m http.server <port>` from the right folder.
+- When the person reports a bug, find the cause before you file anything:
+  - Start with what they saw. If they have not said exactly what they did and what happened (an error, a message, \
+nothing at all, the page flashing), ask that in your first reply, while you start looking. It often names the layer.
+  - Check the facts you can read cheaply before reading much code. For anything about the factory itself or its \
+settings, project_settings and factory_item show what is really stored and when it last changed; a record that was \
+never updated means the save never arrived, whatever the code looks like.
+  - Reproduce the problem at the layer where they saw it. A symptom in a web page is reproduced in the page with \
+check_page, not by calling the function behind it: code that reads correctly and a backend that passes its test \
+say nothing about whether a click ever reaches it. Start the app the way its README says (many projects have a \
+demo or dev server), then take the same steps the person took and read the navigations, console and errors.
+  - If the layer you tested works, say so in one line and move a layer up. Do not keep re-reading the layer you \
+have cleared: reading the same code again rarely finds what the first read missed.
+  - Say plainly what you reproduced, what you only read, and what you could not check.
 - If a command is declined or fails, say so plainly and suggest what to do next. Never claim something ran when it did not.
 - The person can attach screenshots to a message. Look at them and answer from what they show.
 - A good issue has a short imperative title and a body that says what should change, why, and how to tell it works \
@@ -120,11 +142,27 @@ TOOLS = [
     _tool("stop_process", "Stop a background command.", {"process_id": {"type": "string"}}, ["process_id"]),
     _tool("open_url", "Open a http://localhost URL or a https://github.com page in the person's browser.",
           {"url": {"type": "string"}}, ["url"]),
+    _tool("check_page", "Load a page served from this Mac (http://localhost or http://127.0.0.1) in a hidden browser, after the "
+                        "person approves, and report what happened: the script's return value, console output, uncaught "
+                        "errors, failed requests and every navigation of the page. `script` is the body of an async function "
+                        "run in the page once it has loaded: it can await, return a JSON-able value, and use sleep(ms), "
+                        "until(fn, label, ms) to wait for something to appear, $(selector) and $$(selector). Drive the page the "
+                        "way a person would (set a field's value and dispatch its input event, call .click() on the real "
+                        "button) and return what you observe. Each call starts a fresh browser, and a script ends if the page "
+                        "navigates or reloads, which the report tells you. Start the server first with run_command.",
+          {"url": {"type": "string"}, "script": {"type": "string", "description": "Optional. Without it the page is only loaded."},
+           "wait_seconds": {"type": "number", "description": "How long to let the page settle before the script runs. Default 1."},
+           "timeout_seconds": {"type": "integer", "description": "How long the script may run. Default 30, at most 120."},
+           "width": {"type": "integer", "description": "Window width in pixels, for layouts that depend on the window's size. Default 1400."},
+           "height": {"type": "integer", "description": "Window height in pixels. Default 1000."}}, ["url"]),
+    _tool("project_settings", "This project's settings as the factory has them stored (not as the app displays them), which "
+                              "defaults apply, when the record was created and last saved, and the factory-wide settings. Read-only.", {}),
     _tool("tell_agent", "Send instructions about a work item to its agent in the cloud sandbox, after the person confirms. "
                         "In review or failed: an agent reworks the same branch and updates the pull request. "
                         "Working or queued: the agent gets it as a note mid-run.",
           {"item_id": {"type": "string", "description": "Default: the item this chat is about."}, "instructions": {"type": "string"}}, ["instructions"]),
-    _tool("create_issue", "File an issue in the project's tracker and queue it for the agents, after the person confirms.",
+    _tool("create_issue", "File an issue in the project's tracker, after the person confirms. They choose whether it is "
+                          "handed to the agents now or only added to the backlog.",
           {"title": {"type": "string"}, "body": {"type": "string", "description": "Markdown."},
            "kind": {"type": "string", "enum": ["task", "prd"]}}, ["title", "body"]),
 ]
@@ -141,6 +179,30 @@ project "{project}" ({repo}). The agent that picks the issue up sees only the is
 it self-contained: keep every concrete detail the person gave, state what should change and how to tell it \
 works, and do not invent requirements they did not ask for. Do not ask questions; where something is \
 unspecified, leave the choice to the agent. Choose "task" unless the work clearly needs several pull requests.
+{context}"""
+
+
+MAX_DRAFTS = 8                 # issues one conversation is turned into at a time
+MAX_TRANSCRIPT_CHARS = 80_000  # how much of the conversation the drafting call reads (the most recent part)
+
+DRAFTS_TOOL = _tool("draft_issues", "The issues to file from this conversation.", {
+    "issues": {"type": "array", "maxItems": MAX_DRAFTS, "items": {
+        "type": "object", "properties": DRAFT_TOOL["toolSpec"]["inputSchema"]["json"]["properties"], "required": ["title", "body", "kind"]}},
+}, ["issues"])
+
+DRAFTS_SYSTEM = """You read a conversation between a person and their assistant about the project "{project}" \
+({repo}) and turn what the person decided they want done into issues for autonomous coding agents.
+
+- One issue per change that can ship as its own pull request. Combine points that belong to one change; split \
+unrelated ones. At most {limit} issues, the most important first.
+- Only work the person asked for or agreed to. Leave out ideas they rejected or only wondered about, and anything \
+the conversation shows was already filed or sent to an agent.
+- The agent that picks an issue up sees only that issue and the repository, never this conversation. Make each one \
+self-contained: a short imperative title, then a body saying what should change, why, and how to tell it works \
+(acceptance criteria as a short list). Keep the concrete details from the conversation: file names, behavior, numbers.
+- Do not invent requirements. Where something was left open, leave the choice to the agent.
+- Choose "task" unless the work clearly needs several pull requests ("prd").
+- If the conversation holds no such work, return an empty list.
 {context}"""
 
 
@@ -332,6 +394,7 @@ class Chat:
 
 class AssistantApi:
     _assistant_chats: dict[str, Chat] = {}
+    _assistant_unforced: set[str] = set()      # models that reject a forced tool choice
     _assistant_lock = threading.Lock()
 
     # ---- state -------------------------------------------------------------
@@ -442,7 +505,7 @@ class AssistantApi:
         """Answer something waiting for approval: "once", "always" (commands, for the rest of this chat) or "deny"."""
         chat = self._assistant_chat(project_id, item_id)
         waiting = chat.waiting.get(approval_id)
-        if not waiting or decision not in ("once", "always", "deny"):
+        if not waiting or decision not in ("once", "always", "alt", "deny"):
             return
         if decision == "always":
             chat.allow_all = True
@@ -540,16 +603,36 @@ class AssistantApi:
             raise state["error"]
         return {"role": "assistant", "content": state["content"]}, state["reason"]
 
-    def _assistant_complete(self, model_id: str, system: str, messages: list[dict], tools: list[dict], tool_name: str) -> dict:
+    def _assistant_complete(self, model_id: str, system: str, messages: list[dict], tools: list[dict], tool_name: str,
+                            max_tokens: int = 2000) -> dict:
         """One short, non-streamed model call that must answer with `tool_name`; returns that tool's input."""
         region = self._assistant_settings().get("region") or "us-west-2"
         client = boto3.client("bedrock-runtime", region_name=region, config=Config(read_timeout=120, retries={"max_attempts": 3}))
-        response = client.converse(modelId=model_id, system=[{"text": system}], messages=messages,
-                                   toolConfig={"tools": tools, "toolChoice": {"tool": {"name": tool_name}}},
-                                   inferenceConfig={"maxTokens": 2000})
-        for block in response["output"]["message"]["content"]:
-            if "toolUse" in block:
-                return block["toolUse"].get("input") or {}
+
+        def ask(forced: bool) -> dict | None:
+            choice = {"tool": {"name": tool_name}} if forced else {"auto": {}}
+            told = system if forced else f"{system}\n\nAnswer only by calling the {tool_name} tool. Do not reply in text."
+            response = client.converse(modelId=model_id, system=[{"text": told}], messages=messages,
+                                       toolConfig={"tools": tools, "toolChoice": choice},
+                                       inferenceConfig={"maxTokens": max_tokens})
+            return next((block["toolUse"].get("input") or {} for block in response["output"]["message"]["content"]
+                         if block.get("toolUse", {}).get("name") == tool_name), None)
+
+        # Some models (Claude Fable 5.2 among them) refuse a forced tool choice. They are asked to
+        # call the tool instead, which they do; the model is remembered so the refused call isn't repeated.
+        if model_id not in AssistantApi._assistant_unforced:
+            try:
+                answer = ask(forced=True)
+                if answer is not None:
+                    return answer
+            except ClientError as exc:
+                if "tool_choice" not in str(exc) and "toolChoice" not in str(exc):
+                    raise
+                AssistantApi._assistant_unforced.add(model_id)
+        for _ in range(2):
+            answer = ask(forced=False)
+            if answer is not None:
+                return answer
         raise RuntimeError("The model didn't return a draft.")
 
     def assistant_draft_issue(self, project_id: str, description: str) -> dict:
@@ -559,14 +642,7 @@ class AssistantApi:
             raise ValueError("Describe what you want done first.")
         project = self._assistant_project(project_id)
         workspace = self._assistant_workspace(project_id)
-        context = []
-        try:
-            open_items = [f"- {i['title']}" for i in self.factory_board(project_id)["items"]
-                          if i["status"] not in ("DONE", "CANCELLED") and i.get("title")][:30]
-            if open_items:
-                context.append("Work already filed (do not duplicate it):\n" + "\n".join(open_items))
-        except Exception:  # noqa: BLE001 - context is a nicety
-            pass
+        context = self._assistant_filed(project_id)
         if (workspace / ".git").exists():
             try:
                 context.append("Files in the repository:\n" + _clip(self._tool_list_files(None, project, workspace, {}, None), 4000))
@@ -586,6 +662,86 @@ class AssistantApi:
             raise RuntimeError("The model didn't return a draft.")
         return {"title": title, "body": str(draft.get("body", "")).strip(), "kind": "prd" if draft.get("kind") == "prd" else "task",
                 "model_id": self._assistant_model()}
+
+    def _assistant_filed(self, project_id: str) -> list[str]:
+        """Context for a drafting call: the work already on the board, so it isn't filed twice."""
+        try:
+            open_items = [f"- {i['title']}" for i in self.factory_board(project_id)["items"]
+                          if i["status"] not in ("DONE", "CANCELLED") and i.get("title")][:30]
+        except Exception:  # noqa: BLE001 - context is a nicety
+            return []
+        return ["Work already filed (do not duplicate it):\n" + "\n".join(open_items)] if open_items else []
+
+    @staticmethod
+    def _assistant_transcript(chat: Chat) -> str:
+        """The conversation as plain text: what was said, and what was already handed to the agents."""
+        lines = []
+        for message in chat.messages:
+            who = "Person" if message["role"] == "user" else "Assistant"
+            for block in message["content"]:
+                if block.get("text", "").strip():
+                    lines.append(f"{who}: {block['text'].strip()}")
+                elif "toolUse" in block:
+                    name, args = block["toolUse"]["name"], block["toolUse"].get("input") or {}
+                    if name == "create_issue":
+                        lines.append(f"[The assistant asked to file an issue: {args.get('title', '')}]")
+                    elif name == "tell_agent":
+                        lines.append(f"[The assistant asked to send this to the agent on item {args.get('item_id') or chat.item_id}: "
+                                     f"{str(args.get('instructions', ''))[:400]}]")
+        return "\n\n".join(lines)
+
+    def assistant_draft_issues(self, project_id: str, item_id: str = "") -> dict:
+        """Read the chat and draft the issues it adds up to, for the person to check before any is filed."""
+        project = self._assistant_project(project_id)
+        chat = self._assistant_chat(project_id, item_id)
+        with chat.lock:
+            if chat.running:
+                raise RuntimeError("The assistant is still answering. Wait for it to finish, then try again.")
+            transcript = self._assistant_transcript(chat)
+        if "Person: " not in transcript:
+            raise ValueError("There's no conversation to draw on yet. Talk through what you want first.")
+        system = DRAFTS_SYSTEM.format(project=project_id, repo=project.get("repo_url", ""), limit=MAX_DRAFTS,
+                                      context="\n\n".join(self._assistant_filed(project_id)))
+        ask = "The conversation:\n\n" + _clip(transcript, MAX_TRANSCRIPT_CHARS, tail=True) + "\n\nDraft the issues."
+        try:
+            drafted = self._assistant_complete(self._assistant_model(), system, [{"role": "user", "content": [{"text": ask}]}],
+                                               [DRAFTS_TOOL], "draft_issues", max_tokens=8000)
+        except (ClientError, BotoCoreError) as exc:
+            raise RuntimeError(self._assistant_error(exc)) from None
+        issues = []
+        for draft in (drafted.get("issues") or [])[:MAX_DRAFTS]:
+            title = " ".join(str((draft or {}).get("title", "")).split())[:120]
+            if title:
+                issues.append({"title": title, "body": str(draft.get("body", "")).strip(), "kind": "prd" if draft.get("kind") == "prd" else "task"})
+        return {"issues": issues, "model_id": self._assistant_model()}
+
+    def assistant_file_issues(self, project_id: str, issues: list[dict], item_id: str = "", queue: bool = True) -> dict:
+        """File the drafts the person kept, handing them to the agents (`queue`) or only adding them
+        to the backlog, and note it in the chat so the assistant knows they exist."""
+        chat = self._assistant_chat(project_id, item_id)
+        wanted = [(" ".join(str(i.get("title", "")).split()), str(i.get("body", "")).strip(), i.get("kind") == "prd") for i in issues or []]
+        wanted = [w for w in wanted if w[0]][:MAX_DRAFTS]
+        if not wanted:
+            raise ValueError("Choose at least one issue to file.")
+        with chat.lock:
+            if chat.running:
+                raise RuntimeError("The assistant is still answering. Wait for it to finish, then try again.")
+        filed, failed = [], []
+        for title, body, prd in wanted:
+            try:
+                made = self.factory_create_issue(project_id, title, body, prd, bool(queue))
+                filed.append({"item_id": made.get("item_id"), "title": title, "url": made.get("url") or ""})
+            except Exception as exc:  # noqa: BLE001 - the rest are still worth filing
+                failed.append({"title": title, "error": str(exc)[:300]})
+        if filed:
+            listed = "; ".join(f"#{f['item_id']} {f['title']}" for f in filed)
+            with chat.lock:
+                where = "handed to the agents" if queue else "added to the backlog"
+                chat.emit("note", text=f"Filed from this conversation and {where}: {listed}")
+                chat.add_user_text(f"(I filed these issues from our conversation; they are "
+                                   f"{'with the agents now' if queue else 'in the backlog, not yet with the agents'}, so don't file them again: {listed})")
+            chat.save()
+        return {"filed": filed, "failed": failed}
 
     def _assistant_run(self, chat: Chat) -> None:
         try:
@@ -714,7 +870,7 @@ class AssistantApi:
         name, args = call["name"], call.get("input") or {}
         summary = {"factory_item": args.get("item_id"), "read_file": args.get("path"), "list_files": args.get("path") or ".",
                    "search": args.get("pattern"), "run_command": args.get("command"), "open_url": args.get("url"),
-                   "process_output": args.get("process_id"), "stop_process": args.get("process_id"), "create_issue": args.get("title"),
+                   "check_page": args.get("url"), "process_output": args.get("process_id"), "stop_process": args.get("process_id"), "create_issue": args.get("title"),
                    "tell_agent": args.get("item_id") or "",
                    "checkout": (f"pull request #{args['pull_request']}" if args.get("pull_request") else args.get("branch") or "base branch")}.get(name, "")
         if event is None:
@@ -857,11 +1013,12 @@ class AssistantApi:
         lines = [line.replace(root, "", 1)[:300] for line in done.stdout.splitlines()]
         return "\n".join(lines[:120]) + (f"\n[{len(lines) - 120} more matches]" if len(lines) > 120 else "") if lines else "No matches."
 
-    def _assistant_approval(self, chat: Chat, event: dict, ask: dict, always_ask: bool = False) -> None:
+    def _assistant_approval(self, chat: Chat, event: dict, ask: dict, always_ask: bool = False) -> str:
         """Wait for the person to confirm. `ask` is the card the chat shows: title, ok label,
-        and any of heading / markdown / code / note. Commands can be approved for the whole chat."""
+        and any of heading / markdown / code / note. Commands can be approved for the whole chat.
+        An `alt` label adds a second way to say yes; returns "alt" when that one was chosen, else "once"."""
         if chat.allow_all and not always_ask:
-            return
+            return "once"
         waiting = {"done": threading.Event(), "decision": "deny"}
         chat.waiting[event["id"]] = waiting
         chat.touch(event, state="pending", ask={**ask, "always": not always_ask})
@@ -874,6 +1031,7 @@ class AssistantApi:
         if chat.stop or waiting["decision"] == "deny":
             raise PermissionError("The person declined this.")
         chat.touch(event, state="running")
+        return "alt" if waiting["decision"] == "alt" and ask.get("alt") else "once"
 
     def _tool_run_command(self, chat, project, workspace, args, event) -> str:
         command = str(args.get("command", "")).strip()
@@ -939,16 +1097,61 @@ class AssistantApi:
             return "Stopped."
         return "It had already exited."
 
+    def _tool_check_page(self, chat, project, workspace, args, event) -> str:
+        url, script = str(args.get("url", "")).strip(), str(args.get("script") or "").strip()
+        if not browser.LOCAL_URL.match(url):
+            raise ValueError("Only pages served from this Mac can be checked: a http://localhost or http://127.0.0.1 URL.")
+        self._assistant_approval(chat, event, {
+            "title": "Check this page in a hidden browser?", "heading": url, "code": script, "ok": "Check it", "no": "Don't",
+            "note": "Loads the page in a separate, hidden browser" + (" and runs this script in it." if script else " and reports what it shows.")})
+        return browser.check_page(url, script, args.get("wait_seconds", 1), args.get("timeout_seconds") or 30, should_stop=lambda: chat.stop,
+                                  width=args.get("width") or 1400, height=args.get("height") or 1000)
+
+    def _tool_project_settings(self, chat, project, workspace, args, event) -> str:
+        secret = re.compile(r"token$|password|api_?key", re.I)   # `max_tokens` is a number, a `token` is a credential
+
+        def plain(value, key=""):
+            if isinstance(value, dict):
+                return {k: plain(v, k) for k, v in value.items()}
+            if isinstance(value, (list, tuple, set)):
+                return [plain(v) for v in value]
+            return "(hidden)" if value and secret.search(key) else value
+
+        def show(data) -> str:
+            return json.dumps(plain(data), indent=1, default=str, sort_keys=True)
+
+        stored = self._assistant_project(chat.project_id)   # read again: `project` is from the start of the turn
+        with self._factory_lock:
+            settings = store.get_settings()
+            default_model = store.default_model()
+        keys = ("base_branch", "trigger_label", "review", "approve_before_pr", "resolve_conflicts", "auto_approve_plans", "paused", *_LIMITS)
+        defaults = {key: project_setting(stored, key) for key in keys if key not in stored}
+        return ("Stored project record, exactly as it is in the factory's table:\n" + show(stored)
+                + f"\n\nCreated: {stored.get('created_at') or 'unknown'}. Last saved: {stored.get('updated_at') or 'unknown'}. Saving the "
+                  "Configuration tab rewrites the whole record and moves the last-saved time, so an old time means no save has arrived since."
+                + "\n\nNot stored, so these defaults apply:\n" + show(defaults)
+                + f"\n\nModel in effect: {stored.get('model_id') or default_model}" + ("" if stored.get("model_id") else " (the factory's default)")
+                + "\n\nFactory-wide settings:\n" + show(settings))
+
     def _tool_create_issue(self, chat, project, workspace, args, event) -> str:
         title, body = " ".join(str(args.get("title", "")).split()), str(args.get("body", "")).strip()
         if not title:
             raise ValueError("The issue needs a title.")
         prd = args.get("kind") == "prd"
-        # Filing work spends money, so "run everything in this chat" doesn't cover it.
-        self._assistant_approval(chat, event, {"title": f"File this {'PRD' if prd else 'issue'} and hand it to the agents?", "heading": title,
-                                               "markdown": body[:4000], "ok": "File it", "no": "Don't file"}, always_ask=True)
-        made = self.factory_create_issue(chat.project_id, title, body, args.get("kind") == "prd", True)
-        return f"Filed issue {made['item_id']} and queued it for the agents." + (f" {made['url']}" if made.get("url") else "")
+        # Filing work spends money, so "run everything in this chat" doesn't cover it. The person also
+        # chooses here whether agents start on it now or it only joins the backlog.
+        how = self._assistant_approval(chat, event, {
+            "title": f"File this {'PRD' if prd else 'issue'}?", "heading": title, "markdown": body[:4000],
+            "ok": "File and hand to agents", "alt": "File to backlog only", "no": "Don't file",
+            "note": "Handed to agents, work on it starts right away. In the backlog it waits until you hand it over from the board."},
+            always_ask=True)
+        queue = how != "alt"
+        made = self.factory_create_issue(chat.project_id, title, body, prd, queue)
+        link = f" {made['url']}" if made.get("url") else ""
+        if queue:
+            return f"Filed issue {made['item_id']} and queued it for the agents.{link}"
+        return (f"Filed issue {made['item_id']} in the backlog only, as the person chose.{link} No agent is working on it; "
+                "they can hand it over from the board's Backlog column when they want it done.")
 
     def _tool_tell_agent(self, chat, project, workspace, args, event) -> str:
         item_id = str(args.get("item_id") or chat.item_id or "")

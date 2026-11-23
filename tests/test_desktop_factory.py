@@ -1,5 +1,7 @@
 """The desktop app's factory API, against the mocked table."""
 
+import json
+
 import pytest
 
 from desktop.factory_api import FactoryApi
@@ -690,3 +692,175 @@ def test_projects_are_listed_in_the_order_they_were_connected(api, monkeypatch):
     api.factory_save_project({"id": "zebra", "repo_url": "https://github.com/acme/zebra", "trigger_label": "go"})   # an edit doesn't move it
     assert store.get_project("zebra")["created_at"] == "2031-03-01T00:00:00Z"
     assert [p["id"] for p in api.factory_overview()["projects"]] == ["apple", "zebra", "demo"]      # newest first
+
+
+def test_an_items_live_view_carries_step_times_and_spend(api, monkeypatch):
+    import time as clock
+
+    import boto3
+
+    from factory import config
+
+    monkeypatch.setattr(config, "BUCKET_NAME", "runs-bucket")
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="runs-bucket", **({} if config.REGION == "us-east-1" else {"CreateBucketConfiguration": {"LocationConstraint": config.REGION}}))
+    store.upsert_item("demo", "5", {"title": "Add a health check", "kind": "task"})
+    claimed = store.claim_item("demo", "5", "agent-1")
+    assert api.factory_live("demo", "5") == {"steps": [], "at": None}             # the sandbox hasn't reported yet
+
+    now = clock.time()
+    live = {"at": now, "active_at": now - 2, "tokens": 1_200_000, "budget": 4_000_000, "calls": 7, "steps": [
+        {"type": "tool", "name": "shell", "input": json.dumps({"command": "npm test"}), "at": now - 20},
+        {"type": "result", "ok": True, "output": "12 passed", "at": now - 5}]}
+    s3.put_object(Bucket="runs-bucket", Key=f"runs/demo/5/attempt-{claimed['fence']}/live.json", Body=json.dumps(live).encode())
+    detail = api.factory_live("demo", "5")
+    assert detail["steps"][0]["at"] == now - 20 and detail["at"] == now and detail["active_at"] == now - 2
+    assert (detail["tokens"], detail["budget"], detail["calls"]) == (1_200_000, 4_000_000, 7)
+    assert all("live" not in i for i in api.factory_board("demo")["items"])       # the board's cards stay as they were
+
+
+def test_a_queued_item_and_a_working_one_can_both_be_stopped(api, tracker, monkeypatch):
+    import boto3
+
+    stopped_sessions = []
+
+    class Runtime:
+        def stop_runtime_session(self, **kwargs):
+            stopped_sessions.append(kwargs)
+
+    real = boto3.client
+    monkeypatch.setattr(boto3, "client", lambda name, **kw: Runtime() if name == "bedrock-agentcore" else real(name, **kw))
+    monkeypatch.setenv("AGENT_RUNTIME_ARN", "arn:aws:bedrock-agentcore:us-west-2:1:runtime/cloudagent-x")
+
+    queued = api.factory_create_issue("demo", "Queued work")["item_id"]
+    assert api.factory_cancel("demo", queued) == {"was": "waiting", "sandbox_stopped": False}
+    assert store.get_item("demo", queued)["status"] == store.CANCELLED and stopped_sessions == []
+
+    # An agent has the item: it holds the lock and one of the project's agent slots.
+    working = api.factory_create_issue("demo", "Work in progress")["item_id"]
+    slot = store.acquire_slot("demo", 2, "session-1")
+    claimed = store.claim_item("demo", working, "session-1")
+    store.update_locked("demo", working, "session-1", claimed["fence"], status=store.RUNNING, session_id="session-1", slot=slot)
+    assert store.busy_slots("demo") == 1
+
+    assert api.factory_cancel("demo", working) == {"was": "working", "sandbox_stopped": True}
+    item = store.get_item("demo", working)
+    assert item["status"] == store.CANCELLED and "lock_owner" not in item
+    assert stopped_sessions == [{"agentRuntimeArn": "arn:aws:bedrock-agentcore:us-west-2:1:runtime/cloudagent-x",
+                                 "runtimeSessionId": "session-1", "qualifier": "DEFAULT"}]
+    assert store.busy_slots("demo") == 0                                           # the next queued item can start
+    assert "factory" not in tracker.issues[working].labels and tracker.issues[working].open   # back in the backlog
+    # The agent can no longer write to the item, which is how it learns to stop without publishing.
+    assert not store.renew_lock("demo", working, "session-1", claimed["fence"])
+    assert not store.update_locked("demo", working, "session-1", claimed["fence"], status=store.IN_REVIEW)
+    assert store.get_item("demo", working)["status"] == store.CANCELLED
+    assert any(e["kind"] == "cancelled" for e in store.list_events("demo", working))
+
+    api.factory_retry("demo", working)                                             # and it can be started again
+    assert store.get_item("demo", working)["status"] == store.READY
+    api.factory_cancel("demo", working)
+    store.update_unlocked("demo", working, (store.CANCELLED,), status=store.DONE)
+    with pytest.raises(RuntimeError, match="already finished"):
+        api.factory_cancel("demo", working)
+
+
+def test_an_items_checks_are_shown_with_their_output_and_what_was_already_failing(api, monkeypatch):
+    import boto3
+
+    from factory import config
+
+    monkeypatch.setattr(config, "BUCKET_NAME", "runs-bucket")
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="runs-bucket", **({} if config.REGION == "us-east-1" else {"CreateBucketConfiguration": {"LocationConstraint": config.REGION}}))
+    store.upsert_item("demo", "5", {"title": "Add a health check", "kind": "task"})
+    assert api.factory_checks("demo", "5") == {"checks": [], "at": None, "message": ""}
+
+    def check(name, code, seconds=1.0, **more):
+        return {"name": name, "command": f"make {name}", "exit_code": code, "seconds": seconds, "timed_out": False, "passed": code == 0, **more}
+
+    # A run from before checks were marked: the baseline says which were failing anyway.
+    store.add_event("demo", "5", "baseline", "3 checks (detected); already failing: test", checks=[check("compile", 0), check("test", 1, 0), check("lint", 127)])
+    store.add_event("demo", "5", "checks", "all checks passed", checks=[check("compile", 0), check("test", 1, 12.8), check("lint", 127)], round=0)
+    for attempt, tail in (("9", "9 failed, 46 errors"), ("10", "2 failed, 87 passed")):   # the newest attempt, not the last by name
+        s3.put_object(Bucket="runs-bucket", Key=f"runs/demo/5/attempt-{attempt}/checks.json",
+                      Body=json.dumps([{**check("compile", 0), "stdout": "", "stderr": ""}, {**check("test", 1), "stdout": tail, "stderr": "boom"}]).encode())
+    seen = api.factory_checks("demo", "5")
+    states = {c["name"]: c["state"] for c in seen["checks"]}
+    assert states == {"compile": "passed", "test": "already_failing", "lint": "not_installed"} and seen["message"] == "all checks passed"
+    test = seen["checks"][1]
+    assert (test["stdout"], test["stderr"], test["has_output"], test["seconds"]) == ("2 failed, 87 passed", "boom", True, 12.8)
+    assert test["before"] == {"exit_code": 1, "seconds": 0.0, "has_output": False, "stdout": "", "stderr": ""}   # that run's output wasn't kept then
+    assert seen["checks"][2]["has_output"] is False
+
+    # A newer run marks them itself and keeps the output from before the change, and a real failure is a failure.
+    import time as clock
+    clock.sleep(1.1)   # events are ordered to the second
+    store.add_event("demo", "5", "baseline", "2 checks", checks=[check("compile", 0), check("test", 1)])
+    store.add_event("demo", "5", "checks", "failing: compile", round=1,
+                    checks=[check("compile", 1, already_failing=False), check("test", 1, already_failing=True)])
+    s3.put_object(Bucket="runs-bucket", Key="runs/demo/5/attempt-11/checks-before.json",
+                  Body=json.dumps([{**check("test", 1), "stdout": "", "stderr": "No module named pytest"}]).encode())
+    seen = api.factory_checks("demo", "5")
+    assert [c["state"] for c in seen["checks"]] == ["failed", "already_failing"]
+    assert seen["checks"][1]["before"]["stderr"] == "No module named pytest" and seen["checks"][0]["before"] is None
+
+
+def test_a_closed_issue_does_not_come_back_as_backlog_while_the_tracker_catches_up(api, tracker, monkeypatch):
+    """GitHub's list of open issues lags a close by a few seconds. The item is off the board by then,
+    so the issue used to show up in Backlog for one refresh and then vanish."""
+    lagging = {}                                   # what the tracker's list still says: every issue, open
+    tracker.list_backlog = lambda label, limit=100: [i for i in lagging.values() if label not in i.labels]
+    task = api.factory_create_issue("demo", "Not wanted after all")["item_id"]
+    other = tracker.add(900, "Someday", labels=())
+    lagging.update({task: tracker.issues[task], other.id: other})
+    store.update_unlocked("demo", task, (store.READY,), status=store.FAILED)
+    assert [i["id"] for i in api.factory_backlog("demo", True)["issues"]] == ["900"]       # the failed item is on the board
+
+    api.factory_close_issue("demo", task)
+    assert not tracker.issues[task].open and store.get_item("demo", task)["status"] == store.CANCELLED
+    assert [i["id"] for i in api.factory_backlog("demo", True)["issues"]] == ["900"]       # the stale list is not believed
+    assert [i["id"] for i in api.factory_backlog("demo")["issues"]] == ["900"]
+
+    # Once the tracker has had time to catch up it is believed again: an issue reopened there is backlog.
+    FactoryApi._factory_closed = {key: 0 for key in FactoryApi._factory_closed}                # once that time has passed
+    assert [i["id"] for i in api.factory_backlog("demo", True)["issues"]] == [task, "900"]
+
+
+def test_a_conflict_an_agent_already_resolved_is_not_still_shown(api, tracker, monkeypatch):
+    """The flag is set by a sync and used to stay until the next one that got an answer from GitHub.
+    A pull request an agent had already brought up to date said "merge conflict" for minutes."""
+    state = {"mergeable": False, "calls": 0}
+
+    class Host:
+        def call(self, method, path):
+            state["calls"] += 1
+            if state["mergeable"] == "down":
+                raise RuntimeError("GitHub didn't answer")
+            return {"state": "open", "mergeable": state["mergeable"], "head": {"sha": "h2"}, "base": {"sha": "b2", "ref": "main"}}, {}
+
+    monkeypatch.setattr(sync, "code_host", lambda p: Host())
+    task = api.factory_create_issue("demo", "Attach screenshots")["item_id"]
+    store.update_unlocked("demo", task, (store.READY,), status=store.IN_REVIEW, pr_number=23, conflicted=True, conflict_key="h1:b1")
+    other = api.factory_create_issue("demo", "No conflict here")["item_id"]
+    store.update_unlocked("demo", other, (store.READY,), status=store.IN_REVIEW, pr_number=24)
+
+    def flagged():
+        return next(i for i in api.factory_board("demo")["items"] if i["item_id"] == task)["conflicted"]
+
+    assert flagged() and state["calls"] == 1                    # it really conflicts; only the flagged one is asked about
+    assert flagged() and state["calls"] == 1                    # and not again on every refresh of the board
+    FactoryApi._factory_conflict_checks.clear()
+    state["mergeable"] = None                                   # GitHub is still working it out: no change
+    assert flagged()
+    FactoryApi._factory_conflict_checks.clear()
+    state["mergeable"] = "down"
+    assert flagged()
+    FactoryApi._factory_conflict_checks.clear()
+    state["mergeable"] = True                                   # the agent's rework has landed
+    assert api.factory_item("demo", task)["conflicted"] is False and not flagged()
+    assert "conflicted" not in store.get_item("demo", task)
+    assert [e["message"] for e in store.list_events("demo", task) if e["kind"] == "conflict"] == ["the pull request merges cleanly again"]
+    assert not any(n["kind"] == "conflict" for n in api.factory_overview()["needs"])
+    calls = state["calls"]
+    api.factory_board("demo")
+    assert state["calls"] == calls                              # nothing is flagged any more, so GitHub isn't asked

@@ -287,9 +287,10 @@ def cmd_retry(args) -> None:
 def cmd_cancel(args) -> None:
     _connect(args)
     project = _project(args.project)
-    if not sync.cancel(project, args.item, "cancelled from the CLI"):
-        _fail("that item is being worked on right now (or is already finished); pause the project, then cancel once the agent stops")
-    print(f"cancelled {args.item}")
+    stopped = sync.stop(project, args.item, "stopped from the CLI")
+    if not stopped:
+        _fail("that item is already finished")
+    print(f"cancelled {args.item}" + (" (its agent stops within a minute)" if stopped["was"] == "working" else ""))
 
 
 def _set_paused(args, paused: bool) -> None:

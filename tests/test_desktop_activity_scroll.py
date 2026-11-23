@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-sync_api = pytest.importorskip("playwright.sync_api")
+pytest.importorskip("playwright.sync_api")
 
 UI = Path(__file__).parent.parent / "desktop" / "ui"
 PROJECT = {"id": "demo", "repo_url": "https://github.com/acme/demo", "tracker": {"type": "github"}, "tracker_type": "github",
@@ -30,17 +30,6 @@ const backend = {
 window.pywebview = { api: new Proxy(backend, { get: (t, k) => t[k] || (async () => null) }) };
 """
 FEED = "document.querySelector('.f-feed')"
-
-
-@pytest.fixture(scope="module")
-def browser():
-    with sync_api.sync_playwright() as p:
-        try:
-            chromium = p.chromium.launch()
-        except sync_api.Error as e:
-            pytest.skip(f"no Chromium for Playwright: {str(e).splitlines()[0]}")
-        yield chromium
-        chromium.close()
 
 
 def open_activity(browser):

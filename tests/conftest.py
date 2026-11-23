@@ -120,3 +120,33 @@ def no_uv(monkeypatch):
     import shutil
     real = shutil.which
     monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: None if name == "uv" else real(name, *args, **kwargs))
+
+
+# Parts of the app rise into place when they first show. A page laid out for a test starts where they end up.
+ARRIVED = """document.addEventListener("DOMContentLoaded", () => {
+  const style = document.createElement("style");
+  style.textContent = "*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; }";
+  document.head.append(style);
+});"""
+
+
+@pytest.fixture(scope="module")
+def browser():
+    """A headless Chromium for the tests that lay the desktop app's real pages out. Skipped where
+    Playwright has no browser to run."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with sync_api.sync_playwright() as p:
+        try:
+            chromium = p.chromium.launch()
+        except sync_api.Error as e:
+            pytest.skip(f"no Chromium for Playwright: {str(e).splitlines()[0]}")
+        new_page = chromium.new_page
+
+        def arrived_page(**options):
+            page = new_page(**options)
+            page.add_init_script(ARRIVED)
+            return page
+
+        chromium.new_page = arrived_page
+        yield chromium
+        chromium.close()

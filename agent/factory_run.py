@@ -165,6 +165,7 @@ class Run:
         self.started = time.time()
         self.active_at = self.started         # when the model last produced anything, steps or not
         self.turn_usage: dict = {}            # tokens of the turn in progress; folded into self.tokens when it ends
+        self.clone_seconds = 0.0              # the main checkout and the related repositories
 
     def setting(self, key: str):
         return project_setting(self.project, key)
@@ -399,11 +400,16 @@ async def _implement(run: Run) -> None:
 
     setup, check_list, source = checks.load(root, project)
     timeout = run.setting("check_timeout_seconds")
-    setup_problems = []
+    setup_problems, installs = [], []
     for command in setup:
         result = await asyncio.to_thread(checks.run, command, root, checks.SETUP_TIMEOUT_SECONDS)
+        installs.append({"command": command, "seconds": result.seconds, "ok": result.passed})
         if not result.passed:
             setup_problems.append(f"$ {command}\n{checks._clip(result.stderr or result.stdout, 1500)}")
+    # How long the sandbox took to become usable, step by step: the part of a run nobody sees otherwise.
+    run.note("setup", f"cloned in {run.clone_seconds:.0f}s; dependencies installed in {sum(i['seconds'] for i in installs):.0f}s"
+             + (f" ({len(setup_problems)} of {len(setup)} commands failed)" if setup_problems else ""),
+             clone_seconds=run.clone_seconds, installs=installs)
     # What the checks do before the agent touches anything. Passes an earlier run recorded for exactly this
     # code are reused, which is most of the wait before the agent starts; the rest are run now.
     cache_key = baseline_cache.key(root, setup, check_list, timeout)
@@ -682,6 +688,7 @@ async def run(payload: dict) -> None:
             missing = [f"{r['name']} ({r['error']})" for r in related if not r["ok"]]
             task.note("related", f"related repositories for context: {', '.join(r['name'] for r in related if r['ok']) or 'none'}"
                       + (f"; couldn't clone {'; '.join(missing)}" if missing else ""))
+        task.clone_seconds = round(time.time() - task.started, 1)
         if task.item.get("kind") == "prd":
             await _plan(task)
         else:

@@ -149,3 +149,18 @@ def test_a_python_projects_test_tools_are_installed_with_it(tmp_path):
     # No extras, no tests: nothing extra. A manifest that doesn't parse is treated as having none.
     _write(tmp_path / "plain", {"pyproject.toml": "[build-system]\n[project.optional-dependencies\n"})
     assert checks.detect(tmp_path / "plain")[0] == ["pip install -q -e ."]
+
+
+def test_python_dependencies_are_installed_with_uv_when_the_sandbox_has_it(tmp_path, monkeypatch):
+    _write(tmp_path, {"pyproject.toml": "[build-system]\n[project]\nname = 'x'\n[project.optional-dependencies]\ndev = ['pytest']\n",
+                      "requirements.txt": "boto3\n", "tests/test_a.py": ""})
+    monkeypatch.setattr(checks.shutil, "which", lambda name, *a, **k: "/usr/local/bin/uv" if name == "uv" else None)
+    # pip is still there behind each one, for a project uv won't install.
+    assert checks.detect(tmp_path)[0] == [
+        "uv pip install -q -r requirements.txt || pip install -q -r requirements.txt",
+        "uv pip install -q -e '.[dev]' || pip install -q -e '.[dev]'",
+        "python -c 'import pytest' 2>/dev/null || uv pip install -q pytest || pip install -q pytest",
+    ]
+    # Setup a project wrote itself is run as written.
+    setup, _, _ = checks.load(tmp_path, {"setup": ["pip install -q legacy-thing"]})
+    assert setup[-1] == "pip install -q legacy-thing"

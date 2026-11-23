@@ -37,6 +37,11 @@ RUN playwright install --with-deps chromium \
 # configure it; repos bring their other dev tools via their own manifests.
 RUN pip install --no-cache-dir ruff
 
+# uv installs a repo's Python dependencies at the start of every task, several times faster than pip
+# (agent/checks.py falls back to pip). There is no virtualenv here: it installs into the image's Python.
+RUN pip install --no-cache-dir uv
+ENV UV_SYSTEM_PYTHON=1
+
 COPY agent ./agent
 # Shared with the orchestration Lambdas: the work-item store (locks), tracker
 # adapters and planner that unattended factory runs use from inside the sandbox.

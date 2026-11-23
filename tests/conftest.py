@@ -111,3 +111,12 @@ def fresh_desktop_caches():
     """What the desktop app remembers between calls (the backlog, issues it just closed) is kept on the class."""
     from desktop.factory_api import FactoryApi
     FactoryApi._factory_backlogs, FactoryApi._factory_closed, FactoryApi._factory_conflict_checks = {}, {}, {}
+
+
+@pytest.fixture(autouse=True)
+def no_uv(monkeypatch):
+    """Check detection prefers uv when the machine has it (agent/checks.py). Tests see a machine
+    without it, whatever is installed here, so the commands they expect are the same everywhere."""
+    import shutil
+    real = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: None if name == "uv" else real(name, *args, **kwargs))

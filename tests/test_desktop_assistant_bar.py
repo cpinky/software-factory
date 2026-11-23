@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-sync_api = pytest.importorskip("playwright.sync_api")
+pytest.importorskip("playwright.sync_api")
 
 UI = Path(__file__).parent.parent / "desktop" / "ui"
 WIDTHS = [900, 640, 520, 460, 400, 340, 300, 260]   # the panel; 260px is the narrowest it gets (--board-min)
@@ -44,17 +44,6 @@ MEASURE = """() => {
   return { height: document.querySelector(".as-bar").getBoundingClientRect().height, cut: ws.scrollWidth > ws.clientWidth,
            label: box(".as-model label"), select: box("#as-model"), input: box("#as-model-id"), path: box("#as-ws"), reset: box("#as-reset") };
 }"""
-
-
-@pytest.fixture(scope="module")
-def browser():
-    with sync_api.sync_playwright() as p:
-        try:
-            chromium = p.chromium.launch()
-        except sync_api.Error as e:
-            pytest.skip(f"no Chromium for Playwright: {str(e).splitlines()[0]}")
-        yield chromium
-        chromium.close()
 
 
 def open_chat(browser, item="", scheme="light"):

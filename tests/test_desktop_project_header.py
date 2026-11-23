@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-sync_api = pytest.importorskip("playwright.sync_api")
+pytest.importorskip("playwright.sync_api")
 
 UI = Path(__file__).parent.parent / "desktop" / "ui"
 # The main panel with the item panel closed. 624px is the narrowest it gets: the window's minimum
@@ -71,17 +71,6 @@ MEASURE = """async (width) => {
     labels: [...meta.children].map((el) => ({ text: el.textContent.trim(), ...box(el), lines: lines(el), cut: el.scrollWidth > el.clientWidth })),
   };
 }"""
-
-
-@pytest.fixture(scope="module")
-def browser():
-    with sync_api.sync_playwright() as p:
-        try:
-            chromium = p.chromium.launch()
-        except sync_api.Error as e:
-            pytest.skip(f"no Chromium for Playwright: {str(e).splitlines()[0]}")
-        yield chromium
-        chromium.close()
 
 
 def open_project(browser, project=NO_LIMIT, scheme="light", drawer=False, home=False):

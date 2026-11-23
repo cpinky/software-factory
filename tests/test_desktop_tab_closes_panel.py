@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-sync_api = pytest.importorskip("playwright.sync_api")
+pytest.importorskip("playwright.sync_api")
 
 UI = Path(__file__).parent.parent / "desktop" / "ui"
 TABS = ["board", "assistant", "activity", "settings"]   # in the order of ⌘1 to ⌘4; "settings" is Configuration
@@ -69,17 +69,6 @@ WATCH = """() => {
   for (const id of ["#f-tabs", "#f-body"]) seen.observe(document.querySelector(id), { childList: true });
   window.unwatch = () => { seen.disconnect(); return window.order; };
 }"""
-
-
-@pytest.fixture(scope="module")
-def browser():
-    with sync_api.sync_playwright() as p:
-        try:
-            chromium = p.chromium.launch()
-        except sync_api.Error as e:
-            pytest.skip(f"no Chromium for Playwright: {str(e).splitlines()[0]}")
-        yield chromium
-        chromium.close()
 
 
 def open_project(browser, narrow=False):

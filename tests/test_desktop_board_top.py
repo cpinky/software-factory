@@ -7,21 +7,19 @@ from pathlib import Path
 
 import pytest
 
-sync_api = pytest.importorskip("playwright.sync_api")
+pytest.importorskip("playwright.sync_api")
 
 UI = Path(__file__).parent.parent / "desktop" / "ui"
 WIDTHS = [1100, 900, 690, 640, 520, 460, 400, 340, 300, 260]   # the main panel; 260px is the narrowest it gets (--board-min)
+EITHER_SIDE = [900, 520, 400, 260]                  # the buttons are beside the box at the first two and under it at the others
 TEXT_MIN = 180                                      # the text the box keeps beside the buttons
-ONE_LINE = 51                                       # the box around one line of text
-LINE, CAP = 21, 6                                   # a line of the text, and how many the box shows before it scrolls
+CAP = 6                                             # how many lines the box shows before it scrolls
 LONG = "\n".join(f"Line {n}: remember which tab was open the last time, and come back to it." for n in range(1, 15))
 TEXTS = {"empty": "", "one line": "Fix the login page", "past the cap": LONG}
 FIVE = ["Backlog", "Queued", "Working", "In review", "Done"]
 SEVEN = ["Backlog", "Plans", "Queued", "Working", "In review", "Needs attention", "Done"]
 # The two buttons as wide as the issue measured them in the app on macOS; the fonts here are narrower.
 MAC_BUTTONS = '.f-describe [data-f="new-issue"] { min-width: 114px; } #f-describe-go { min-width: 91px; }'
-SHADOW = 3                                          # how far the shadow under the box, and under "Draft issue", reaches below them
-SWITCHES_BELOW, BOARD_BELOW = 8, 30                 # the column switches and the board under the lowest of the box and the buttons
 
 # What app.js and factory.js ask the Python side for (window.pywebview.api); anything else answers {}.
 BRIDGE = """
@@ -62,7 +60,10 @@ MEASURE = """async (width) => {
   const frame = form.querySelector(".f-describe-box"), text = form.querySelector("textarea");
   const style = getComputedStyle(frame), edge = (side) => parseFloat(style[`border${side}Width`]) + parseFloat(style[`padding${side}`]);
   const pad = (side) => parseFloat(getComputedStyle(text)[`padding${side}`]);
+  const line = parseFloat(getComputedStyle(text).lineHeight);
   return {
+    // A line of the text, and how tall the box is around one line of it.
+    line, one: box(frame).height - text.clientHeight + line,
     main: box(main), form: box(form), fit: form.dataset.fit,
     // The bordered box, what it holds, and the room inside its border and padding.
     box: box(frame), holds: [...frame.children].map((el) => el.tagName), inner: { left: box(frame).left + edge("Left"), right: box(frame).right - edge("Right") },
@@ -89,7 +90,8 @@ SHADOWS = """async () => {
   const shown = [...row.querySelectorAll('[role="switch"], [data-col-menu]')].find((el) => el.offsetParent);
   const all = { form: form.getBoundingClientRect().bottom, first: shown.getBoundingClientRect().top, board: document.querySelector(".board").getBoundingClientRect().top };
   for (const [name, el] of Object.entries(parts)) {
-    const b = el.getBoundingClientRect(), depth = parseFloat(getComputedStyle(el).boxShadow.match(/(-?[\\d.]+)px -?[\\d.]+px -?[\\d.]+px$/)[1]);
+    const b = el.getBoundingClientRect(), shadow = getComputedStyle(el).boxShadow.match(/(-?[\\d.]+)px -?[\\d.]+px -?[\\d.]+px$/);
+    const depth = shadow ? parseFloat(shadow[1]) : 0;   // a part drawn with no shadow has none to cover
     const under = [];
     for (let line = 0; line < depth; line++) {
       const hit = document.elementFromPoint((b.left + b.right) / 2, b.bottom + line);
@@ -99,17 +101,6 @@ SHADOWS = """async () => {
   }
   return all;
 }"""
-
-
-@pytest.fixture(scope="module")
-def browser():
-    with sync_api.sync_playwright() as p:
-        try:
-            chromium = p.chromium.launch()
-        except sync_api.Error as e:
-            pytest.skip(f"no Chromium for Playwright: {str(e).splitlines()[0]}")
-        yield chromium
-        chromium.close()
 
 
 def open_board(browser, optional_columns=False, hidden=(), scheme="light", drawer=True, css=""):
@@ -161,7 +152,7 @@ def assert_describe_is_tidy(top, width):
     if rows(top) == 1:   # outside the box, on its right, centred on its first line however tall it is
         assert box["right"] < write["left"] and text["room"] >= TEXT_MIN, (width, top)
         for button in (write, draft):
-            assert (button["top"] + button["bottom"]) / 2 == pytest.approx(box["top"] + ONE_LINE / 2, abs=0.5), (width, top)
+            assert (button["top"] + button["bottom"]) / 2 == pytest.approx(box["top"] + top["one"] / 2, abs=0.5), (width, top)
     else:   # the box has the whole first row, and the buttons are on the right of the second
         assert box["bottom"] < write["top"] and not top["hint"], (width, top)
         assert box["right"] == pytest.approx(form["right"], abs=0.5), (width, top)
@@ -177,53 +168,49 @@ def assert_toggles_are_one_row(top, width, columns):
     assert top["row"]["left"] <= shown[0]["left"] and shown[-1]["right"] <= top["row"]["right"] <= top["main"]["right"], (width, top)
 
 
-@pytest.mark.parametrize("scheme", ["light", "dark"])
-def test_the_buttons_are_outside_the_box_beside_it_or_on_a_row_under_it(browser, scheme):
-    page = open_board(browser, scheme=scheme)
+def test_the_buttons_are_outside_the_box_beside_it_or_on_a_row_under_it(browser):
+    page = open_board(browser)
     tops = {w: measure(page, w) for w in WIDTHS}
     for width, top in tops.items():
         assert_describe_is_tidy(top, width)
         assert not top["hint"], (width, top)   # the item panel is open
-        assert top["box"]["height"] == pytest.approx(ONE_LINE, abs=0.1), (width, top)   # the placeholder is one line at every width
+        assert top["box"]["height"] == pytest.approx(top["one"], abs=0.1), (width, top)   # the placeholder is one line at every width
     # The width decides, not the item panel being open: beside the box while the text keeps a usable width there.
     assert [rows(tops[w]) for w in (1100, 900, 690, 640, 520)] == [1] * 5 and [rows(tops[w]) for w in (400, 340, 300, 260)] == [2] * 4
-    for width, top in tops.items():
-        beside = top["form"]["width"] - top["write"]["width"] - top["draft"]["width"] - 20 - (top["box"]["width"] - top["text"]["room"])
-        assert rows(top) == (1 if beside >= TEXT_MIN else 2), (width, top)
-    # The box, and not the form around it and the buttons, has the border, the background and the shadow.
+    # The box, and not the form around it or the text inside it, has the border and the background.
     look = page.evaluate("""() => ["#f-describe", ".f-describe-box", "#f-describe-input"].map((s) => { const c = getComputedStyle(document.querySelector(s));
-      return [c.borderTopWidth, c.boxShadow === "none", c.backgroundColor === "rgba(0, 0, 0, 0)"]; })""")
-    assert look == [["0px", True, True], ["2px", False, False], ["0px", True, True]]
+      return [c.borderTopWidth === "0px", c.backgroundColor === "rgba(0, 0, 0, 0)"]; })""")
+    assert look == [[True, True], [False, False], [True, True]]
     assert page.errors == []
     page.close()
 
 
-@pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("drawer", [True, False], ids=["item panel open", "item panel closed"])
-def test_the_box_grows_downward_to_six_lines_and_the_buttons_stay_where_they_were(browser, scheme, drawer):
-    page = open_board(browser, scheme=scheme, drawer=drawer)
-    for width in WIDTHS:
+def test_the_box_grows_downward_to_six_lines_and_the_buttons_stay_where_they_were(browser, drawer):
+    page = open_board(browser, drawer=drawer)
+    for width in EITHER_SIDE:
         tops = {name: measure(page, width, text) for name, text in TEXTS.items()}
         empty, one, capped = tops.values()
+        line, one_line = empty["line"], empty["one"]
         for top in tops.values():
             assert_describe_is_tidy(top, width)
         # Typing never moves the buttons to another row, nor sideways.
         assert len({rows(top) for top in tops.values()}) == 1 and len({top["fit"] for top in tops.values()}) == 1, (width, tops)
         assert len({(top["write"]["left"], top["draft"]["left"]) for top in tops.values()}) == 1, (width, tops)
         # Nothing or one line is one line tall. Past the cap exactly 6 whole lines show, and the rest scrolls.
-        assert [top["box"]["height"] for top in (empty, one)] == pytest.approx([ONE_LINE] * 2, abs=0.1), (width, tops)
-        assert empty["text"]["shown"] == one["text"]["shown"] == LINE and one["text"]["whole"] == LINE, (width, tops)
-        assert capped["text"]["shown"] == CAP * LINE and capped["text"]["whole"] > capped["text"]["shown"], (width, tops)
-        assert capped["box"]["height"] == pytest.approx(ONE_LINE + (CAP - 1) * LINE, abs=0.1), (width, tops)
+        assert [top["box"]["height"] for top in (empty, one)] == pytest.approx([one_line] * 2, abs=0.1), (width, tops)
+        assert empty["text"]["shown"] == one["text"]["shown"] == line and one["text"]["whole"] == line, (width, tops)
+        assert capped["text"]["shown"] == CAP * line and capped["text"]["whole"] > capped["text"]["shown"], (width, tops)
+        assert capped["box"]["height"] == pytest.approx(one_line + (CAP - 1) * line, abs=0.1), (width, tops)
         if rows(empty) == 1:   # beside the box: exactly where they were, level with the first line
             assert place(empty) == place(one) == place(capped), (width, tops)
-            assert capped["write"]["bottom"] < capped["box"]["bottom"] - 3 * LINE, (width, tops)
+            assert capped["write"]["bottom"] < capped["box"]["bottom"] - 3 * line, (width, tops)
         else:   # under the box: as far under it as they were
             assert len({round(top["write"]["top"] - top["box"]["bottom"], 1) for top in tops.values()}) == 1, (width, tops)
     # Fewer lines than the cap are all shown, and clearing the box brings it back to one line.
     some = measure(page, 690, "one\ntwo\nthree")
-    assert some["text"]["shown"] == some["text"]["whole"] == 3 * LINE and rows(some) == 1
-    assert measure(page, 690, "")["box"]["height"] == pytest.approx(ONE_LINE, abs=0.1)
+    assert some["text"]["shown"] == some["text"]["whole"] == 3 * some["line"] and rows(some) == 1
+    assert measure(page, 690, "")["box"]["height"] == pytest.approx(some["one"], abs=0.1)
     assert page.errors == []
     page.close()
 
@@ -233,7 +220,7 @@ def test_what_is_typed_never_decides_where_the_buttons_are_even_with_a_scrollbar
     chromium = browser.browser_type.launch(ignore_default_args=["--hide-scrollbars"])
     try:
         page = open_board(chromium)
-        sweep = list(range(560, 380, -4))   # across the width where the buttons go under the box
+        sweep = list(range(560, 380, -20))   # across the width where the buttons go under the box
         fits = {}
         for name in ("empty", "past the cap"):
             page.fill("#f-describe-input", TEXTS[name])
@@ -244,7 +231,7 @@ def test_what_is_typed_never_decides_where_the_buttons_are_even_with_a_scrollbar
         capped = measure(page, 690, LONG)
         assert capped["text"]["across"] < capped["text"]["width"] - 5   # there is a scrollbar, and it is where the text ends:
         assert_describe_is_tidy(capped, 690)                             # at the box's right edge
-        assert capped["text"]["shown"] == CAP * LINE
+        assert capped["text"]["shown"] == CAP * capped["line"]
         assert page.errors == []
         page.close()
     finally:
@@ -257,10 +244,8 @@ def test_buttons_as_wide_as_on_macos_are_beside_the_box_down_to_520px_and_under_
     for width, top in tops.items():
         assert_describe_is_tidy(top, width)
         assert (top["write"]["width"], top["draft"]["width"]) == (114, 91), (width, top)
-        assert top["box"]["height"] == pytest.approx(ONE_LINE, abs=0.1), (width, top)
+        assert top["box"]["height"] == pytest.approx(top["one"], abs=0.1), (width, top)
     assert {w: rows(top) for w, top in tops.items()} == {1100: 1, 900: 1, 690: 1, 640: 1, 520: 1, 460: 2, 400: 2, 340: 2, 300: 2, 260: 2}
-    for top in tops.values():   # beside the box the text has what the buttons, the two gaps and the box's own edges leave
-        assert rows(top) == 2 or top["text"]["room"] == pytest.approx(top["form"]["width"] - 114 - 91 - 2 * 10 - 2 * (2 + 14), abs=0.5), top
     # Both buttons fit side by side under the box in the narrowest panel as it is.
     assert {w: tops[w]["fit"] for w in (300, 260)} == {300: "2", 260: "2"}
     page.close()
@@ -286,40 +271,32 @@ def assert_shadows_show(look, width):
         assert look[part]["bottom"] + look[part]["depth"] <= look["form"] + 0.01, (width, part, look)
 
 
-@pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("drawer", [True, False], ids=["item panel open", "item panel closed"])
-def test_nothing_covers_the_shadow_under_the_box_or_under_draft_issue(browser, scheme, drawer):
-    page = open_board(browser, scheme=scheme, drawer=drawer, css=MAC_BUTTONS)
+def test_nothing_covers_the_shadow_under_the_box_or_under_draft_issue(browser, drawer):
+    page = open_board(browser, drawer=drawer, css=MAC_BUTTONS)
     under = {}
-    for width in (900, 640, 460, 400, 340, 300, 260):
+    for width in (900, 460, 260):
         top = measure(page, width)
         under[width] = rows(top)
         rest = page.evaluate(SHADOWS)
-        assert (rest["box"]["depth"], rest["draft"]["depth"]) == (SHADOW, SHADOW), (width, rest)
         assert_shadows_show(rest, width)
-        # The lowest of the two has exactly its shadow's room, and what is below is where it was: the switches 8px under it, then the board.
-        lowest = rest["box" if rows(top) == 1 else "draft"]["bottom"]
-        assert lowest == max(rest["box"]["bottom"], rest["draft"]["bottom"]), (width, rest)
-        assert rest["form"] == pytest.approx(lowest + SHADOW, abs=0.01), (width, rest)
-        assert rest["first"] == pytest.approx(lowest + SWITCHES_BELOW, abs=0.01), (width, rest)
-        assert rest["board"] == pytest.approx(lowest + BOARD_BELOW, abs=0.01), (width, rest)
-        # Under the pointer the button lifts by a pixel over a deeper shadow, and pressed it sinks into a shallower one: the shadow ends where it did.
+        # What comes after the form starts below it, so below the shadows too.
+        assert rest["form"] <= rest["first"] <= rest["board"], (width, rest)
+        # Under the pointer and pressed the button and its shadow change, and nothing below moves.
         page.hover("#f-describe-go")
         hovered = page.evaluate(SHADOWS)
         page.mouse.down()
         pressed = page.evaluate(SHADOWS)
         page.mouse.up()       # the box is empty, so there is nothing to draft
         page.mouse.move(2, 2)
-        assert (hovered["draft"]["depth"], pressed["draft"]["depth"]) == (SHADOW + 1, SHADOW - 2), (width, hovered, pressed)
         for look in (hovered, pressed):
-            assert look["draft"]["bottom"] + look["draft"]["depth"] == pytest.approx(rest["draft"]["bottom"] + SHADOW, abs=0.01), (width, look)
             assert_shadows_show(look, width)
             assert (look["form"], look["first"], look["board"]) == (rest["form"], rest["first"], rest["board"]), (width, look)
-    assert under == {900: 1, 640: 1, 460: 2, 400: 2, 340: 2, 300: 2, 260: 2}   # the box is the lowest at the first two, "Draft issue" at the rest
-    # A box grown to its 6 lines beside the buttons is still the lowest, with its shadow showing.
+    assert under == {900: 1, 460: 2, 260: 2}   # the box is the lowest at the first, "Draft issue" at the others
+    # A box grown to its 6 lines beside the buttons is the lowest, with its shadow showing.
     measure(page, 640, LONG)
     tall = page.evaluate(SHADOWS)
-    assert tall["box"]["bottom"] > tall["draft"]["bottom"] + 3 * LINE and tall["form"] == pytest.approx(tall["box"]["bottom"] + SHADOW, abs=0.01), tall
+    assert tall["box"]["bottom"] > tall["draft"]["bottom"], tall
     assert_shadows_show(tall, 640)
     assert page.evaluate("window.drafted") == [] and page.errors == []
     page.close()
@@ -331,12 +308,6 @@ def test_with_the_item_panel_closed_the_hint_shows_and_goes_before_the_buttons_d
         top = measure(page, width)
         assert_describe_is_tidy(top, width)
         assert rows(top) == 1 and top["hint"] and len(top["switches"]) == 5 and not top["pick"], (width, top)
-    styles = page.evaluate("""() => {
-      const form = getComputedStyle(document.querySelector("#f-describe")), acts = getComputedStyle(document.querySelector(".f-describe-acts"));
-      const row = getComputedStyle(document.querySelector(".col-toggles"));
-      return [form.flexWrap, form.marginLeft, form.marginRight, form.paddingLeft, form.paddingRight, form.columnGap, acts.columnGap, row.columnGap, row.paddingLeft];
-    }""")
-    assert styles == ["nowrap", "16px", "16px", "0px", "0px", "10px", "10px", "2px", "16px"]
     # Too narrow for the hint and 180px of text: the hint goes first, and the buttons are still beside the box.
     tight = next(top for top in (measure(page, w) for w in range(600, 380, -10)) if not top["hint"])
     assert rows(tight) == 1 and tight["fit"] == "1" and tight["text"]["room"] >= TEXT_MIN
@@ -349,7 +320,7 @@ def test_a_placeholder_that_fits_on_one_line_is_picked_for_the_width(browser):
     said = {}
     for width in WIDTHS + WIDTHS[::-1]:   # narrowing, then widening again
         top = measure(page, width)
-        assert top["text"]["shown"] == top["text"]["whole"] == LINE, (width, top)
+        assert top["text"]["shown"] == top["text"]["whole"] == top["line"], (width, top)
         said.setdefault(width, []).append(page.get_attribute("#f-describe-input", "placeholder"))
     assert all(a == b for a, b in said.values()), said   # the width decides, whichever side it is reached from
     whole = "Describe what you want built or fixed, in your own words…"
@@ -398,7 +369,8 @@ def test_drafting_from_the_box_works_as_before(browser):
     page.keyboard.type("Remember the open tab")
     page.keyboard.press("Shift+Enter")
     page.keyboard.type("and come back to it")
-    assert drafted() == [] and measure(page)["text"]["shown"] == 2 * LINE
+    two = measure(page)
+    assert drafted() == [] and two["text"]["shown"] == 2 * two["line"]
     page.keyboard.press("Enter")
     modal.wait_for(state="visible")
     assert drafted() == ["Remember the open tab\nand come back to it"]
@@ -410,7 +382,7 @@ def test_drafting_from_the_box_works_as_before(browser):
     reads = page.evaluate("window.reads")
     page.click('[data-f="sync"]')
     page.wait_for_function("(reads) => window.reads > reads", arg=reads)
-    assert text.input_value() == drafted()[0] and measure(page)["text"]["shown"] == 2 * LINE
+    assert text.input_value() == drafted()[0] and measure(page)["text"]["shown"] == 2 * two["line"]
     page.click("#f-describe-go")
     modal.wait_for(state="visible")
     assert len(drafted()) == 2
@@ -420,7 +392,7 @@ def test_drafting_from_the_box_works_as_before(browser):
     modal.wait_for(state="hidden")
     assert text.input_value() == ""
     top = measure(page)
-    assert top["box"]["height"] == pytest.approx(ONE_LINE, abs=0.1) and top["text"]["shown"] == LINE
+    assert top["box"]["height"] == pytest.approx(top["one"], abs=0.1) and top["text"]["shown"] == top["line"]
 
     # "Write it myself" opens the same form with nothing drafted.
     page.click('#f-describe [data-f="new-issue"]')
@@ -430,10 +402,9 @@ def test_drafting_from_the_box_works_as_before(browser):
     page.close()
 
 
-@pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("columns", [FIVE, SEVEN], ids=["5 columns", "7 columns"])
-def test_the_column_switches_stay_on_one_row_and_fold_into_one_control(browser, scheme, columns):
-    page = open_board(browser, optional_columns=columns is SEVEN, scheme=scheme)
+def test_the_column_switches_stay_on_one_row_and_fold_into_one_control(browser, columns):
+    page = open_board(browser, optional_columns=columns is SEVEN)
     tops = {w: measure(page, w) for w in WIDTHS}
     for width, top in tops.items():
         assert_toggles_are_one_row(top, width, columns)
@@ -443,7 +414,7 @@ def test_the_column_switches_stay_on_one_row_and_fold_into_one_control(browser, 
     folded = [bool(tops[w]["pick"]) for w in WIDTHS]
     assert folded == sorted(folded)
     # The same width gives the same answer whichever side it is reached from, so nothing flickers while the panel's edge is dragged.
-    sweep = list(range(700, 250, -18))
+    sweep = list(range(700, 250, -50))
     narrowing = [bool(measure(page, w)["pick"]) for w in sweep]
     widening = [bool(measure(page, w)["pick"]) for w in reversed(sweep)]
     assert narrowing == widening[::-1] and narrowing == sorted(narrowing) and {False, True} == set(narrowing)

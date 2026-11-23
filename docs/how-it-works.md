@@ -637,6 +637,23 @@ they run, until it is merged.
   browser client and needs only Chrome.
 - `tests/conftest.py` sets the environment before anything imports the factory, including
   `FACTORY_REGION`, which the sandbox sets and the code prefers over `AWS_REGION`.
+- `tests/conftest.py` also has the one `browser` fixture the page tests share. Every page it opens
+  starts with the app's entrance animations already finished: Playwright waits for an element to
+  stop moving before it clicks it, which cost each test about a second.
+
+The page tests run in the sandbox (the image has Chromium) and are skipped on a Mac without
+Playwright's browser, so a change to the interface or to these tests has to be run in the image
+before it is merged: `docker build --platform linux/arm64 -t sf-sandbox-test .`, then `pytest` in a
+container with a clean export of the repo. The suite takes about 55 seconds there.
+
+**Keeping the suite fast matters more here than in most projects.** A run executes the project's
+checks for the baseline, for every `run_checks` call the agent makes, and for every verify round:
+five to ten times per item. Layout tests are where the time goes, so they follow three rules:
+
+- One colour scheme, unless colour is what the test is about.
+- Assert what the user needs (nothing overlaps, it stays on one row, the text is inside its card),
+  with sizes read from the page. No pixel constants for decoration such as shadows, gaps or padding.
+- Measure a few widths on either side of each breakpoint, not a sweep.
 
 ## 19. Timings and limits
 

@@ -42,7 +42,7 @@ Three programs share one DynamoDB table.
 | --- | --- | --- | --- |
 | The orchestrator | Three Lambda functions | `factory/` | Reads the tracker, decides what runs, starts and stops sandboxes |
 | The sandbox | One AgentCore Runtime session per task | `agent/` (plus `factory/`) | Does one task: clone, code, check, review, publish |
-| The clients | Your Mac | `desktop/`, `cli/` | Show the table, and change it when you steer |
+| The clients | Your Mac | `desktop/`, `cli/` | Show the table, and change it when you steer: the desktop app, the CLI, and the Claude Code connector |
 
 None of them calls another directly, with one exception: the orchestrator starts a sandbox with one
 `InvokeAgentRuntime` call and waits only for it to say "accepted". After that the sandbox and the
@@ -494,8 +494,7 @@ Things in it that aren't obvious:
   the board, check the repo out, read and search code, run commands (each waits for approval), load
   a local page in a headless browser (`browser.py`), read a project's stored settings with secrets
   redacted. It can draft issues from a conversation. It never edits the factory's work.
-- **The MCP server** (`mcp_server.py`) exposes the same `FactoryApi` over stdio so Claude Code can
-  see the board and file issues. It has no tool that edits code.
+- **The Claude Code connector** (`mcp_server.py`) has its own part below.
 - **Notifications** (`notifier.py`). `osascript display notification` is attributed to Script
   Editor, so the app builds a tiny helper app of its own in `~/.cloudagent/notifier/` and posts
   through it. Clicking a notification starts the helper with nothing to post; it brings the window
@@ -503,6 +502,44 @@ Things in it that aren't obvious:
 - **The demo server** (`python -m desktop.dev_server`) serves the real UI over the real `Api` on a
   pretend factory: moto for AWS, no network, a throwaway home folder. It is for reproducing UI
   behaviour in a browser, by hand or from a test.
+
+### The Claude Code connector
+
+`desktop/mcp_server.py`. It lets Claude Code (or any MCP client) in your own terminal see the board
+and hand work to the agents, without the desktop app being open.
+
+- **What it is.** An MCP server that Claude Code starts as a subprocess. It speaks JSON-RPC over
+  stdio, one message per line. It needs no dependencies beyond the app's own.
+- **Connecting it.** The app's Settings shows the command (`FactoryApi.factory_mcp_command`), built
+  from the Python the app itself is running, so it points at the right environment:
+  `claude mcp add --scope user software-factory -- <python> -m desktop.mcp_server`.
+- **It is the desktop app's API, not a second implementation.** `Factory` subclasses `FactoryApi`
+  and reads the same `~/.cloudagent/config.json` for the AWS profile and region. An issue filed
+  from Claude Code goes through `factory_create_issue`, exactly as one filed from the app does.
+- **Five tools.**
+
+  | Tool | Calls | Starts agent work |
+  | --- | --- | --- |
+  | `list_projects` | `factory_overview` | no |
+  | `list_items` | `factory_board` | no |
+  | `get_item` | `factory_item` (with the last 15 history entries) | no |
+  | `create_issue` | `factory_create_issue` | only with `queue=true` |
+  | `tell_agent` | `factory_tell_agent` | yes: a note to a working agent, or a rework once in review or failed |
+
+- **No tool edits code.** That is deliberate. Changes are made by the agents in their sandboxes,
+  behind the checks and the reviewer. The server's instructions tell the client to file an issue
+  or send instructions and not to edit a factory project itself.
+- **Confirmation.** The two tools that can start paid work say so in their descriptions and ask the
+  client to get the person's go-ahead. `create_issue` refuses a call without an explicit `queue`
+  value, so "hand it to the agents now, or backlog only" is always the person's choice. The three
+  reading tools are marked read-only so a client can skip its own prompt for them.
+- **`project` is optional** when the factory has one project; with several, the error lists them.
+- **Errors are for the model to read.** A failed tool call comes back as a normal result with
+  `isError` set and the reason as text, so the client can act on it. Only an unknown method is a
+  protocol error.
+- **stdout belongs to the protocol.** `main()` points `sys.stdout` at stderr before anything else
+  runs, so a library that prints can't corrupt the message stream.
+- Tested in `tests/test_mcp_server.py`.
 
 ## 17. Deployment
 

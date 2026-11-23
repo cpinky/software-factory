@@ -208,7 +208,7 @@ tracker, so pull requests and CI always go through `trackers/github.py`.
   AgentCore starts the container image in its own isolated microVM for that session. That is why
   one fixed workspace path (`/app/workspace`) is safe.
 - **The image is the whole sandbox.** Python 3.12, Node 22, git, build tools, headless Chromium (for
-  screenshots), ruff, and the `agent/` and `factory/` code. A repo's own dependencies are installed
+  screenshots), ruff, uv, and the `agent/` and `factory/` code. A repo's own dependencies are installed
   at the start of each run.
 - **The contract.** The container serves `POST /invocations` and `GET /ping` on port 8080
   (`BedrockAgentCoreApp`).
@@ -314,6 +314,15 @@ the way to supply the one thing a sandbox is missing without spelling out every 
 For Python, detection installs the project with its conventional test extras (`dev`, `test`, ...),
 its dependency groups, and pytest itself if the repo lists it nowhere. The checks run the tests, so
 the tools have to be there.
+
+Those installs run at the start of every task, so detection uses `uv pip install` when the sandbox
+has uv, with the same `pip install` behind it (`uv ... || pip ...`) for a project uv won't install.
+The image sets `UV_SYSTEM_PYTHON=1` because there is no virtualenv in it. In the sandbox's base
+image this repo's install took 1.8 seconds with uv against 4.3 to 5.2 with pip, from an empty cache
+both times. Setup commands a project wrote itself are run exactly as written.
+
+Each run records how long this took: a `setup` entry in the item's history with the clone time and
+each install command's time.
 
 **How a check runs.** `bash -lc <command>` in the checkout, its own process group, stdout and
 stderr kept apart, killed as a group on timeout (`check_timeout_seconds`, 900).
@@ -605,7 +614,8 @@ Every project setting has a default in `factory/config.py` and can be overridden
 
 Measured on this repo in November 2026, from claim to the agent's first prompt: the sandbox
 accepting the task took 1 to 3 seconds, clone and install about 10, and the baseline test run 94 to
-144. The baseline cache exists because of that last number.
+144. The baseline cache exists because of that last number, and the move to uv because of the one
+before it. Clone and install weren't recorded separately then; the `setup` history entry now does.
 
 ## 20. Things that are easy to get wrong
 

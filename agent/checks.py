@@ -15,6 +15,7 @@ Where the checks come from, first match wins:
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import time
@@ -121,18 +122,27 @@ def _node(root: Path) -> tuple[list[str], list[Check]]:
     return [install], checks
 
 
+def _pip(what: str) -> str:
+    """The command that installs `what` (pip's own arguments) into the sandbox's Python. With uv in the
+    image it goes first: it resolves, downloads and builds several times faster, and this runs at the
+    start of every task. pip stays as the fallback for the odd project uv won't install."""
+    if shutil.which("uv"):
+        return f"uv pip install -q {what} || pip install -q {what}"
+    return f"pip install -q {what}"
+
+
 def _python(root: Path) -> tuple[list[str], list[Check]]:
     pyproject = _read(root / "pyproject.toml")
     setup_cfg = _read(root / "setup.cfg")
     setup = []
     for name in ("requirements.txt", "requirements-dev.txt", "dev-requirements.txt"):
         if (root / name).exists():
-            setup.append(f"pip install -q -r {name}")
+            setup.append(_pip(f"-r {name}"))
     extras, groups = _test_extras(pyproject)
     if "[build-system]" in pyproject or (root / "setup.py").exists():
         # With the extras the tests need (pytest, mocks, linters): the checks run them, so they have to be there.
-        setup.append(f"pip install -q -e '.[{','.join(extras)}]'" if extras else "pip install -q -e .")
-    setup += [f"pip install -q --group {group}" for group in groups]
+        setup.append(_pip(f"-e '.[{','.join(extras)}]'" if extras else "-e ."))
+    setup += [_pip(f"--group {group}") for group in groups]
     # Byte-compiling is Python's "does it even parse" check; it catches syntax
     # errors in files no test imports.
     checks = [Check("compile", "git ls-files -z '*.py' | xargs -0 -r python -m py_compile")]
@@ -147,7 +157,7 @@ def _python(root: Path) -> tuple[list[str], list[Check]]:
     if has_tests:
         checks.append(Check("test", "python -m pytest -q"))
         # A repo that lists pytest nowhere still needs it for the check the factory chose to run.
-        setup.append("python -c 'import pytest' 2>/dev/null || pip install -q pytest")
+        setup.append("python -c 'import pytest' 2>/dev/null || " + _pip("pytest"))
     return setup, checks
 
 

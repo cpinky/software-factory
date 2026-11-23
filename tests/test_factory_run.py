@@ -537,6 +537,9 @@ def test_a_run_on_code_an_earlier_run_verified_does_not_run_the_checks_again_fir
     first, before = counted.run("1", RIGHT)
     assert before == ["compile", "test"] and "reused" not in _baseline("1")["message"]     # nothing known yet: both ran
     assert first["status"] == store.IN_REVIEW
+    # How long the sandbox took to get ready is on the record: the clone, and each install command.
+    ready = next(e for e in store.list_events("demo", "1") if e["kind"] == "setup")
+    assert ready["message"].startswith("cloned in ") and "clone_seconds" in ready["data"] and ready["data"]["installs"] == []
 
     # The pull request is squash-merged while up to date: main now holds the very files that were verified.
     _git(counted.remote, "update-ref", "refs/heads/main", f"refs/heads/{first['branch']}")

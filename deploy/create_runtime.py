@@ -37,6 +37,10 @@ for key in ("GITHUB_TOKEN_SECRET_ID", "BEDROCK_MODEL_ID", "GIT_AUTHOR_NAME", "GI
         env_vars[key] = os.environ[key]
 if env_vars.get("FACTORY_TABLE"):
     env_vars["FACTORY_REGION"] = region
+if os.environ.get("FACTORY_IMAGE_ID"):
+    # Names this build of the sandbox. Check results are only reused between sandboxes of the same build
+    # (agent/baseline.py), so every deployment starts from a clean slate.
+    env_vars["FACTORY_IMAGE_ID"] = os.environ["FACTORY_IMAGE_ID"]
 
 
 def find_existing_id() -> str | None:

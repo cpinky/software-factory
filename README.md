@@ -11,7 +11,8 @@ unattended. Label an issue in GitHub Issues, Jira or Linear and an agent
 claims it under an atomic lock, pulls in the relevant code context, writes
 the change, fixes whatever the compiler, linter and tests reject, and opens
 a pull request. PRDs are broken into dependent sub-tasks automatically. See
-[docs/factory.md](docs/factory.md).
+[docs/factory.md](docs/factory.md) for how to use it, and
+[docs/how-it-works.md](docs/how-it-works.md) for how it is built.
 
 It's built on:
 

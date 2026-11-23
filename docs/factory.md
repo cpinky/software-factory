@@ -500,7 +500,9 @@ tests. Setup commands given on their own, without checks, run after the
 detected ones, so a project can add the one thing the sandbox is missing
 without spelling out every check.
 
-Checks are run once before the agent starts. One that was already failing is
+Checks are run once before the agent starts, unless an earlier run already found that they pass on
+exactly this code: then the agent starts straight away, and the item's history says whose result
+was reused. A remembered failure is never reused; that check is run again. One that was already failing is
 reported but not held against the agent, so a broken main branch doesn't
 trap every task. It is not counted as passed either: the item's history says
 which checks were excused, and a pull request that got through that way shows
@@ -573,6 +575,7 @@ agent/
   factory_run.py          the in-sandbox pipeline for one item
   context.py              code context: ranking, import graph, API routes
   checks.py               check detection, runner, failure reports
+  baseline.py             what the checks did before the agent started, reused between runs
   review.py               the reviewer agent
 deploy/factory.yaml     the CloudFormation stack
 cli/factory.py          `cloudagent factory ...`

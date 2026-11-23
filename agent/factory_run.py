@@ -6,8 +6,9 @@ runs `run()` in the background; from then on this session owns the item for
 as long as it keeps renewing the lock.
 
 A coding task goes through:
-    setup      clone, install dependencies, run the checks once to learn
-               which were already failing before we touched anything
+    setup      clone, install dependencies, and learn which checks were already
+               failing before we touched anything: by running them, or from an
+               earlier run on exactly this code (agent/baseline.py)
     context    build the code context pack for the issue (agent/context.py)
     coding     the agent works the issue
     verifying  the harness runs compiler / linter / tests (agent/checks.py);
@@ -41,6 +42,7 @@ from factory import board, config, metrics, planner, secrets, store, sync, track
 from factory.config import project_setting
 from factory.trackers.github import GitHub, repo_from_url
 
+from . import baseline as baseline_cache
 from . import checks, context, review, steer, workspace
 from . import secrets as agent_secrets
 from .coding_agent import build_agent
@@ -402,10 +404,21 @@ async def _implement(run: Run) -> None:
         result = await asyncio.to_thread(checks.run, command, root, checks.SETUP_TIMEOUT_SECONDS)
         if not result.passed:
             setup_problems.append(f"$ {command}\n{checks._clip(result.stderr or result.stdout, 1500)}")
-    baseline_results = await asyncio.to_thread(checks.run_all, check_list, root, timeout)
+    # What the checks do before the agent touches anything. Passes an earlier run recorded for exactly this
+    # code are reused, which is most of the wait before the agent starts; the rest are run now.
+    cache_key = baseline_cache.key(root, setup, check_list, timeout)
+    baseline_results, origin = await asyncio.to_thread(
+        baseline_cache.results, run.pid, run.item_id, cache_key, check_list, root, timeout, not setup_problems)
     baseline = {r.name for r in baseline_results if not r.passed and not r.unavailable}
-    run.note("baseline", f"{len(check_list)} checks ({source}); already failing: {', '.join(sorted(baseline)) or 'none'}",
-             checks=[r.summary() for r in baseline_results])
+    reused = ""
+    if origin:
+        whose = "this item's" if origin["item_id"] == run.item_id else f"item {origin['item_id']}'s"
+        reused = (f"; {'all' if len(origin['checks']) == len(check_list) else ', '.join(origin['checks'])} reused from {whose} "
+                  f"{'verified work' if origin['source'] == 'verify' else 'run'} on the same code")
+    run.note("baseline", f"{len(check_list)} checks ({source}); already failing: {', '.join(sorted(baseline)) or 'none'}{reused}",
+             checks=[r.summary() for r in baseline_results], reused=origin)
+    if check_list and cache_key:
+        metrics.emit("BaselineReused" if origin and len(origin["checks"]) == len(check_list) else "BaselineRun", project=run.pid)
     # With the output, so a check that can't pass in the sandbox can be told from one the code breaks.
     run.keep("checks-before.json", json.dumps([{**r.summary(), "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]} for r in baseline_results]))
     factory_tools.gate_checks, factory_tools.check_timeout, factory_tools.baseline_failing = check_list, timeout, baseline
@@ -456,6 +469,12 @@ async def _implement(run: Run) -> None:
         run.note("checks", f"failing: {', '.join(failing)}" if failing
                  else f"passed, except {', '.join(excused)}: already failing before the change, so not held against it" if excused
                  else "all checks passed", checks=summaries, round=fix_rounds)
+
+        if not dirty and all(r.passed for r in results):
+            # Every check passes on exactly what is committed: the next run that starts from this code (this branch
+            # reworked, or the base branch once this is squash-merged while up to date) needn't find that out again.
+            await asyncio.to_thread(baseline_cache.remember, run.pid, baseline_cache.key(root, setup, check_list, timeout),
+                                    results, run.item_id, "verify")
 
         if failing:
             fix_rounds += 1

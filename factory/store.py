@@ -20,6 +20,7 @@ Table layout (pk / sk):
     SLOTS#<project>    / <nnn>                 concurrency slots (leases too)
     PRS#<project>      / <pr number>           pull request -> item id
     EVENTS#<p>#<item>  / <time>#<random>       audit trail, expires by TTL
+    BASELINE#<project> / <cache key>           what the checks do on one state of the code, expires by TTL
     SESSIONS           / <session id>          sandboxes that finished, to shut down
     FACTORY            / SETTINGS              global pause switch
 Index `status-index` (gsi1pk = STATUS#<status>, gsi1sk = priority#created#id)
@@ -427,6 +428,22 @@ def link_pr(project_id: str, pr_number: int, item_id: str) -> None:
 def item_for_pr(project_id: str, pr_number: int) -> dict | None:
     link = table().get_item(Key={"pk": f"PRS#{project_id}", "sk": str(pr_number)}).get("Item")
     return get_item(project_id, link["item_id"]) if link else None
+
+
+# ---- remembered check results ------------------------------------------------
+
+def put_baseline(project_id: str, key: str, entry: dict, ttl_seconds: int) -> None:
+    """Remember what a project's checks do on one exact state of its code (agent/baseline.py).
+    Last write wins: two sandboxes on the same code are writing the same answer."""
+    now = time.time()
+    table().put_item(Item=_stored({**entry, "pk": f"BASELINE#{project_id}", "sk": key, "at": _iso(now), "stored": int(now),
+                                   "ttl": int(now) + ttl_seconds}))
+
+
+def get_baseline(project_id: str, key: str) -> dict | None:
+    item = table().get_item(Key={"pk": f"BASELINE#{project_id}", "sk": key}).get("Item")
+    # DynamoDB removes expired items when it gets to them, which can be days late.
+    return _plain(item) if item and item.get("ttl", 0) > time.time() else None
 
 
 # ---- audit trail -----------------------------------------------------------

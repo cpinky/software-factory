@@ -44,6 +44,7 @@ class CheckResult:
     stderr: str
     seconds: float
     timed_out: bool = False
+    reused: bool = False       # taken from an earlier run on the same code (agent/baseline.py), not run this time
 
     @property
     def passed(self) -> bool:

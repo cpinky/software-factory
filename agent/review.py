@@ -13,7 +13,7 @@ import json
 
 from strands import Agent
 
-from .coding_agent import bedrock_model
+from .coding_agent import bedrock_model, invoke
 from .tools.factory import get_code_context
 from .tools.files import list_dir, read_file
 
@@ -79,7 +79,7 @@ async def review(model_id: str, title: str, body: str, diff: str) -> tuple[dict,
     reviewer = Agent(model=bedrock_model(model_id), system_prompt=REVIEW_PROMPT,
                      tools=[read_file, list_dir, get_code_context], callback_handler=None)
     clipped = diff[:MAX_DIFF_CHARS] + ("\n... [diff truncated; read the files for the rest]" if len(diff) > MAX_DIFF_CHARS else "")
-    result = await reviewer.invoke_async(
+    result = await invoke(reviewer,
         f"<issue>\n{title}\n\n{body}\n</issue>\n\n<diff>\n{clipped}\n</diff>\n\nReview this change.")
     usage = getattr(getattr(result, "metrics", None), "accumulated_usage", None) or {}
     return parse_verdict(str(result)), {"input_tokens": usage.get("inputTokens", 0), "output_tokens": usage.get("outputTokens", 0)}

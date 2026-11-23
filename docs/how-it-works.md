@@ -283,6 +283,8 @@ tool call ends the turn.
 - **Output limit.** A model the agent library has no data on gets `max_tokens = 32000`. Without it
   Bedrock applies a small default, and a response cut off mid tool call fails the turn.
 
+- **A live stream, so silence means a dead connection.** See below.
+
 **The outer loop is the harness** (section 8): plain code that decides what the agent is asked next
 and when it is done. The model cannot declare success; the checks do.
 
@@ -296,6 +298,51 @@ What wraps every turn (`Run._ask`):
 - Text before a tool call is treated as thinking aloud. Only the text after the last tool call is
   the turn's answer.
 - Everything goes into the transcript, which is uploaded when the run ends.
+
+### Telling a working model from a dead connection
+
+`agent/coding_agent.py`. The connection to the model gives up after 120 seconds without a byte.
+That is only a fair test if a working model keeps sending bytes, and by default it doesn't:
+
+- A Claude 5 model returns nothing while it thinks (its thinking text is omitted by default).
+- A tool call's input is delivered in one piece, once the model has finished writing it.
+
+Measured on Claude Fable 5.2, asked for one 250-line file: 85 seconds without a single event. On a
+task that starts from an empty repo, every attempt died after exactly 120 seconds of that, three
+times, in three fresh sandboxes.
+
+Waiting longer was the wrong fix: a dead connection would then take as long to notice. So the model
+is asked to keep the stream moving, with two request fields (`LIVE_STREAM_FIELDS`):
+
+- `thinking: {type: adaptive, display: summarized}`: a running summary of its thinking;
+- `anthropic_beta: fine-grained-tool-streaming-2025-05-14`: tool input as it is written.
+
+With both, the same request never went quiet for more than 6 seconds, so the 120-second limit stays
+and means what it should. Thinking is billed in full whether or not it is shown, so this adds no cost
+on a model that already thinks.
+
+Not every model takes these fields. Bedrock refuses them with a validation error before the model
+produces anything, so the agent steps down and tries again (`stream`, `invoke`):
+
+| Level | Asked for | Read timeout | Who |
+| --- | --- | --- | --- |
+| 0 | Thinking summaries and tool input as written | 120 s | Claude 4.6 and later |
+| 1 | Tool input as written | 120 s | Claude 4.5, which doesn't think unless asked to |
+| 2 | Nothing | 900 s | Anything else: a long response is silent, so it has to be waited for |
+
+Details that matter:
+
+- **Only a refusal steps down.** The error has to be a validation error that names one of the
+  fields. A timeout, throttling or anything else goes to the caller unchanged.
+- **The conversation is put back first.** The agent library appends the prompt before calling the
+  model, so retrying without restoring the messages would send the prompt twice.
+- **The step down lasts for the run.** The agent keeps the model it ended up with.
+- **Level 0 asks for adaptive thinking by name.** On a model that supports it but leaves it off by
+  default, that turns it on, and the model then decides how much to think. Verified on Claude Fable
+  5.2 (level 0) and Claude Haiku 4.5 (refuses level 0, runs at level 1); not on a 4.6 model.
+- The coding agent, the planner, the reviewer and interactive sessions all go through this.
+- The coding prompt also asks for a long new file to be written in parts. That is about the output
+  limit (a response cut off for length), not about the timeout.
 
 ## 10. Checks and the baseline
 
@@ -606,6 +653,7 @@ they run, until it is merged.
 | Tokens per attempt | 4,000,000 | `max_tokens` |
 | Tokens per month | no limit unless set | `monthly_token_budget` |
 | Check timeout / setup timeout | 900 s / 1200 s | `check_timeout_seconds`, `checks.py` |
+| Model read timeout | 120 s with a live stream, 900 s without | `coding_agent.py` |
 | Sandbox idle / lifetime | 15 min / 8 h | `deploy/create_runtime.py` |
 | History kept | 90 days | `EVENT_TTL_DAYS` |
 | Baseline results kept | 7 days | `baseline.TTL_DAYS` |
@@ -633,5 +681,9 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
   either order; compare `at`, and don't rely on position.
 - **The sandbox can write artifacts but not read them.** Anything a later sandbox needs to read
   goes in the table, which is why the baseline cache lives there and not in S3.
+- **A model that is working can send nothing for minutes.** Thinking is hidden by default and tool
+  input is delivered whole. Don't tune a timeout around that; ask the model for a live stream
+  (section 9). Three identical failures in three sandboxes are the signature of a task that hits the
+  same wall every time: a timeout counts as infrastructure trouble, so it is retried.
 - **Don't trust a cached failure.** Anything that excuses the agent has to be confirmed in the
   sandbox that relies on it.

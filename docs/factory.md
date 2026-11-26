@@ -328,6 +328,11 @@ What it leaves for a person:
 
 **Stop merging** takes automatically queued items out of the queue too.
 
+With a webhook on the repository, the merge happens within seconds of the pull
+request opening (or of its CI passing), and the work that depends on it starts
+right after. Without one, it happens on the next sync, a couple of minutes
+later at most.
+
 To avoid conflicts in the first place, write "Depends on #N" in an issue: it
 waits until #N merges.
 

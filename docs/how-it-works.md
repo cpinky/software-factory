@@ -191,9 +191,13 @@ Two details:
    calls, so the tracker always gets a quick reply.
 2. The `events` Lambda takes events off the queue, acts on each (`sync.process_event`), then runs a
    tick without the sync step. A failed event is retried by SQS and then dead-lettered.
+3. `process_event` can hand back an event to look at again. The `events` Lambda puts it on the same
+   queue with a delay (`DelaySeconds`), which is why its role may send to that queue. Only the
+   "pull request may be ready" event does this (see Auto-merge in section 12).
 
-Events from GitHub: an issue changed, a pull request was merged or closed, a review requested
-changes, CI failed, or someone commented a command (`/factory retry`, `/factory fix <text>`,
+Events from GitHub: an issue changed, a pull request was merged or closed, a pull request was
+opened or pushed to or its CI passed (it may be ready to merge), a review requested changes, CI
+failed, or someone commented a command (`/factory retry`, `/factory fix <text>`,
 `/factory cancel`, `/factory approve`). For other trackers a signed webhook only means "something
 changed", which triggers a sync.
 
@@ -489,6 +493,17 @@ other run unattended.
 - Items with linked pull requests in other repositories are skipped: a person merges those together.
 - It doesn't look at the factory reviewer's verdict. A pull request only opens after the sandbox
   checks pass and the review rounds are used up, and that is the bar.
+- **It doesn't wait for the sync when there is a webhook.** GitHub's `pull_request` (opened,
+  reopened, pushed to) and successful `check_suite` webhooks become a `pr_ready` event. For a pull
+  request the factory opened, `sync.pr_ready` runs `auto_merge` and then the merge queue on the
+  spot, and the tick that follows every event starts whatever was waiting on it. So a finished
+  item merges seconds after its pull request opens, or after its CI passes. The same event also
+  moves a "Merge all" queue along.
+- **Too early to tell.** Two things aren't settled the moment the webhook arrives: GitHub only
+  works out `mergeable` after it is first asked, and the agent that pushed may not have saved the
+  item as `IN_REVIEW` yet. In either case `pr_ready` returns the event with `attempt` raised, and
+  it is processed again `PR_READY_DELAY` (10) seconds later, at most `PR_READY_RETRIES` (2) times.
+  After that, or without a webhook, the timed sync picks it up as before.
 
 **Merged.** A merged pull request makes the item `DONE` from any of `IN_REVIEW`, `READY`, `FAILED`
 or `CANCELLED`: the work landed, so it is done. The factory then closes the issue itself, because
@@ -680,6 +695,7 @@ five to ten times per item. Layout tests are where the time goes, so they follow
 | --- | --- | --- |
 | Tick | every minute | `deploy/factory.yaml` |
 | Tracker poll per project | 120 s | `poll_seconds` |
+| "Pull request may be ready" event looked at again | 2 times, 10 s apart | `sync.PR_READY_RETRIES`, `sync.PR_READY_DELAY` |
 | Lock lease / renewal | 300 s / 60 s | `factory/config.py` |
 | Live view written | every 10 s | `factory_run.LIVE_SECONDS` |
 | Steering notes polled | at most every 8 s | `steer.POLL_SECONDS` |

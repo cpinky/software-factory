@@ -654,6 +654,11 @@ What takes effect when:
 | `agent/`, or `factory/` as used in the sandbox | After "Update the deployment", for sandboxes started afterwards |
 | The default model | On the next run: each sandbox reads it from the table as it starts |
 
+"Update the deployment" is on the wizard's Deploy step (Settings, **Run setup…**). After a deploy
+finishes, the wizard shows its closing screen once; opened again in the same session, it looks at
+the account afresh (`setup_use_account`) and offers the update again, so several deploys in a row
+don't need the app restarted.
+
 One more thing follows from the design: agents work on a clone of the project's base branch. When
 the project *is* this repo, a fix on a feature branch isn't in what agents see, or in the tests
 they run, until it is merged.

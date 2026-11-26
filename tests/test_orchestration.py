@@ -367,3 +367,99 @@ def test_the_merge_queue_merges_what_it_can_and_has_agents_resolve_conflicts(pro
     assert sync.merge_queue(project)["stopped"] == ["4"]
     stuck = store.get_item("demo", "4")
     assert stuck["status"] == store.IN_REVIEW and stuck["conflicted"] and "automerge" not in stuck
+
+
+def test_auto_merge_merges_a_finished_pull_request_so_the_work_that_depends_on_it_starts(project, tracker, monkeypatch):
+    from factory import http
+    prs = {5: {"mergeable": None, "head": "h5"}}
+    ci = {"runs": [], "statuses": []}
+    merged, refuse = [], set()
+
+    class Host:
+        def call(self, method, path, body=None):
+            if path.startswith("/commits/"):
+                return ({"check_runs": ci["runs"]} if "check-runs" in path else {"state": "pending", "statuses": ci["statuses"]}), {}
+            number = int(path.split("/")[2])
+            pr = prs[number]
+            if method == "PUT":
+                if number in refuse:
+                    raise http.HttpError(405, '{"message": "Squash merges are not allowed on this repository"}', "u")
+                merged.append((number, body["merge_method"]))
+                pr["merged"] = True
+                return {}, {}
+            return {"state": "closed" if pr.get("merged") else "open", "merged": bool(pr.get("merged")), "mergeable": pr["mergeable"],
+                    "head": {"sha": pr["head"]}, "base": {"sha": "b1", "ref": "main"}}, {}
+
+    monkeypatch.setattr(sync, "code_host", lambda p: Host())
+    sandboxes = Sandboxes()
+    monkeypatch.setattr(dispatch, "start_agent", sandboxes)
+
+    def in_review(item_id, number, **attrs):
+        claimed = store.claim_item("demo", item_id, f"s{item_id}")
+        store.update_locked("demo", item_id, f"s{item_id}", claimed["fence"], status=store.IN_REVIEW, release=True,
+                            pr_number=number, branch=f"factory/{item_id}", rework=None, **attrs)
+        store.link_pr("demo", number, item_id)
+
+    tracker.add(1, "first")
+    tracker.add(2, "second", "Depends on #1")
+    sync.sync_project(project)
+    in_review("1", 5)
+    prs[5]["mergeable"] = True
+
+    # Off, which is the default: a finished pull request waits for a person.
+    assert sync.auto_merge(project) == 0 and "automerge" not in store.get_item("demo", "1")
+
+    store.update_project("demo", auto_merge=True)
+    project = store.get_project("demo")
+    for state in (None, False):                                   # GitHub hasn't worked it out; it conflicts
+        prs[5]["mergeable"] = state
+        assert sync.auto_merge(project) == 0
+    prs[5]["mergeable"] = True
+    ci["runs"] = [{"status": "in_progress", "conclusion": None}]  # the repository's CI is still running...
+    assert sync.auto_merge(project) == 0
+    ci["runs"] = [{"status": "completed", "conclusion": "failure"}]   # ...or failed
+    assert sync.auto_merge(project) == 0
+    ci["runs"], ci["statuses"] = [{"status": "completed", "conclusion": "success"}], [{"state": "pending"}]
+    assert sync.auto_merge(project) == 0 and "automerge" not in store.get_item("demo", "1")
+
+    # Clean and green: the next tick merges it and starts the item that was waiting on it.
+    ci["statuses"] = [{"state": "success"}]
+    store.update_project("demo", last_synced=0)
+    result = dispatch.tick()
+    assert merged == [(5, "squash")] and store.get_item("demo", "1")["status"] == store.DONE
+    assert result["started"] == 1 and [p["item"]["item_id"] for p in sandboxes.started] == ["2"]
+    assert any("merges finished pull requests automatically" in e["message"] for e in store.list_events("demo", "1"))
+
+    # A merge GitHub refuses leaves the queue, and isn't queued again until an agent pushes to the branch.
+    project = store.get_project("demo")
+    tracker.add(3, "third")
+    sync.sync_project(project)
+    in_review("3", 7)
+    prs[7] = {"mergeable": True, "head": "h7"}
+    refuse.add(7)
+    assert sync.auto_merge(project) == 1 and sync.merge_queue(project)["stopped"] == ["3"]
+    assert sync.auto_merge(project) == 0 and "automerge" not in store.get_item("demo", "3")
+    refuse.clear()
+    prs[7]["head"] = "h7b"
+    ci["runs"] = [{"status": "queued", "conclusion": None}]
+    assert sync.auto_merge(project) == 0                          # the new commit's CI hasn't finished
+    ci["runs"] = []
+    assert sync.auto_merge(project) == 1 and sync.merge_queue(project)["merged"] == ["3"]
+
+    # An agent pushed to a queued pull request (a rework): it isn't merged ahead of the new commit's CI.
+    tracker.add(4, "fourth")
+    sync.sync_project(project)
+    in_review("4", 8)
+    prs[8] = {"mergeable": True, "head": "h8"}
+    assert sync.auto_merge(project) == 1
+    prs[8]["head"], ci["runs"] = "h8b", [{"status": "in_progress", "conclusion": None}]
+    assert sync.merge_queue(project)["waiting"] == ["4"]
+    ci["runs"] = [{"status": "completed", "conclusion": "skipped"}]
+    assert sync.merge_queue(project)["merged"] == ["4"]
+
+    # With pull requests in other repositories to merge alongside, it is left for a person.
+    tracker.add(6, "sixth")
+    sync.sync_project(project)
+    in_review("6", 9, linked_prs=[{"repo": "acme/api", "number": 3}])
+    prs[9] = {"mergeable": True, "head": "h9"}
+    assert sync.auto_merge(project) == 0 and "automerge" not in store.get_item("demo", "6")

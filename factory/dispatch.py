@@ -204,6 +204,7 @@ def tick(do_sync: bool = True, deadline: float | None = None) -> dict:
             sync.sync_project(project)
             result["synced"] += 1
             sync.check_conflicts(project)
+            sync.auto_merge(project)
             sync.merge_queue(project)
         except Exception as exc:  # noqa: BLE001 - one broken tracker must not stall the others
             print(f"sync failed for {project['id']}: {exc}")

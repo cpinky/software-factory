@@ -46,6 +46,11 @@ def test_connecting_a_project_validates_and_reports_the_tracker(api, tracker):
     assert web["repo_url"] == "https://github.com/acme/web" and web["max_agents"] == 4 and web["auto_approve_plans"] is True
     assert web["checks"] == [{"name": "lint", "command": "ruff check ."}, {"name": "test", "command": "make test"}]
     assert web["setup"] == ["make deps"]
+    # Merging finished pull requests without a person is off unless the form turns it on.
+    assert web["auto_merge"] is False and result["project"]["auto_merge"] is False
+    form = {"id": "web", "repo_url": "https://github.com/acme/web", "auto_merge": True}
+    assert api.factory_save_project(form)["project"]["auto_merge"] is True and store.get_project("web")["auto_merge"] is True
+    assert api.factory_save_project({**form, "auto_merge": False})["project"]["auto_merge"] is False
 
     with pytest.raises(ValueError, match="already exists"):
         api.factory_save_project({"id": "web", "repo_url": "https://github.com/acme/web", "new": True})

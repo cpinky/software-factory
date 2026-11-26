@@ -102,7 +102,7 @@ def cmd_project_add(args) -> None:
     existing = store.get_project(args.id) or {}
     project = {**existing, "id": args.id, "repo_url": args.repo, "base_branch": args.base_branch, "tracker": tracker,
                "max_agents": args.max_agents, "trigger_label": args.label, "auto_approve_plans": args.auto_approve_plans,
-               "review": not args.no_review}
+               "review": not args.no_review, "auto_merge": args.auto_merge or bool(existing.get("auto_merge"))}
     if args.model:
         project["model_id"] = args.model
     if args.check:
@@ -336,6 +336,7 @@ def register(sub) -> None:
     p.add_argument("--max-agents", type=int, default=DEFAULTS["max_agents"], help="agents working this project at once")
     p.add_argument("--auto-approve-plans", action="store_true", help="start sub-tasks planned from a PRD without waiting for approval")
     p.add_argument("--no-review", action="store_true", help="skip the reviewer agent")
+    p.add_argument("--auto-merge", action="store_true", help="merge each finished pull request without waiting for a person")
     p.add_argument("--model", help="Bedrock model id for this project's agents")
     p.add_argument("--check", action="append", help="a gate check as name=command (repeatable); overrides detection")
     p.add_argument("--setup", action="append", help="a setup command to run before the checks (repeatable; with --check)")

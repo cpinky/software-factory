@@ -150,8 +150,9 @@ In order:
    if they have used up their attempts.
 2. **Clean up.** Call `StopRuntimeSession` for every sandbox that recorded itself as finished.
 3. **Sync** each project that is due (`poll_seconds`, 120): pull issues from the tracker, look for
-   pull requests that stopped merging cleanly, work through the merge queue. One project's failure
-   doesn't stop the others.
+   pull requests that stopped merging cleanly, queue finished pull requests to merge when the
+   project's `auto_merge` is on, work through the merge queue. One project's failure doesn't stop
+   the others.
 4. **Dispatch.** For each `READY` item, in index order, skip it when:
    - the project or the whole factory is paused;
    - it has used up its attempts (it becomes `FAILED`);
@@ -470,6 +471,24 @@ pull request first: merge what merges cleanly, send a conflicted one back to an 
 queued, and drop from the queue anything that needs a person. A pull request that merged a moment
 ago can make the next one conflict before GitHub has noticed, so a refused merge is looked at again
 before it is treated as final.
+
+**Auto-merge.** With a project's `auto_merge` on (off by default), `sync.auto_merge` runs on every
+sync, between the conflict check and the merge queue, and puts finished pull requests in that queue
+without a person choosing "Merge all". This is what lets a chain of issues that depend on each
+other run unattended.
+
+- An `IN_REVIEW` item with a pull request is queued (squash) once GitHub says the pull request is
+  open and `mergeable`, and `sync.ci_state` says the head commit's CI is `passed`: every check run
+  completed as success, neutral or skipped, and no commit status is pending or failed. A
+  repository with no CI counts as passed.
+- Not mergeable is left to the conflict check; failing CI is left to the rework its failure starts.
+- Each branch tip is queued once (`auto_merge_sha`). A pull request the queue dropped (GitHub
+  refused, or someone chose "Stop merging") waits for a person until an agent pushes again.
+- An item queued this way that an agent pushes to (a rework) isn't merged until the new commit's CI
+  has passed. One a person queued with "Merge all" is merged without that wait, as before.
+- Items with linked pull requests in other repositories are skipped: a person merges those together.
+- It doesn't look at the factory reviewer's verdict. A pull request only opens after the sandbox
+  checks pass and the review rounds are used up, and that is the bar.
 
 **Merged.** A merged pull request makes the item `DONE` from any of `IN_REVIEW`, `READY`, `FAILED`
 or `CANCELLED`: the work landed, so it is done. The factory then closes the issue itself, because

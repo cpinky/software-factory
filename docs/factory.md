@@ -304,6 +304,30 @@ the queue and waits for you when GitHub refuses the merge (a required check or
 review, say), when an agent comes back without resolving the conflict, or when
 the rework limit is reached. **Stop merging** empties the queue.
 
+**Merging automatically.** Turn on **Merge pull requests automatically** in a
+project's Configuration (`auto_merge`, off by default; `--auto-merge` when
+adding a project from the CLI) and you don't have to merge at all: each sync
+puts a finished pull request in the same merge queue once it is open, merges
+cleanly, and the repository's own CI has finished without a failure (a
+repository with no CI counts as passed). This is what lets a chain of issues
+that each say "Depends on #N" run from the first to the last without you. The
+factory's checks and its reviewer have still run before the pull request
+opened, but nobody has read the diff, so use it where that is acceptable.
+What it leaves for a person:
+
+- a pull request GitHub refuses to merge (a required review, or squash merges
+  not allowed). It leaves the queue and isn't queued again until an agent
+  pushes to its branch;
+- a pull request with failing CI, which goes back to an agent as usual and is
+  considered again when the fix is in review;
+- a conflicted one while **Resolve merge conflicts automatically** is off;
+- an item with linked pull requests in other repositories, which are merged
+  together by hand;
+- work waiting at the review gate (**Ask me before opening pull requests**):
+  it is merged automatically only after you open its pull request.
+
+**Stop merging** takes automatically queued items out of the queue too.
+
 To avoid conflicts in the first place, write "Depends on #N" in an issue: it
 waits until #N merges.
 

@@ -249,6 +249,57 @@ def merge_pull_request(project: dict, item: dict, method: str, who: str) -> int:
 
 
 MERGE_METHODS = ("squash", "merge", "rebase")
+_CI_PASSED = ("success", "neutral", "skipped")
+
+
+def ci_state(host, sha: str) -> str:
+    """What the repository's own CI says about a commit: "passed" (also when it has no CI),
+    "pending" while anything is still running, or "failed"."""
+    runs, _ = host.call("GET", f"/commits/{sha}/check-runs?per_page=100")
+    combined, _ = host.call("GET", f"/commits/{sha}/status")
+    runs = (runs or {}).get("check_runs") or []
+    statuses = [s.get("state") for s in (combined or {}).get("statuses") or []]
+    if any(r.get("status") == "completed" and r.get("conclusion") not in _CI_PASSED for r in runs) \
+            or any(state in ("failure", "error") for state in statuses):
+        return "failed"
+    if any(r.get("status") != "completed" for r in runs) or "pending" in statuses:
+        return "pending"
+    return "passed"
+
+
+def auto_merge(project: dict) -> int:
+    """For a project with `auto_merge` on: put each finished pull request in the merge queue
+    (see merge_queue), so work that depends on it starts without a person merging it first.
+    One is queued once it is open, merges cleanly, and the repository's CI has finished without
+    a failure. A conflicted one is left to check_conflicts, and one with failing CI to the
+    rework its failure starts. Each state of the branch is queued once: a pull request the
+    queue dropped (GitHub refused the merge, someone chose "Stop merging") waits for a person
+    until an agent pushes to it again. Returns how many were queued."""
+    if not project_setting(project, "auto_merge"):
+        return 0
+    pid, queued = project["id"], 0
+    # With linked pull requests in other repositories, a person merges them together.
+    waiting = [i for i in store.list_items(pid) if i["status"] == store.IN_REVIEW and i.get("pr_number")
+               and not i.get("automerge") and not i.get("linked_prs")]
+    if not waiting:
+        return 0
+    host = code_host(project)
+    for item in waiting:
+        item_id = item["item_id"]
+        try:
+            pr, _ = host.call("GET", f"/pulls/{int(item['pr_number'])}")
+            sha = (pr.get("head") or {}).get("sha")
+            if pr.get("state") != "open" or pr.get("mergeable") is not True or not sha or item.get("auto_merge_sha") == sha:
+                continue
+            if ci_state(host, sha) != "passed":
+                continue
+        except Exception as exc:  # noqa: BLE001 - one unreadable pull request must not stop the rest
+            print(f"auto-merge check skipped for {pid}/{item_id}: {exc}")
+            continue
+        if store.update_unlocked(pid, item_id, (store.IN_REVIEW,), automerge="squash", auto_merge_sha=sha):
+            store.add_event(pid, item_id, "automerge", "queued to merge on its own (this project merges finished pull requests automatically)")
+            queued += 1
+    return queued
 
 
 def merge_queue(project: dict) -> dict:
@@ -300,6 +351,17 @@ def merge_queue(project: dict) -> dict:
             result["waiting"].append(item_id)
             continue
         if mergeable:
+            if item.get("auto_merge_sha"):
+                # Queued by the project's auto_merge, not by a person who looked at it: an agent may
+                # have pushed since, so don't merge ahead of the repository's CI.
+                try:
+                    settled = ci_state(host, (pr.get("head") or {}).get("sha")) == "passed"
+                except Exception as exc:  # noqa: BLE001
+                    print(f"merge queue skipped {pid}/{item_id}: {exc}")
+                    settled = False
+                if not settled:
+                    result["waiting"].append(item_id)
+                    continue
             try:
                 merge_pull_request(project, item, method, "by the merge queue")
                 result["merged"].append(item_id)

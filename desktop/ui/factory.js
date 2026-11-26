@@ -533,7 +533,7 @@
     if (i.pr_number && i.status !== "READY") chips.push(`<span class="f-chip pr">${ICONS.pr}${text(`PR #${i.pr_number}`)}</span>`);
     if (i.awaiting_approval) chips.push(`<span class="f-chip todo" title="Read the diff, then open the pull request">${IC.eye}${text("review the diff")}</span>`);
     if (i.conflicted) chips.push(`<span class="f-chip warn" title="Its pull request no longer merges cleanly">${text(working || i.status === "READY" ? "resolving conflict" : "merge conflict")}</span>`);
-    if (i.automerge) chips.push(`<span class="f-chip live" title="Merge all: this merges on its own as soon as it can">${ICONS.pr}${text(i.status === "IN_REVIEW" ? "merging" : "merges when resolved")}</span>`);
+    if (i.automerge) chips.push(`<span class="f-chip live" title="This merges on its own as soon as it can">${ICONS.pr}${text(i.status === "IN_REVIEW" ? "merging" : "merges when resolved")}</span>`);
     if (i.status === "IN_REVIEW" && i.rework_exhausted) chips.push(`<span class="f-chip warn">${text("rework limit reached")}</span>`);
     if (i.status === "PLANNED") chips.push(`<span class="f-chip">${text(plural(i.plan_issues.length, "sub-task"))}</span>`);
     if (i.status === "CANCELLED") chips.push(`<span class="f-chip">${text("cancelled")}</span>`);
@@ -995,6 +995,7 @@
         ${toggle("review", p ? p.review : true, "Reviewer agent", "A second agent reviews each diff before the pull request opens.")}
         ${toggle("approve_before_pr", p?.approve_before_pr, "Ask me before opening pull requests", "Finished work waits in In review. You read the diff and open the pull request, or send it back.")}
         ${toggle("resolve_conflicts", p ? p.resolve_conflicts : true, "Resolve merge conflicts automatically", "When a pull request stops merging cleanly, an agent merges the base branch in and re-runs the checks.")}
+        ${toggle("auto_merge", p?.auto_merge, "Merge pull requests automatically", "A finished pull request is merged once it merges cleanly and the repository's CI has passed, so work that depends on it starts without waiting for you.")}
         ${toggle("auto_approve_plans", p?.auto_approve_plans, "Start planned sub-tasks automatically", "Otherwise sub-tasks from a PRD wait for you to approve the plan.")}
         ${isNew ? toggle("webhook", true, "Create the GitHub webhook", "So the factory hears about reviews, CI failures and merges right away. Needs webhook admin rights on the token.") : ""}
       </div>

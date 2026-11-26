@@ -405,7 +405,15 @@
     $("#setup-body").innerHTML = `<div class="loading">${spinner}Loading…</div>`;
     try { W.state = await api().setup_state(); } catch (e) { $("#setup-body").innerHTML = `<div class="dr-note bad">${esc(errMsg(e))}</div>`; return; }
     if (W.state.deploy?.running) { W.deploy = W.state.deploy; W.lines = [...(W.deploy.lines || [])]; W.step = "deploy"; follow(); }
-    else if (!W.identity) W.step = "account";
+    else if (W.done) {
+      // Opened again after it finished: the closing screen has been seen. Look at the account
+      // afresh, so the Deploy step offers to update the deployment that is there now.
+      W.done = false;
+      W.deploy = null;
+      try { W.identity = await api().setup_use_account(W.state.profile, W.state.region); W.state.model_id = W.identity.model_id; }
+      catch { W.identity = null; }
+    }
+    if (!W.identity && !W.deploy?.running) W.step = "account";
     render();
   }
 

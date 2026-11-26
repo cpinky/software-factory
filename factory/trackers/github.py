@@ -198,6 +198,10 @@ def normalize_webhook(event_type: str, payload: dict) -> dict | None:
         pr = payload["pull_request"]
         return {"kind": "pr_closed", "pr_number": pr["number"], "merged": bool(pr.get("merged"))}
 
+    # Opened, or pushed to: it may be ready to merge on its own (a project's auto_merge, "Merge all").
+    if event_type == "pull_request" and action in ("opened", "reopened", "synchronize", "ready_for_review"):
+        return {"kind": "pr_ready", "pr_numbers": [payload["pull_request"]["number"]]}
+
     if event_type == "pull_request_review" and action == "submitted":
         review = payload["review"]
         if (review.get("state") or "").lower() != "changes_requested":
@@ -208,8 +212,12 @@ def normalize_webhook(event_type: str, payload: dict) -> dict | None:
     if event_type == "check_suite" and action == "completed":
         suite = payload["check_suite"]
         numbers = [pr["number"] for pr in suite.get("pull_requests", [])]
-        if suite.get("conclusion") not in ("failure", "timed_out") or not numbers:
+        if not numbers:
             return None
-        return {"kind": "ci_failed", "pr_numbers": numbers, "sha": suite.get("head_sha")}
+        if suite.get("conclusion") in ("failure", "timed_out"):
+            return {"kind": "ci_failed", "pr_numbers": numbers, "sha": suite.get("head_sha")}
+        if suite.get("conclusion") in ("success", "neutral", "skipped"):      # CI no longer holds its merge back
+            return {"kind": "pr_ready", "pr_numbers": numbers}
+        return None
 
     return None

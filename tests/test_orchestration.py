@@ -407,20 +407,20 @@ def test_auto_merge_merges_a_finished_pull_request_so_the_work_that_depends_on_i
     prs[5]["mergeable"] = True
 
     # Off, which is the default: a finished pull request waits for a person.
-    assert sync.auto_merge(project) == 0 and "automerge" not in store.get_item("demo", "1")
+    assert sync.auto_merge(project)["queued"] == [] and "automerge" not in store.get_item("demo", "1")
 
     store.update_project("demo", auto_merge=True)
     project = store.get_project("demo")
     for state in (None, False):                                   # GitHub hasn't worked it out; it conflicts
         prs[5]["mergeable"] = state
-        assert sync.auto_merge(project) == 0
+        assert sync.auto_merge(project)["queued"] == []
     prs[5]["mergeable"] = True
     ci["runs"] = [{"status": "in_progress", "conclusion": None}]  # the repository's CI is still running...
-    assert sync.auto_merge(project) == 0
+    assert sync.auto_merge(project)["queued"] == []
     ci["runs"] = [{"status": "completed", "conclusion": "failure"}]   # ...or failed
-    assert sync.auto_merge(project) == 0
+    assert sync.auto_merge(project)["queued"] == []
     ci["runs"], ci["statuses"] = [{"status": "completed", "conclusion": "success"}], [{"state": "pending"}]
-    assert sync.auto_merge(project) == 0 and "automerge" not in store.get_item("demo", "1")
+    assert sync.auto_merge(project)["queued"] == [] and "automerge" not in store.get_item("demo", "1")
 
     # Clean and green: the next tick merges it and starts the item that was waiting on it.
     ci["statuses"] = [{"state": "success"}]
@@ -437,21 +437,21 @@ def test_auto_merge_merges_a_finished_pull_request_so_the_work_that_depends_on_i
     in_review("3", 7)
     prs[7] = {"mergeable": True, "head": "h7"}
     refuse.add(7)
-    assert sync.auto_merge(project) == 1 and sync.merge_queue(project)["stopped"] == ["3"]
-    assert sync.auto_merge(project) == 0 and "automerge" not in store.get_item("demo", "3")
+    assert sync.auto_merge(project)["queued"] == ["3"] and sync.merge_queue(project)["stopped"] == ["3"]
+    assert sync.auto_merge(project)["queued"] == [] and "automerge" not in store.get_item("demo", "3")
     refuse.clear()
     prs[7]["head"] = "h7b"
     ci["runs"] = [{"status": "queued", "conclusion": None}]
-    assert sync.auto_merge(project) == 0                          # the new commit's CI hasn't finished
+    assert sync.auto_merge(project)["queued"] == []                          # the new commit's CI hasn't finished
     ci["runs"] = []
-    assert sync.auto_merge(project) == 1 and sync.merge_queue(project)["merged"] == ["3"]
+    assert sync.auto_merge(project)["queued"] == ["3"] and sync.merge_queue(project)["merged"] == ["3"]
 
     # An agent pushed to a queued pull request (a rework): it isn't merged ahead of the new commit's CI.
     tracker.add(4, "fourth")
     sync.sync_project(project)
     in_review("4", 8)
     prs[8] = {"mergeable": True, "head": "h8"}
-    assert sync.auto_merge(project) == 1
+    assert sync.auto_merge(project)["queued"] == ["4"]
     prs[8]["head"], ci["runs"] = "h8b", [{"status": "in_progress", "conclusion": None}]
     assert sync.merge_queue(project)["waiting"] == ["4"]
     ci["runs"] = [{"status": "completed", "conclusion": "skipped"}]
@@ -462,4 +462,59 @@ def test_auto_merge_merges_a_finished_pull_request_so_the_work_that_depends_on_i
     sync.sync_project(project)
     in_review("6", 9, linked_prs=[{"repo": "acme/api", "number": 3}])
     prs[9] = {"mergeable": True, "head": "h9"}
-    assert sync.auto_merge(project) == 0 and "automerge" not in store.get_item("demo", "6")
+    assert sync.auto_merge(project)["queued"] == [] and "automerge" not in store.get_item("demo", "6")
+
+
+def test_a_pull_request_event_merges_at_once_and_is_looked_at_again_when_it_is_too_early_to_tell(project, tracker, monkeypatch):
+    prs = {5: {"mergeable": None, "head": "h5"}}
+    merged = []
+
+    class Host:
+        def call(self, method, path, body=None):
+            if path.startswith("/commits/"):
+                return ({"check_runs": []} if "check-runs" in path else {"state": "pending", "statuses": []}), {}
+            pr = prs[int(path.split("/")[2])]
+            if method == "PUT":
+                merged.append(int(path.split("/")[2]))
+                pr["merged"] = True
+                return {}, {}
+            return {"state": "closed" if pr.get("merged") else "open", "merged": bool(pr.get("merged")), "mergeable": pr["mergeable"],
+                    "head": {"sha": pr["head"]}, "base": {"sha": "b1", "ref": "main"}}, {}
+
+    monkeypatch.setattr(sync, "code_host", lambda p: Host())
+    tracker.add(1, "first")
+    sync.sync_project(project)
+    claimed = store.claim_item("demo", "1", "s1")
+    store.link_pr("demo", 5, "1")
+    event = {"kind": "pr_ready", "pr_numbers": [5]}
+
+    # Off: nothing to do, and nothing to come back for.
+    assert sync.process_event(project, event) is None
+    store.update_project("demo", auto_merge=True)
+    project = store.get_project("demo")
+
+    # A pull request the factory didn't open is none of its business.
+    assert sync.process_event(project, {"kind": "pr_ready", "pr_numbers": [99]}) is None
+
+    # The agent has pushed but hasn't handed the item over yet: look again shortly.
+    assert sync.process_event(project, event) == {**event, "attempt": 1}
+    store.update_locked("demo", "1", "s1", claimed["fence"], status=store.IN_REVIEW, release=True, pr_number=5, branch="factory/1")
+
+    # GitHub hasn't worked out whether it merges: look again, but only so many times.
+    assert sync.process_event(project, {**event, "attempt": 1}) == {**event, "attempt": 2}
+    assert sync.process_event(project, {**event, "attempt": sync.PR_READY_RETRIES}) is None
+    assert merged == [] and "automerge" not in store.get_item("demo", "1")
+
+    # Now it knows: merged on the spot, with nothing left to come back for.
+    prs[5]["mergeable"] = True
+    assert sync.process_event(project, {**event, "attempt": 2}) is None
+    assert merged == [5] and store.get_item("demo", "1")["status"] == store.DONE
+
+    # A conflicted one is not "too early": the conflict check deals with it.
+    tracker.add(2, "second")
+    sync.sync_project(project)
+    claimed = store.claim_item("demo", "2", "s2")
+    store.update_locked("demo", "2", "s2", claimed["fence"], status=store.IN_REVIEW, release=True, pr_number=6, branch="factory/2")
+    store.link_pr("demo", 6, "2")
+    prs[6] = {"mergeable": False, "head": "h6"}
+    assert sync.process_event(project, {"kind": "pr_ready", "pr_numbers": [6]}) is None and merged == [5]

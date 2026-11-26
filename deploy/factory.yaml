@@ -223,7 +223,8 @@ Resources:
                   - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:cloudagent/trackers/*
               - Sid: TrackerEvents
                 Effect: Allow
-                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                # SendMessage: an event that came too early to act on is queued again with a delay.
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:SendMessage]
                 Resource: !GetAtt EventsQueue.Arn
               - Sid: Metrics
                 Effect: Allow
@@ -284,6 +285,7 @@ Resources:
       MemorySize: 512
       Environment:
         Variables:
+          EVENTS_QUEUE_URL: !Ref EventsQueue
           FACTORY_TABLE: !Ref Table
           FACTORY_BUCKET: !Ref ArtifactsBucket
           AGENT_RUNTIME_ARN: !Ref RuntimeArn

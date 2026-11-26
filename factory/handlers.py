@@ -2,7 +2,8 @@
 
     webhook  API Gateway -> verify the signature, queue a compact event (fast,
              no outbound calls, so the tracker always gets a quick reply)
-    events   SQS -> act on queued tracker events, then dispatch
+    events   SQS -> act on queued tracker events, then dispatch; an event that came
+             too early to act on goes back on the queue with a short delay
     tick     every minute -> reap, sync, dispatch (see dispatch.py)
 """
 
@@ -17,6 +18,13 @@ from . import config, dispatch, secrets, store, sync
 from .trackers.github import normalize_webhook, verify_signature
 
 _sqs = None
+
+
+def _queue():
+    global _sqs
+    if _sqs is None:
+        _sqs = boto3.client("sqs", region_name=config.REGION)
+    return _sqs
 
 
 def _reply(status: int, message: str) -> dict:
@@ -53,11 +61,8 @@ def webhook(event, _context):
     if normalized is None:
         return _reply(202, "ignored")
 
-    global _sqs
-    if _sqs is None:
-        _sqs = boto3.client("sqs", region_name=config.REGION)
-    _sqs.send_message(QueueUrl=os.environ["EVENTS_QUEUE_URL"],
-                      MessageBody=json.dumps({"project_id": project_id, "event": normalized}))
+    _queue().send_message(QueueUrl=os.environ["EVENTS_QUEUE_URL"],
+                          MessageBody=json.dumps({"project_id": project_id, "event": normalized}))
     return _reply(202, "queued")
 
 
@@ -68,7 +73,10 @@ def events(event, context):
             message = json.loads(record["body"])
             project = store.get_project(message["project_id"])
             if project:
-                sync.process_event(project, message["event"])
+                again = sync.process_event(project, message["event"])
+                if again:      # too early to tell (see sync.pr_ready): look again shortly
+                    _queue().send_message(QueueUrl=os.environ["EVENTS_QUEUE_URL"], DelaySeconds=sync.PR_READY_DELAY,
+                                          MessageBody=json.dumps({"project_id": project["id"], "event": again}))
         except Exception as exc:  # noqa: BLE001 - retried by SQS, then dead-lettered
             print(f"event {record.get('messageId')} failed: {exc}")
             failures.append({"itemIdentifier": record["messageId"]})

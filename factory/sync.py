@@ -274,21 +274,26 @@ def auto_merge(project: dict) -> int:
     a failure. A conflicted one is left to check_conflicts, and one with failing CI to the
     rework its failure starts. Each state of the branch is queued once: a pull request the
     queue dropped (GitHub refused the merge, someone chose "Stop merging") waits for a person
-    until an agent pushes to it again. Returns how many were queued."""
+    until an agent pushes to it again. Returns the item ids it queued, and those GitHub
+    couldn't yet say merge cleanly ("unknown": worth asking again in a few seconds)."""
+    result = {"queued": [], "unknown": []}
     if not project_setting(project, "auto_merge"):
-        return 0
-    pid, queued = project["id"], 0
+        return result
+    pid = project["id"]
     # With linked pull requests in other repositories, a person merges them together.
     waiting = [i for i in store.list_items(pid) if i["status"] == store.IN_REVIEW and i.get("pr_number")
                and not i.get("automerge") and not i.get("linked_prs")]
     if not waiting:
-        return 0
+        return result
     host = code_host(project)
     for item in waiting:
         item_id = item["item_id"]
         try:
             pr, _ = host.call("GET", f"/pulls/{int(item['pr_number'])}")
             sha = (pr.get("head") or {}).get("sha")
+            if pr.get("state") == "open" and pr.get("mergeable") is None and item.get("auto_merge_sha") != sha:
+                result["unknown"].append(item_id)      # GitHub works it out after it is first asked
+                continue
             if pr.get("state") != "open" or pr.get("mergeable") is not True or not sha or item.get("auto_merge_sha") == sha:
                 continue
             if ci_state(host, sha) != "passed":
@@ -298,8 +303,31 @@ def auto_merge(project: dict) -> int:
             continue
         if store.update_unlocked(pid, item_id, (store.IN_REVIEW,), automerge="squash", auto_merge_sha=sha):
             store.add_event(pid, item_id, "automerge", "queued to merge on its own (this project merges finished pull requests automatically)")
-            queued += 1
-    return queued
+            result["queued"].append(item_id)
+    return result
+
+
+PR_READY_RETRIES = 2        # times a "pull request may be ready" event is looked at again...
+PR_READY_DELAY = 10         # ...this many seconds apart
+
+
+def pr_ready(project: dict, event: dict) -> dict | None:
+    """A factory pull request was opened or pushed to, or its CI passed: merge it now if it is
+    due to be merged on its own, without waiting for the next sync. Returns the event to
+    look at again in PR_READY_DELAY seconds when it is too early to tell, or None. Too early
+    means GitHub hasn't yet worked out whether the pull request merges (it starts when first
+    asked), or the agent that pushed hasn't finished handing the item over."""
+    pid = project["id"]
+    items = [i for i in (store.item_for_pr(pid, number) for number in event.get("pr_numbers") or []) if i]
+    if not items:
+        return None      # not a pull request the factory opened
+    unknown = set(auto_merge(project)["unknown"])
+    merge_queue(project)
+    if not project_setting(project, "auto_merge"):
+        return None
+    early = [i for i in items if i["item_id"] in unknown or i["status"] in store.ACTIVE]
+    attempt = int(event.get("attempt") or 0)
+    return {**event, "attempt": attempt + 1} if early and attempt < PR_READY_RETRIES else None
 
 
 def merge_queue(project: dict) -> dict:
@@ -476,9 +504,12 @@ def close_merged_issue(project: dict, item_id: str, pr_number: int) -> None:
         print(f"issue {pid}/{item_id} not closed after merge: {exc}")
 
 
-def process_event(project: dict, event: dict) -> None:
-    """Act on one normalized webhook event (see trackers.github.normalize_webhook)."""
+def process_event(project: dict, event: dict) -> dict | None:
+    """Act on one normalized webhook event (see trackers.github.normalize_webhook). Returns an
+    event to process again after PR_READY_DELAY seconds, or None."""
     pid, kind = project["id"], event.get("kind")
+    if kind == "pr_ready":
+        return pr_ready(project, event)
     if kind == "issue_changed":
         sync_project(project)
     elif kind == "command":

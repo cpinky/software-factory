@@ -70,7 +70,15 @@ def test_only_actionable_github_events_from_trusted_people_get_through():
     assert n("pull_request_review", review)["kind"] == "review"
     suite = {"action": "completed", "check_suite": {"conclusion": "failure", "head_sha": "abc", "pull_requests": [{"number": 9}]}}
     assert n("check_suite", suite) == {"kind": "ci_failed", "pr_numbers": [9], "sha": "abc"}
+    # A pull request that was opened or pushed to, or whose CI passed, may be ready to merge on its own.
+    for action in ("opened", "reopened", "synchronize", "ready_for_review"):
+        assert n("pull_request", {"action": action, "pull_request": {"number": 9}}) == {"kind": "pr_ready", "pr_numbers": [9]}
+    assert n("pull_request", {"action": "labeled", "pull_request": {"number": 9}}) is None
     suite["check_suite"]["conclusion"] = "success"
+    assert n("check_suite", suite) == {"kind": "pr_ready", "pr_numbers": [9]}
+    suite["check_suite"]["conclusion"] = "cancelled"
+    assert n("check_suite", suite) is None
+    suite["check_suite"].update(conclusion="success", pull_requests=[])       # CI on a branch with no pull request
     assert n("check_suite", suite) is None and n("push", {}) is None
 
 
@@ -111,8 +119,8 @@ class _Queue:
     def __init__(self):
         self.sent = []
 
-    def send_message(self, QueueUrl, MessageBody):
-        self.sent.append(json.loads(MessageBody))
+    def send_message(self, QueueUrl, MessageBody, DelaySeconds=0):
+        self.sent.append({**json.loads(MessageBody), "delay": DelaySeconds} if DelaySeconds else json.loads(MessageBody))
 
 
 def _signed(body: dict, secret="s3cret", project="demo", event="issues", header="x-hub-signature-256"):
@@ -155,6 +163,22 @@ def test_queued_events_are_processed_and_failures_are_reported_for_retry(project
     result = handlers.events({"Records": [good, bad]}, None)
     assert result == {"batchItemFailures": [{"itemIdentifier": "b"}]}
     assert store.get_item("demo", "3")["status"] == store.CLAIMED     # synced, then dispatched in the same invocation
+
+
+def test_an_event_that_came_too_early_goes_back_on_the_queue_with_a_delay(project, monkeypatch):
+    from factory import dispatch, sync
+    queue = _Queue()
+    monkeypatch.setattr(handlers, "_sqs", queue)
+    monkeypatch.setenv("EVENTS_QUEUE_URL", "q")
+    monkeypatch.setattr(dispatch, "start_agent", lambda session_id, payload: None)
+    event = {"kind": "pr_ready", "pr_numbers": [5]}
+    answers = [{**event, "attempt": 1}, None]
+    monkeypatch.setattr(sync, "process_event", lambda project, event: answers.pop(0))
+    record = {"messageId": "a", "body": json.dumps({"project_id": "demo", "event": event})}
+
+    assert handlers.events({"Records": [record]}, None) == {"batchItemFailures": []}
+    assert queue.sent == [{"project_id": "demo", "event": {**event, "attempt": 1}, "delay": sync.PR_READY_DELAY}]
+    assert handlers.events({"Records": [record]}, None) == {"batchItemFailures": []} and len(queue.sent) == 1
 
 
 def test_jira_lists_a_backlog_and_closes_through_the_workflow(monkeypatch):

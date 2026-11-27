@@ -17,6 +17,9 @@ check_timeout = 900
 baseline_failing: set[str] = set()
 plan_limit = 20
 submitted_plan: list[dict] | None = None
+progress_note = ""                    # the agent's own account of where the work stands (save_progress)
+follow_up_allowed = False             # True once the harness has told the agent its budget is running low
+follow_up: dict | None = None         # what file_follow_up recorded; the harness files it when the work is published
 
 
 @tool
@@ -74,3 +77,53 @@ def submit_plan(tasks: list[dict]) -> str:
         return "error: the plan was rejected:\n" + "\n".join(f"- {e}" for e in errors)
     submitted_plan = tasks
     return f"plan accepted: {len(tasks)} tasks"
+
+
+@tool
+def save_progress(note: str) -> str:
+    """Save a short note on where the work stands. It replaces the previous
+    note. If this run is cut short, the agent that continues the work starts
+    from your changes and this note, and nothing else you learned.
+
+    Save one after each meaningful step.
+
+    Args:
+        note: Markdown, under about 400 words: what is done and working,
+            what remains, decisions you made and why, and anything that
+            didn't work so nobody tries it again.
+    """
+    global progress_note
+    if not (note or "").strip():
+        return "error: the note is empty"
+    progress_note = note.strip()[:8000]
+    return "progress note saved"
+
+
+@tool
+def file_follow_up(title: str, description: str, kind: str = "task") -> str:
+    """Hand the part of this issue you won't get to on to a follow-up issue.
+    Only for when the factory has told you this task's budget is running low.
+    The factory files it once your pull request is open; calling this again
+    replaces what you recorded.
+
+    Args:
+        title: Imperative, specific issue title for the remaining work.
+        description: Written for an engineer who never saw this run: what
+            the pull request you are leaving already does, what remains
+            (name real files and functions), how to tell it is finished, and
+            anything you tried that didn't work.
+        kind: "task" when the rest is one modest change another agent can
+            finish in a single run. "prd" when it is more than that: a
+            planning agent then breaks it into smaller tasks.
+    """
+    global follow_up
+    if not follow_up_allowed:
+        return ("error: a follow-up is only for when the factory has told you this task's budget is running low. "
+                "Finish the issue as asked.")
+    title, description, kind = (title or "").strip(), (description or "").strip(), (kind or "task").strip().lower()
+    if not title or len(description) < 80:
+        return "error: give a specific title and a description someone could act on without having seen this run"
+    if kind not in ("task", "prd"):
+        return 'error: kind is "task" or "prd"'
+    follow_up = {"title": title[:200], "description": description[:20000], "kind": kind}
+    return f"follow-up recorded as a {'PRD' if kind == 'prd' else 'task'}; the factory files it once your pull request is open"

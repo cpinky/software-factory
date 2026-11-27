@@ -918,7 +918,8 @@
       review: [/^request_changes/.test(e.message) ? "bad" : "ok", IC.eye], published: ["ok", ICONS.pr], planned: ["ok", ICONS.check],
       related: ["", ICONS.folder], ready: ["ok", IC.eye], steer: ["", ICONS.pencil], steered: ["live", ICONS.pencil], merged: ["ok", ICONS.pr], automerge: ["", ICONS.pr],
       conflict: ["bad", ICONS.alert], approved: ["ok", ICONS.check], done: ["ok", ICONS.check], failed: ["bad", ICONS.alert], reaped: ["bad", ICONS.alert],
-      start_failed: ["bad", ICONS.alert], unlabel_failed: ["bad", ICONS.alert], cancelled: ["", ICONS.x], rework: ["", ICONS.pencil], artifacts: ["", ICONS.folder],
+      start_failed: ["bad", ICONS.alert], unlabel_failed: ["bad", ICONS.alert], wind_down: ["", IC.clock], follow_up: ["ok", ICONS.file],
+      follow_up_failed: ["bad", ICONS.alert], resumed: ["", IC.play], cancelled: ["", ICONS.x], rework: ["", ICONS.pencil], artifacts: ["", ICONS.folder],
     }[e.kind] || ["", IC.dot];
   }
 

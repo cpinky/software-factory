@@ -21,21 +21,23 @@ _seen = ""
 _handled: set[str] = set()     # this run's notes; sort keys are only second-precise, so "newer than" isn't enough
 _checked = 0.0
 _delivered = None
+_notice = None        # the harness's own word to the agent (the budget is running low), sent the same way
 
 
-def start(project_id: str, item_id: str, seen: str = "", delivered=None) -> None:
+def start(project_id: str, item_id: str, seen: str = "", delivered=None, notice=None) -> None:
     """Watch one item. `seen` is the sort key of the last note an earlier run
-    already acted on; `delivered(texts, seen)` is told about each new batch."""
-    global _target, _seen, _checked, _delivered
+    already acted on; `delivered(texts, seen)` is told about each new batch.
+    `notice()` returns text the harness wants the agent to read now, or ''."""
+    global _target, _seen, _checked, _delivered, _notice
     with _lock:
-        _target, _seen, _checked, _delivered = (project_id, item_id), seen or "", 0.0, delivered
+        _target, _seen, _checked, _delivered, _notice = (project_id, item_id), seen or "", 0.0, delivered, notice
         _handled.clear()
 
 
 def stop() -> None:
-    global _target
+    global _target, _notice
     with _lock:
-        _target = None
+        _target = _notice = None
 
 
 def pending(force: bool = False) -> list[str]:
@@ -73,8 +75,16 @@ def wrap(notes: list[str]) -> str:
 
 
 def attach(output):
-    """Append any waiting notes to a tool's text output."""
+    """Append any waiting notes, and anything the harness has to say, to a tool's text output."""
     if not isinstance(output, str):
         return output
     notes = pending()
-    return f"{output}\n\n{wrap(notes)}" if notes else output
+    if notes:
+        output = f"{output}\n\n{wrap(notes)}"
+    notice = _notice
+    try:
+        text = notice() if notice else ""
+    except Exception as exc:  # noqa: BLE001 - a tool's output matters more than the notice riding on it
+        print(f"[factory] notice not delivered: {exc}")
+        text = ""
+    return f"{output}\n\n{text}" if text else output

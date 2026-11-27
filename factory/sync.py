@@ -58,7 +58,7 @@ def cancel(project: dict, item_id: str, message: str) -> bool:
     sync doesn't read the label as "wanted again" and queue it straight back.
     False when an agent holds the item or it is finished."""
     if not store.update_unlocked(project["id"], item_id, (store.READY, store.FAILED, store.IN_REVIEW), status=store.CANCELLED,
-                                 unlabelling=UNLABEL_PENDING):
+                                 unlabelling=UNLABEL_PENDING, resume_attempt=None, resume_reason=None):
         return False
     store.add_event(project["id"], item_id, "cancelled", message)
     unlabel(project, item_id)
@@ -77,7 +77,7 @@ def stop(project: dict, item_id: str, message: str) -> dict | None:
     item = store.get_item(pid, item_id)
     if not item or item["status"] not in store.ACTIVE:
         return None
-    if not store.revoke_lock(item, store.CANCELLED, unlabelling=UNLABEL_PENDING):
+    if not store.revoke_lock(item, store.CANCELLED, unlabelling=UNLABEL_PENDING, resume_attempt=None, resume_reason=None):
         # The agent finished or failed in the moment between reading and writing.
         return {"was": "waiting", "session_id": None} if cancel(project, item_id, message) else None
     owner = item.get("lock_owner") or ""

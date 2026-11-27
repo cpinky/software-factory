@@ -210,7 +210,7 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   pushed, and an open pull request is left as it is. **Remove from queue**
   does the same for an item no agent has started. Either way the issue stays
   open and returns to the backlog; **Retry** starts it again from the
-  beginning. A stop holds even if the tracker is slow to drop the trigger
+  beginning (the stopped agent's unfinished work is not carried over). A stop holds even if the tracker is slow to drop the trigger
   label or refuses to: the item stays stopped, the factory retries the
   removal on each sync, and the issue's panel in the Backlog says so. Adding
   the label back yourself, or handing the issue over again, is what restarts
@@ -347,6 +347,32 @@ later at most.
 
 To avoid conflicts in the first place, write "Depends on #N" in an issue: it
 waits until #N merges.
+
+### A task too big for its budget
+
+Each attempt has a token budget (`max_tokens`). A task that needs more than
+that doesn't have to end as a failure:
+
+- **The agent is told before the budget runs out**, while there is enough
+  left to finish cleanly. It stops adding to the change, gets what works
+  passing, and that goes out as a pull request that says it covers part of
+  the issue.
+- **The rest becomes a follow-up issue**, written by the agent: a task if
+  what remains is modest, a PRD if it is more, which a planning agent then
+  breaks into sub-tasks. The follow-up depends on the original issue, so it
+  starts only after that pull request is merged. Whether it starts by itself
+  follows **Start planned sub-tasks automatically** in the project's
+  configuration; otherwise it waits in the backlog for you.
+- **If nothing could be landed**, the item fails as before, and its
+  unfinished work is kept.
+
+**Retry continues, it doesn't start over.** While an agent works on an
+issue, its changes and a short progress note it keeps are saved every few
+minutes. When an attempt fails, for any reason, the next one starts from
+those changes and that note, and is told why the last attempt stopped.
+**Retry with instructions** does the same, with your instructions on top.
+Stopping an agent or removing an item from the queue discards the saved
+work: the next run of that issue starts clean.
 
 ### Projects that span several repositories
 
@@ -584,6 +610,7 @@ Per project, all adjustable in its config (`factory/config.py:DEFAULTS`):
 | `max_review_rounds` | 2 | reviewer-and-fix rounds |
 | `max_rework_rounds` | 3 | times a PR is automatically reworked after review or CI |
 | `max_tokens` | 4,000,000 | model tokens per attempt |
+| `wind_down_turns` | 30 | model calls' worth of budget kept back so a task that is too big can still land a smaller change; 0 turns this off |
 | `monthly_token_budget` | no limit | model tokens per calendar month, across all of the project's agents |
 
 - **Who can start an agent.** Only issues carrying the trigger label are

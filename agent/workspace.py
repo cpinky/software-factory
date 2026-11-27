@@ -8,6 +8,7 @@ task - there's no risk of two tasks' checkouts colliding.
 
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -221,6 +222,45 @@ def push(repo_url: str, branch: str) -> None:
 def git(*args: str) -> str:
     """Output of a git command in the checkout ('' if it fails)."""
     return _run(["git", *args], cwd=WORKSPACE_ROOT, check=False).stdout.strip()
+
+
+MAX_SNAPSHOT_BYTES = 20_000_000
+
+
+def snapshot() -> str:
+    """Everything that differs from where the branch forked - commits, uncommitted edits and
+    new files alike - as one patch `restore` can apply to a fresh clone. '' when there is
+    nothing, or it can't be made. Works on a copy of the index, so it is safe to take while
+    the agent is using git."""
+    fork = git("merge-base", f"origin/{base_branch}", "HEAD")
+    if not fork:
+        return ""
+    index = WORKSPACE_ROOT.parent / ".snapshot-index"
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    try:
+        shutil.copyfile(WORKSPACE_ROOT / ".git" / "index", index)
+        subprocess.run(["git", "add", "-A"], cwd=WORKSPACE_ROOT, env=env, check=True, capture_output=True, timeout=300)
+        patch = subprocess.run(["git", "diff", "--cached", "--binary", fork], cwd=WORKSPACE_ROOT, env=env, check=True,
+                               capture_output=True, text=True, errors="replace", timeout=300).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[workspace] couldn't snapshot the work in hand: {exc}")
+        return ""
+    finally:
+        index.unlink(missing_ok=True)
+    return patch if patch.strip() and len(patch) <= MAX_SNAPSHOT_BYTES else ""
+
+
+def restore(patch: str, message: str) -> bool:
+    """Apply a `snapshot` to this checkout and commit it. False, with the checkout left as it
+    was, when it no longer applies (the base branch moved under it)."""
+    path = WORKSPACE_ROOT.parent / "earlier-attempt.patch"
+    path.write_text(patch if patch.endswith("\n") else patch + "\n")
+    for how in (["--index"], ["--index", "--3way"]):
+        if _run(["git", "apply", "--binary", *how, str(path)], cwd=WORKSPACE_ROOT, check=False).returncode == 0:
+            return _run(["git", "commit", "-q", "-m", message], cwd=WORKSPACE_ROOT, check=False).returncode == 0
+        _run(["git", "reset", "-q", "--hard"], cwd=WORKSPACE_ROOT, check=False)
+        _run(["git", "clean", "-fdq"], cwd=WORKSPACE_ROOT, check=False)
+    return False
 
 
 def current_branch() -> str:

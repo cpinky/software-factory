@@ -884,7 +884,7 @@ class FactoryApi:
         prd_label = project_setting(project, "prd_label")
         backlog = {"supported": True, "issues": [
             {"id": i.id, "title": i.title, "url": i.url, "labels": i.labels, "prd": prd_label in i.labels,
-             "excerpt": " ".join((i.body or "").split())[:220]}
+             "body": i.body or ""}
             for i in issues if i.id not in in_play and not any(label.startswith("factory:") for label in i.labels)]}
         expires = time.time() + (BACKLOG_ALL_CACHE_SECONDS if full else BACKLOG_CACHE_SECONDS)
         FactoryApi._factory_backlogs.setdefault(project_id, {})[full] = (expires, backlog)

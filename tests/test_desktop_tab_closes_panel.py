@@ -32,7 +32,7 @@ const backend = {
   check_connection: async () => ({ account: "1", runtime: { status: "READY" } }),
   factory_overview: async () => ({ connected: true, paused: false, projects: [project], working: [], needs: [] }),
   factory_board: async () => ({ items, hidden_done: 0 }),
-  factory_backlog: async () => ({ supported: true, issues: [{ id: "7", title: "For later", labels: [], excerpt: "", url: "" }] }),
+  factory_backlog: async () => ({ supported: true, issues: [{ id: "7", title: "For later", labels: [], body: "", url: "" }] }),
   factory_item: async (pid, id) => ({ ...items.find((i) => i.item_id === id), deps: [], deps_detail: [], plan_detail: [], plan: [], artifacts: [] }),
   factory_activity: async () => [event("2", 0), event("3", 1), event("2", 2)],
   factory_webhook_info: async () => ({ url: "https://hooks.example/demo", events: ["issues", "pull_request"], secret_id: "demo" }),

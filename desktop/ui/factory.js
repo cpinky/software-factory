@@ -858,7 +858,7 @@
       <div class="dr-main"><div class="dr-body">
         <div class="dr-note">Not handed to the agents yet. Nothing happens to it until you hand it over${p.tracker_type === "github" ? ` or add the “${esc(p.trigger_label)}” label on GitHub` : ""}.</div>
         ${i.labels.length ? `<dl class="dr-facts"><dt>Labels</dt><dd>${i.labels.map((l) => `<span class="tag-chip">${esc(l)}</span>`).join(" ")}</dd></dl>` : ""}
-        <section class="dr-section"><h5>Description</h5><div class="dr-desc">${i.excerpt ? `${esc(i.excerpt)}${i.excerpt.length >= 220 ? "…" : ""}` : '<span class="muted">No description.</span>'}</div></section>
+        <section class="dr-section"><h5>Description</h5>${i.body ? `<div class="dr-desc md">${window.renderMarkdown(i.body)}</div>` : '<div class="dr-desc"><span class="muted">No description.</span></div>'}</section>
       </div></div>`, "drawer");
   }
 

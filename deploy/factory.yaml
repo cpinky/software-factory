@@ -226,6 +226,14 @@ Resources:
                 # SendMessage: an event that came too early to act on is queued again with a delay.
                 Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:SendMessage]
                 Resource: !GetAtt EventsQueue.Arn
+              - Sid: UnfinishedWorkForRetries
+                Effect: Allow
+                # To sign the two links a retry's sandbox is given (dispatch.resume_links). The sandbox's own
+                # role stays write-only, so one project's agent can't read another's runs.
+                Action: s3:GetObject
+                Resource:
+                  - !Sub "${ArtifactsBucket.Arn}/runs/*/resume.patch"
+                  - !Sub "${ArtifactsBucket.Arn}/runs/*/progress.md"
               - Sid: Metrics
                 Effect: Allow
                 Action: cloudwatch:PutMetricData

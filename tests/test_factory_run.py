@@ -9,7 +9,7 @@ import pytest
 
 from agent import factory_run, review, workspace
 from agent.tools import factory as factory_tools
-from factory import board, store, sync
+from factory import board, dispatch, store, sync
 from factory.trackers import github
 
 BROKEN = "def add(a, b)\n    return a + b\n"            # missing colon: fails the compile check
@@ -85,7 +85,7 @@ def sandbox(tmp_path, project, tracker, monkeypatch):
         slot = store.acquire_slot("demo", 2, "session-1")
         box.agent = ScriptedAgent(steps)
         monkeypatch.setattr(factory_run, "build_agent", lambda *a, **k: box.agent)
-        payload = {"project": store.get_project("demo"), "item": claimed,
+        payload = {"project": store.get_project("demo"), "item": claimed, "resume": dispatch.resume_links(store.get_project("demo"), claimed),
                    "lock": {"owner": "session-1", "fence": claimed["fence"], "slot": slot}}
         asyncio.run(factory_run.run(payload))
         return store.get_item("demo", item_id)
@@ -697,3 +697,122 @@ def test_the_model_is_asked_to_keep_its_stream_alive_and_for_less_when_it_refuse
     with pytest.raises(RuntimeError, match="ThrottlingException"):
         asyncio.run(collect(agent))
     assert agent.model.get_config()["additional_request_fields"] == coding_agent.LIVE_STREAM_FIELDS[0]
+
+
+def test_an_agent_low_on_budget_lands_what_works_and_hands_on_the_rest(sandbox):
+    """Each scripted model call costs 1,200 tokens. With 3 calls' worth kept back from a budget of 7,200,
+    the notice is due after the third call, and what is left is enough to publish."""
+    store.update_project("demo", max_tokens=7200, wind_down_turns=3)
+    refused = []
+
+    def hand_on():
+        sandbox.write(RIGHT)
+        return factory_tools.file_follow_up(
+            "Make add() accept any number of arguments", kind="prd",
+            description="The pull request fixes add() for two numbers. Still to do: accept any number of arguments "
+                        "in calc.py, with tests for none, one and many.")
+
+    item = sandbox.start([
+        lambda: refused.append(factory_tools.file_follow_up("Later", "x" * 100)) or sandbox.write(WRONG),
+        lambda: "still looking",                        # fix round 1: nothing changed
+        lambda: "nearly there",                         # fix round 2: the third call, after which the budget is low
+        hand_on,                                        # fix round 3 carries the notice
+        lambda: "Covers the two-number case only.",
+    ])
+    assert refused[0].startswith("error: a follow-up is only for when")          # not a way out of an ordinary task
+    prompts = sandbox.agent.prompts
+    assert [("Budget notice from the factory" in p) for p in prompts] == [False, False, False, True, False]
+    assert "3,600 of its 7,200 tokens" in prompts[3] and "file_follow_up" in prompts[3]
+    assert "covers part of the issue" in prompts[4]
+
+    # The smaller change went out as a pull request that says so...
+    assert item["status"] == store.IN_REVIEW and item["pr_number"] == 7 and item["follow_up"] == "101"
+    body = sandbox.opened[0]["body"]
+    assert "**This covers part of the issue.**" in body and "accept any number of arguments" in body
+    # ...and the rest is an issue that waits for this one, to be planned, and for a person since plans aren't auto-approved.
+    follow_up = sandbox.tracker.issues["101"]
+    assert follow_up.title == "Make add() accept any number of arguments" and follow_up.labels == [board.PROPOSED, "prd"]
+    assert "Follow-up to #1" in follow_up.body and follow_up.body.rstrip().endswith("Depends on #1")
+    assert any("The rest is #101" in text for _, text in sandbox.tracker.comments)
+    kinds = [e["kind"] for e in store.list_events("demo", "1")]
+    assert kinds.count("wind_down") == 1 and "follow_up" in kinds
+
+
+def test_a_follow_up_starts_by_itself_when_plans_do_and_a_run_with_budget_is_never_told(sandbox):
+    store.update_project("demo", max_tokens=7200, wind_down_turns=3, auto_approve_plans=True)
+    item = sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Fixed."])
+    assert item["status"] == store.IN_REVIEW and "follow_up" not in item and list(sandbox.tracker.issues) == ["1"]
+    assert not any("Budget notice" in p for p in sandbox.agent.prompts)
+
+    run = factory_run.Run({"project": store.get_project("demo"), "item": {"item_id": "1"}, "lock": {"owner": "o", "fence": 1}})
+    run.save = lambda **attrs: None
+    ref = factory_run._file_follow_up(run, {"title": "The rest", "description": "what is left", "kind": "task"}, sandbox.tracker)
+    assert ref == "#101" and sandbox.tracker.issues["101"].labels == ["factory"]
+
+
+def test_a_retry_continues_from_the_work_a_failed_attempt_left(sandbox, monkeypatch):
+    import shutil
+
+    import boto3
+
+    from urllib.parse import unquote, urlparse
+
+    from factory import config
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="artifacts", CreateBucketConfiguration={"LocationConstraint": config.REGION})
+    monkeypatch.setattr(config, "BUCKET_NAME", "artifacts")
+    # The sandbox can't read the bucket: it gets signed links from the dispatcher. Follow them here.
+    fetched = []
+
+    def download(url):
+        path = unquote(urlparse(url).path)
+        assert "X-Amz-Signature" in url
+        fetched.append(path[path.index("runs/"):])
+        return s3.get_object(Bucket="artifacts", Key=fetched[-1])["Body"].read().decode()
+
+    monkeypatch.setattr(factory_run, "_download", download)
+    store.update_project("demo", max_fix_iterations=1)
+
+    def half_done():
+        sandbox.write(WRONG, "start on add")                           # committed, and wrong
+        (sandbox.work / "helpers.py").write_text("def double(n):\n    return n * 2\n")      # new, never committed
+        factory_tools.save_progress("helpers.py is done. add() still subtracts: fix the operator in calc.py.")
+
+    failed = sandbox.start([half_done, lambda: "can't see it"])
+    assert failed["status"] == store.FAILED and failed["resume_attempt"] == 1 and sandbox.branches() == ["main"]
+    assert "The unfinished work was kept" in sandbox.tracker.comments[-1][1]
+    payload = dispatch.agent_payload(store.get_project("demo"), failed | {"lock_owner": "x"}, 0)
+    assert payload["item"]["resume_reason"].startswith("checks were still failing") and payload["resume"]["attempt"] == 1
+    assert dispatch.resume_links(store.get_project("demo"), {"item_id": "1"}) is None           # nothing to continue from
+
+    # A fresh sandbox: nothing of the first attempt is on disk or on GitHub.
+    shutil.rmtree(sandbox.work)
+    monkeypatch.setattr(factory_run, "repo_ready", False)
+    assert sync.requeue(store.get_project("demo"), "1", "retry")
+    seen = {}
+
+    def finish():
+        seen["log"] = _git(sandbox.work, "log", "--format=%s", "origin/main..HEAD").split("\n")[0]
+        seen["helpers"] = (sandbox.work / "helpers.py").read_text()
+        assert (sandbox.work / "calc.py").read_text() == WRONG
+        sandbox.write(RIGHT)
+
+    item = sandbox.start([finish, lambda: "Fixed add()."])
+    task = sandbox.agent.prompts[0]
+    assert "You are continuing this issue, not starting it" in task and "checks were still failing" in task
+    assert "add() still subtracts: fix the operator in calc.py." in task
+    assert fetched == ["runs/demo/1/attempt-1/resume.patch", "runs/demo/1/attempt-1/progress.md"]
+    assert seen == {"log": factory_run.CARRIED_OVER, "helpers": "def double(n):\n    return n * 2\n"}
+    assert item["status"] == store.IN_REVIEW and not item.get("resume_attempt")
+    assert "double" in _git(sandbox.remote, "show", f"{item['branch']}:helpers.py")
+    events = store.list_events("demo", "1")
+    assert "resumed" in [e["kind"] for e in events]
+    # The baseline was taken on the base branch, before the earlier work went in: the test that work
+    # broke is this run's to fix, not something that "was already failing".
+    assert [e["message"] for e in events if e["kind"] == "baseline"][-1].endswith("already failing: none")
+
+    # Stopping an item isn't asking for its work back: the pointer goes with it.
+    store.upsert_item("demo", "9", {"title": "t", "resume_attempt": 1})
+    store.claim_item("demo", "9", "session-9")
+    sync.stop(store.get_project("demo"), "9", "stopped")
+    assert not store.get_item("demo", "9").get("resume_attempt")

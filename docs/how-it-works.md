@@ -296,8 +296,10 @@ call. A tool call is run and its result appended, and the model is called again.
 tool call ends the turn.
 
 - **Tools for a coding run:** `shell`, `read_file`, `edit_file`, `write_file`, `list_dir`,
-  `get_code_context`, `run_checks`, `start_preview_server`, `screenshot_preview`,
-  `stop_preview_server`. There is no tool that pushes or opens a pull request.
+  `get_code_context`, `run_checks`, `save_progress`, `file_follow_up`, `start_preview_server`,
+  `screenshot_preview`, `stop_preview_server`. There is no tool that pushes or opens a pull
+  request. `save_progress` keeps the note a later attempt continues from (section 15);
+  `file_follow_up` hands on what a run low on budget won't get to (below).
 - **Tools for a planning run:** `shell`, `read_file`, `list_dir`, `get_code_context`, `submit_plan`.
 - **Conversation length.** A sliding window drops the oldest messages. Newer Claude models sign
   each thinking block against everything before it, and refuse a request that replays one after
@@ -315,7 +317,7 @@ What wraps every turn (`Run._ask`):
 
 - Each streamed event checks the lock, so a revoked agent stops within a step.
 - Tokens are counted as they stream. Passing the per-attempt budget (`max_tokens`, 4,000,000) ends
-  the turn and fails the run.
+  the turn and fails the run. Before that point a coding run winds down (below).
 - A response cut off for length doesn't fail the attempt: the agent is told why and asked to take
   smaller steps, up to three times.
 - Text before a tool call is treated as thinking aloud. Only the text after the last tool call is
@@ -366,6 +368,35 @@ Details that matter:
 - The coding agent, the planner, the reviewer and interactive sessions all go through this.
 - The coding prompt also asks for a long new file to be written in parts. That is about the output
   limit (a response cut off for length), not about the timeout.
+
+### Running low on budget: winding down
+
+A task too big for its budget used to end as a failure with nothing published. Now a coding run
+is told before the budget is gone, while there is still enough left to land something.
+
+- **When.** Every model call re-sends the conversation, so late calls are the expensive ones.
+  `Run.reserve()` is `wind_down_turns` (30) times the average size of the last 10 model calls,
+  capped at half the budget. Once what is left of the budget is no more than that
+  (`Run.check_budget`, after each model call), the run is winding down. A big budget is told
+  late, a small one earlier, and `wind_down_turns: 0` turns it off. PRD planning never winds down.
+- **How the agent is told.** Once, by `WIND_DOWN_PROMPT`: on the next tool output (the same route
+  a person's steering note takes, `steer.attach`), or with the next prompt if the turn ended
+  first. It says to start nothing new, get what works passing and committed, and call
+  `file_follow_up` for whatever is left.
+- **`file_follow_up(title, description, kind)`** only records the hand-over, and refuses unless
+  the run is winding down. `kind` is `task` for a modest remainder, `prd` for more: the planner
+  then breaks it down like any PRD.
+- **The rest of the run is the usual one.** The checks still gate the work. The reviewer is told
+  the change is partial on purpose (`_partial_note`), so it judges what is there and doesn't ask
+  for the missing part. The pull request says it covers part of the issue and what is left.
+- **Filing it** (`_file_follow_up`, once the pull request is open or the branch is waiting at the
+  review gate). The new issue ends with `Depends on #<this issue>`, so it starts only after this
+  pull request merges and its agent sees the landed work. With `auto_approve_plans` it gets the
+  trigger label and starts by itself; otherwise `factory:proposed`, and it waits in the backlog.
+  A PRD follow-up also gets the `prd` label. If the tracker refuses, the run still publishes:
+  the text is in the pull request and in the `follow-up.md` artifact.
+- **If nothing can be landed**, the run fails at the budget as before, files nothing, and its
+  work is kept for a retry (section 15).
 
 ## 10. Checks and the baseline
 
@@ -569,7 +600,7 @@ being worked on; a rework once it is in review or failed.
 | --- | --- | --- |
 | Published | `IN_REVIEW` | Lock released by the same write |
 | Planned (a PRD) | `PLANNED` | |
-| `GaveUp`: no changes, checks still failing, over budget | `FAILED` | A fresh sandbox wouldn't help |
+| `GaveUp`: no changes, checks still failing, over budget | `FAILED` | A fresh sandbox wouldn't help. The work in hand is kept for a retry |
 | Any other exception | `READY`, or `FAILED` after `max_attempts` | Infrastructure trouble; a fresh sandbox may do better |
 | Lost the lock | Not written | Someone else owns it; publish nothing |
 
@@ -577,12 +608,44 @@ Whatever the outcome, the `finally` block:
 
 - keeps unpublished work as `diff.patch`, so it isn't thrown away;
 - uploads the artifacts: `transcript.json`, `context.md`, `checks-before.json`, `checks.json`,
-  `diff.patch`, up to 12 screenshots, `plan.json`;
+  `diff.patch`, `progress.md`, `follow-up.md`, up to 12 screenshots, `plan.json`;
 - adds the tokens used to the project's month;
 - releases the slot and records the session as finished. The next tick shuts the microVM down.
 
 If the sandbox dies without reaching `finally`, the lease runs out and the tick's reap step does
 the equivalent.
+
+### Picking up where a failed attempt stopped
+
+A fresh sandbox used to mean starting the issue from nothing. Now a first pass at an issue (not a
+rework, which continues a pushed branch, and not a PRD) leaves its work where the next attempt
+finds it.
+
+- **What is kept.** `workspace.snapshot()`: everything that differs from where the branch
+  forked, as one binary patch: commits, uncommitted edits and new files (ignored files excepted).
+  It is built on a copy of the git index, so it can be taken while the agent is using git. With it
+  goes the agent's progress note, which the coding prompt asks it to keep up to date with the
+  `save_progress` tool: what is done, what remains, decisions, dead ends.
+- **When.** `Run.checkpoint()` writes `resume.patch` and `progress.md` to
+  `runs/<project>/<item>/attempt-<n>/` every 5 minutes if they changed, and once more as the run
+  fails (`_fail`). The first checkpoint sets `resume_attempt` on the item, so even a sandbox that
+  dies without a word leaves a pointer. `_fail` also stores `resume_reason`, because claiming an
+  item clears `error`.
+- **Getting it back.** The sandbox's role can write to the bucket but not read it, and that stays
+  so: one project's agent must not be able to read another's runs. The dispatcher signs two
+  one-hour links for exactly that attempt's `resume.patch` and `progress.md`
+  (`dispatch.resume_links`, in the payload as `resume`); the Lambda role may read only those two
+  file names. The sandbox downloads them as it starts (`Run.fetch_earlier`).
+- **The next attempt** (`Run.resume`, in `_implement`) applies the patch to its fresh clone as
+  one commit, "Work carried over from an earlier attempt (unverified)", and the task prompt tells
+  the agent it is continuing: why the last attempt stopped, its progress note, and to read the
+  carried-over diff before anything else. If the patch no longer applies because the base branch
+  moved, the checkout stays clean and the patch is left beside it for the agent to read.
+- **After the baseline, on purpose.** The baseline checks run on the base branch first. Applied
+  earlier, a check the carried-over work broke would have counted as "already failing" and been
+  excused.
+- **Cleared** when the run publishes, and when a person stops or drops the item: that isn't
+  asking for the work back. Retry and Retry with instructions keep it.
 
 ## 16. The desktop app
 
@@ -750,6 +813,8 @@ five to ten times per item. Layout tests are where the time goes, so they follow
 | Attempts per item | 3 | `max_attempts` |
 | Fix rounds / review rounds / rework rounds | 5 / 2 / 3 | project settings |
 | Tokens per attempt | 4,000,000 | `max_tokens` |
+| Budget kept back for winding down | 30 model calls, at most half the budget | `wind_down_turns`, `MAX_RESERVE` |
+| Work in hand saved | every 5 min | `CHECKPOINT_SECONDS` |
 | Tokens per month | no limit unless set | `monthly_token_budget` |
 | Check timeout / setup timeout | 900 s / 1200 s | `check_timeout_seconds`, `checks.py` |
 | Model read timeout | 120 s with a live stream, 900 s without | `coding_agent.py` |
@@ -779,7 +844,9 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
 - **Event sort keys are only second-precise.** Two events in the same second can come back in
   either order; compare `at`, and don't rely on position.
 - **The sandbox can write artifacts but not read them.** Anything a later sandbox needs to read
-  goes in the table, which is why the baseline cache lives there and not in S3.
+  goes in the table, which is why the baseline cache lives there and not in S3. The one exception
+  is a failed attempt's work, too big for the table: the dispatcher hands the next sandbox signed
+  links to it (section 15). A test with a fake bucket won't notice a read the role doesn't allow.
 - **A model that is working can send nothing for minutes.** Thinking is hidden by default and tool
   input is delivered whole. Don't tune a timeout around that; ask the model for a live stream
   (section 9). Three identical failures in three sandboxes are the signature of a task that hits the

@@ -20,6 +20,7 @@ import boto3
 from botocore.config import Config
 
 from . import board, metrics, store, sync, trackers
+from . import config
 from .config import REGION, project_setting, token_budget
 
 # Never retry an invocation: a retry would start the same task twice.
@@ -122,12 +123,36 @@ def _deps_done(project: dict, item: dict, cache: dict) -> bool:
     return True
 
 
+RESUME_LINK_SECONDS = 3600
+
+
+def resume_links(project: dict, item: dict) -> dict | None:
+    """Links to what an earlier attempt at this item left (its work as a patch, and its progress
+    note), for the sandbox that continues it. The sandbox's own role can only write to the bucket,
+    so it is handed exactly these two objects, for an hour, and nothing else. None when there is
+    nothing to continue from."""
+    attempt = item.get("resume_attempt")
+    if not attempt or not config.BUCKET_NAME:
+        return None
+    try:
+        s3 = boto3.client("s3", region_name=REGION, config=Config(signature_version="s3v4"))
+        prefix = f"runs/{project['id']}/{item['item_id']}/attempt-{int(attempt)}"
+        link = lambda name: s3.generate_presigned_url(  # noqa: E731
+            "get_object", Params={"Bucket": config.BUCKET_NAME, "Key": f"{prefix}/{name}"}, ExpiresIn=RESUME_LINK_SECONDS)
+        return {"attempt": int(attempt), "patch": link("resume.patch"), "note": link("progress.md")}
+    except Exception as exc:  # noqa: BLE001 - the attempt starts from the base branch instead
+        print(f"could not link the earlier attempt's work for {project['id']}/{item.get('item_id')}: {exc}")
+        return None
+
+
 def agent_payload(project: dict, item: dict, slot: int) -> dict:
     return {
+        "resume": resume_links(project, item),
         "action": "factory_run",
         "project": {k: v for k, v in project.items() if k not in ("pk", "sk")},
         "item": {k: item.get(k) for k in ("item_id", "kind", "title", "body", "url", "labels", "deps", "attempts",
-                                          "rework", "branch", "pr_number", "plan", "plan_issues", "steer_seen")},
+                                          "rework", "branch", "pr_number", "plan", "plan_issues", "steer_seen",
+                                          "resume_attempt", "resume_reason")},
         "lock": {"owner": item["lock_owner"], "fence": item["fence"], "slot": slot},
     }
 

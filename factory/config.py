@@ -32,6 +32,7 @@ DEFAULTS = {
     "max_review_rounds": 2,          # reviewer -> fix rounds
     "max_rework_rounds": 3,          # times a PR is reopened for review / CI feedback
     "max_tokens": 4_000_000,         # input + output tokens per attempt
+    "wind_down_turns": 30,           # model calls' worth of budget kept back for landing a smaller change; 0 = never wind down
     "max_plan_tasks": 20,
     "check_timeout_seconds": 900,
     "poll_seconds": 120,

@@ -23,15 +23,45 @@ def issue_fields(project: dict, issue: trackers.Issue) -> dict:
     }
 
 
+# An item the factory took back still has the trigger label for a moment (longer when the
+# tracker refuses the removal). A sync that sees "cancelled, but labelled" must not read that as
+# "someone wants it again", so the item says where its own removal stands, in `unlabelling`:
+UNLABEL_PENDING = "pending"     # not known to have gone through: a label on the issue is the factory's to remove
+UNLABEL_REMOVED = "removed"     # the tracker accepted it; until a sync sees the label gone, a listing that
+#                                 still shows it may be stale, so it is checked against the issue itself
+_UNLABEL = ("unlabelling", "unlabel_error")
+
+
+def unlabel(project: dict, item_id: str, tracker=None) -> bool:
+    """The tracker half of taking an item back: remove the trigger label, first, then the
+    factory's state labels. Safe to repeat. A refusal is kept on the item (`unlabel_error`) and
+    in its history once per reason; the next sync tries again. True when the label came off."""
+    pid, label = project["id"], project_setting(project, "trigger_label")
+    try:
+        tracker = tracker or trackers.for_project(project)
+        tracker.remove_label(item_id, label)
+    except Exception as exc:  # noqa: BLE001 - the item is cancelled either way; a sync retries
+        reason = str(exc)[:300] or type(exc).__name__
+        if (store.get_item(pid, item_id) or {}).get("unlabel_error") != reason \
+                and store.update_unlocked(pid, item_id, (store.CANCELLED,), unlabel_error=reason):
+            store.add_event(pid, item_id, "unlabel_failed", f"couldn't remove the '{label}' label in the tracker ({reason}); trying again on each sync")
+        return False
+    store.update_unlocked(pid, item_id, (store.CANCELLED,), unlabelling=UNLABEL_REMOVED, removes=("unlabel_error",))
+    board.reflect(project, item_id, None, tracker=tracker)
+    return True
+
+
 def cancel(project: dict, item_id: str, message: str) -> bool:
     """Take an item back from the agents. The issue stays open but loses the trigger
     label (and any factory state label), so it is an ordinary backlog issue again.
-    Leaving the trigger label on would make the next sync read it as "wanted again"
-    and queue it straight back. False when an agent holds the item or it is finished."""
-    if not store.update_unlocked(project["id"], item_id, (store.READY, store.FAILED, store.IN_REVIEW), status=store.CANCELLED):
+    Until that removal is known to have happened the item is marked `unlabelling`, so a
+    sync doesn't read the label as "wanted again" and queue it straight back.
+    False when an agent holds the item or it is finished."""
+    if not store.update_unlocked(project["id"], item_id, (store.READY, store.FAILED, store.IN_REVIEW), status=store.CANCELLED,
+                                 unlabelling=UNLABEL_PENDING):
         return False
     store.add_event(project["id"], item_id, "cancelled", message)
-    board.reflect(project, item_id, None, previous=(*board.STATE_LABELS, project_setting(project, "trigger_label")))
+    unlabel(project, item_id)
     return True
 
 
@@ -47,20 +77,21 @@ def stop(project: dict, item_id: str, message: str) -> dict | None:
     item = store.get_item(pid, item_id)
     if not item or item["status"] not in store.ACTIVE:
         return None
-    if not store.revoke_lock(item, store.CANCELLED):
+    if not store.revoke_lock(item, store.CANCELLED, unlabelling=UNLABEL_PENDING):
         # The agent finished or failed in the moment between reading and writing.
         return {"was": "waiting", "session_id": None} if cancel(project, item_id, message) else None
     owner = item.get("lock_owner") or ""
     if item.get("slot") is not None and owner:
         store.release_slot(pid, int(item["slot"]), owner)      # let the next queued item start
     store.add_event(pid, item_id, "cancelled", message)
-    board.reflect(project, item_id, None, previous=(*board.STATE_LABELS, project_setting(project, "trigger_label")))
+    unlabel(project, item_id)
     return {"was": "working", "session_id": item.get("session_id") or owner or None}
 
 
 def requeue(project: dict, item_id: str, message: str) -> bool:
     """Queue a failed or cancelled item again, putting back the trigger label a cancel removed."""
-    if not store.update_unlocked(project["id"], item_id, (store.FAILED, store.CANCELLED), status=store.READY, attempts=0):
+    if not store.update_unlocked(project["id"], item_id, (store.FAILED, store.CANCELLED), status=store.READY, attempts=0,
+                                 removes=_UNLABEL):
         return False
     store.add_event(project["id"], item_id, "queued", message)
     board.reflect(project, item_id, project_setting(project, "trigger_label"), previous=())
@@ -82,8 +113,18 @@ def sync_project(project: dict, tracker=None) -> dict:
             store.add_event(pid, issue.id, "queued", f"picked up from the tracker: {issue.title}")
             metrics.emit("ItemsQueued", project=pid)
         elif before.get("status") == store.CANCELLED:
+            removal = before.get("unlabelling")
+            if removal == UNLABEL_PENDING:
+                unlabel(project, issue.id, tracker)      # the factory's own removal hasn't landed: finish it
+                continue
+            if removal == UNLABEL_REMOVED:
+                # The tracker took the removal, so either this listing is behind or someone has put
+                # the label back since. The issue itself says which.
+                fresh = tracker.get_issue(issue.id)
+                if fresh is None or label not in fresh.labels:
+                    continue
             # The trigger label came back: the issue is wanted again.
-            if store.update_unlocked(pid, issue.id, (store.CANCELLED,), status=store.READY, attempts=0):
+            if store.update_unlocked(pid, issue.id, (store.CANCELLED,), status=store.READY, attempts=0, removes=_UNLABEL):
                 counts["requeued"] += 1
                 store.add_event(pid, issue.id, "queued", "trigger label restored; queued again")
 
@@ -91,6 +132,9 @@ def sync_project(project: dict, tracker=None) -> dict:
     # closing its issue by hand finishes it, whatever became of its sub-tasks.
     items = store.list_items(pid)
     for item in items:
+        if item["status"] == store.CANCELLED and item.get("unlabelling") and item["item_id"] not in seen:
+            # The label is seen to be gone: from here on, a label on this issue is someone asking for it.
+            store.update_unlocked(pid, item["item_id"], (store.CANCELLED,), removes=_UNLABEL)
         if item["item_id"] in seen or item["status"] in (store.DONE, store.CANCELLED) or item["status"] in store.ACTIVE:
             continue
         issue = tracker.get_issue(item["item_id"])
@@ -572,7 +616,8 @@ def process_event(project: dict, event: dict) -> dict | None:
             # request anyway. The work landed, so it is done, not lost.
             if store.update_unlocked(pid, item["item_id"], (store.IN_REVIEW, store.READY, store.FAILED, store.CANCELLED),
                                      status=store.DONE, merged=True,
-                                     removes=("rework", "pending_pr", "conflicted", "conflict_key", "conflict_sent", "automerge", "issue_closed")):
+                                     removes=("rework", "pending_pr", "conflicted", "conflict_key", "conflict_sent", "automerge", "issue_closed",
+                                              *_UNLABEL)):
                 store.add_event(pid, item["item_id"], "done", f"pull request #{event['pr_number']} merged")
                 metrics.emit("ItemsDone", project=pid)
                 board.reflect(project, item["item_id"], None)

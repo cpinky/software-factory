@@ -108,6 +108,23 @@ The usual path is `READY → CLAIMED → RUNNING → IN_REVIEW → DONE`. The si
   label. Leaving the label on would make the next sync queue it straight back.
 - **Stop**: the same for an item an agent is working on right now. The agent's lock is revoked; it
   stops at its next step and publishes nothing.
+- **The label doesn't come off in the same instant**, and a sync can run in between: removing a
+  label sends a webhook, which starts one. "Cancelled, but labelled" would then read as "someone
+  wants it again" and a second agent would start. So the write that cancels an item also sets
+  `unlabelling` on it, and `sync.unlabel` does the tracker half (trigger label first, then the
+  state labels):
+
+  | `unlabelling` | Means | A sync that finds the issue still labelled |
+  | --- | --- | --- |
+  | `pending` | The removal isn't known to have gone through | Tries the removal again; never queues it |
+  | `removed` | The tracker accepted the removal | Reads the issue itself: no label there means the listing is behind, so nothing; a label there means someone put it back, so it is queued |
+  | not set | The label has been seen gone (or the factory never removed one) | Queues it: the label is a request |
+
+  A sync clears `unlabelling` when the issue is no longer among the labelled ones. Queuing the item
+  again (Retry, hand to agents, `/factory retry`) clears it too. A removal the tracker refuses
+  leaves the item `pending` with the reason in `unlabel_error` and, once per reason, in its
+  history; every sync retries. Meanwhile the app lists the issue in the Backlog with a note, since
+  it is on neither the board nor the tracker's list of unlabelled issues.
 
 Two kinds of write exist, and the difference matters:
 
@@ -180,7 +197,8 @@ Two details:
 - An issue with the PRD label (`prd`) is a PRD, planned and not coded. That can only change before
   work starts.
 - An item whose issue was closed becomes `DONE`. One whose issue lost the label becomes `CANCELLED`.
-  A cancelled item whose label came back is queued again.
+  A cancelled item whose label came back is queued again, unless the label is only still there
+  because the factory's own removal hasn't gone through (`unlabelling`, section 3).
 - `Depends on #12` lines in an issue body become the item's `deps`; the dispatcher holds the item
   until each is done.
 

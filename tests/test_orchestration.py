@@ -580,3 +580,104 @@ def test_a_planned_prd_is_done_once_every_sub_task_is(project, tracker):
     assert sync.sync_project(project)["done"] == 1
     assert store.get_item("demo", "3")["status"] == store.DONE
     assert "issue closed in the tracker" in [e["message"] for e in store.list_events("demo", "3")]
+
+
+def _working(item_id, session="s1"):
+    claimed = store.claim_item("demo", item_id, session)
+    store.update_locked("demo", item_id, session, claimed["fence"], status=store.RUNNING, session_id=session)
+    return claimed
+
+
+def test_a_stopped_item_is_not_queued_again_by_a_sync_that_runs_before_its_label_is_gone(project, tracker, monkeypatch):
+    sandboxes = Sandboxes()
+    monkeypatch.setattr(dispatch, "start_agent", sandboxes)
+    tracker.add(1, "Plan me", labels=["factory", "prd", board.IN_PROGRESS])
+    sync.sync_project(project)
+    _working("1")
+
+    # Taking the first label off sends a webhook, and the sync it starts runs while the stop is
+    # still under way. That sync used to see "cancelled, but labelled" and start a second agent.
+    remove, during = tracker.remove_label, []
+
+    def remove_label(issue_id, label):
+        if not during:
+            during.append(dispatch.tick(do_sync=False) and None)
+            during.append(sync.sync_project(project))
+            during.append(dispatch.tick(do_sync=False))
+        remove(issue_id, label)
+
+    monkeypatch.setattr(tracker, "remove_label", remove_label)
+    assert sync.stop(project, "1", "stopped from the desktop app")["was"] == "working"
+    assert during[1]["requeued"] == 0 and sandboxes.started == []
+    item = store.get_item("demo", "1")
+    assert item["status"] == store.CANCELLED and item["unlabelling"] == sync.UNLABEL_REMOVED
+    assert tracker.issues["1"].labels == ["prd"]                  # the trigger label and the state label are gone
+    assert [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "queued"] == ["picked up from the tracker: Plan me"]
+
+    # The next sync sees the label gone and stops keeping track of it.
+    assert sync.sync_project(project)["requeued"] == 0 and "unlabelling" not in store.get_item("demo", "1")
+    # From then on a label on the issue is someone asking for it, as it always was.
+    tracker.add_label("1", "factory")
+    assert sync.sync_project(project)["requeued"] == 1 and store.get_item("demo", "1")["status"] == store.READY
+
+
+def test_a_label_the_tracker_will_not_remove_never_restarts_a_stopped_item(project, tracker, monkeypatch):
+    sandboxes = Sandboxes()
+    monkeypatch.setattr(dispatch, "start_agent", sandboxes)
+    tracker.add(1)
+    sync.sync_project(project)
+    _working("1")
+    remove, broken = tracker.remove_label, [True]
+
+    def remove_label(issue_id, label):
+        if broken[0]:
+            raise RuntimeError("403 Resource not accessible")
+        remove(issue_id, label)
+
+    monkeypatch.setattr(tracker, "remove_label", remove_label)
+    sync.stop(project, "1", "stopped from the desktop app")
+    item = store.get_item("demo", "1")
+    assert (item["status"], item["unlabelling"], item["unlabel_error"]) == (store.CANCELLED, sync.UNLABEL_PENDING, "403 Resource not accessible")
+    assert "factory" in tracker.issues["1"].labels
+
+    # Sync after sync, it stays stopped, and the failure is in its history once.
+    for _ in range(3):
+        store.update_project("demo", last_synced=0)
+        assert dispatch.tick()["started"] == 0
+    assert store.get_item("demo", "1")["status"] == store.CANCELLED and sandboxes.started == []
+    assert [e["kind"] for e in store.list_events("demo", "1")].count("unlabel_failed") == 1
+
+    # The tracker comes round: the next sync finishes the removal.
+    broken[0] = False
+    sync.sync_project(project)
+    item = store.get_item("demo", "1")
+    assert "factory" not in tracker.issues["1"].labels and item["unlabelling"] == sync.UNLABEL_REMOVED and "unlabel_error" not in item
+    assert store.get_item("demo", "1")["status"] == store.CANCELLED
+
+    # Asking for it again (the app's Retry, `/factory retry`) is a new decision: it is queued, with nothing left over.
+    assert sync.requeue(project, "1", "retry requested")
+    item = store.get_item("demo", "1")
+    assert item["status"] == store.READY and "unlabelling" not in item and "factory" in tracker.issues["1"].labels
+
+
+def test_a_listing_that_lags_is_told_apart_from_a_label_someone_put_back(project, tracker, monkeypatch):
+    from factory.trackers.base import Issue
+    tracker.add(1)
+    tracker.add(2)
+    sync.sync_project(project)
+    assert sync.cancel(project, "1", "moved back to the backlog") and sync.cancel(project, "2", "moved back to the backlog")
+    assert store.get_item("demo", "1")["unlabelling"] == sync.UNLABEL_REMOVED and tracker.issues["1"].labels == []
+
+    # The tracker's list of labelled issues is behind: it still shows #1 with the label it no longer has.
+    stale = Issue("1", "Do a thing", "", "https://t/1", ["factory"], True, None)
+    listing = tracker.list_issues
+    monkeypatch.setattr(tracker, "list_issues", lambda label: [stale])
+    assert sync.sync_project(project)["requeued"] == 0 and store.get_item("demo", "1")["status"] == store.CANCELLED
+    assert store.get_item("demo", "1")["unlabelling"] == sync.UNLABEL_REMOVED      # still watching: the label hasn't been seen gone
+
+    # Someone puts the label back on #2 before any sync has seen it gone: that is a request, and it is honoured.
+    monkeypatch.setattr(tracker, "list_issues", listing)
+    tracker.add_label("2", "factory")
+    counts = sync.sync_project(project)
+    assert counts["requeued"] == 1 and store.get_item("demo", "2")["status"] == store.READY
+    assert "unlabelling" not in store.get_item("demo", "2") and "unlabelling" not in store.get_item("demo", "1")

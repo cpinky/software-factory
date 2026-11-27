@@ -811,6 +811,43 @@ def test_an_items_checks_are_shown_with_their_output_and_what_was_already_failin
     assert seen["checks"][1]["before"]["stderr"] == "No module named pytest" and seen["checks"][0]["before"] is None
 
 
+def test_a_stopped_issue_whose_label_will_not_come_off_is_still_in_the_backlog(api, tracker, monkeypatch):
+    from factory import sync
+    tracker.list_backlog = lambda label, limit=100: [i for i in tracker.issues.values() if i.open and label not in i.labels]
+    monkeypatch.setattr(FactoryApi, "_factory_backlogs", {})
+    stopped = api.factory_create_issue("demo", "Stop me")["item_id"]
+    remove, broken = tracker.remove_label, [True]
+
+    def remove_label(issue_id, label):
+        if broken[0]:
+            raise RuntimeError("403 Resource not accessible")
+        remove(issue_id, label)
+
+    monkeypatch.setattr(tracker, "remove_label", remove_label)
+    assert api.factory_cancel("demo", stopped)["was"] == "waiting"
+    assert "factory" in tracker.issues[stopped].labels               # the tracker kept the label
+
+    # It is on neither the board nor the tracker's list of unlabelled issues, so the backlog adds it, and says why.
+    held = [i for i in api.factory_backlog("demo", refresh=True)["issues"] if i["id"] == stopped]
+    assert len(held) == 1 and held[0]["unlabelling"] is True and held[0]["unlabel_error"] == "403 Resource not accessible"
+    assert held[0]["title"] == "Stop me"
+
+    # Once the label is off it is an ordinary backlog issue again, listed once.
+    broken[0] = False
+    sync.sync_project(store.get_project("demo"))
+    listed = [i for i in api.factory_backlog("demo", refresh=True)["issues"] if i["id"] == stopped]
+    assert len(listed) == 1 and "unlabelling" not in listed[0]
+
+    # Handing a held issue over again queues it, with nothing left over from the stop.
+    broken[0] = True
+    again = api.factory_create_issue("demo", "Stop me too")["item_id"]
+    api.factory_cancel("demo", again)
+    api.factory_hand_off("demo", again)
+    item = store.get_item("demo", again)
+    assert item["status"] == store.READY and "unlabelling" not in item and "unlabel_error" not in item
+    assert sync.sync_project(store.get_project("demo"))["requeued"] == 0 and store.get_item("demo", again)["status"] == store.READY
+
+
 def test_a_closed_issue_does_not_come_back_as_backlog_while_the_tracker_catches_up(api, tracker, monkeypatch):
     """GitHub's list of open issues lags a close by a few seconds. The item is off the board by then,
     so the issue used to show up in Backlog for one refresh and then vanish."""

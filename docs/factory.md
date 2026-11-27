@@ -210,7 +210,11 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   pushed, and an open pull request is left as it is. **Remove from queue**
   does the same for an item no agent has started. Either way the issue stays
   open and returns to the backlog; **Retry** starts it again from the
-  beginning.
+  beginning. A stop holds even if the tracker is slow to drop the trigger
+  label or refuses to: the item stays stopped, the factory retries the
+  removal on each sync, and the issue's panel in the Backlog says so. Adding
+  the label back yourself, or handing the issue over again, is what restarts
+  it.
 - **Move to backlog** (beside the item's tabs) takes an item back from the
   agents without closing anything: the issue stays open, its trigger label is
   removed, and it returns to the Backlog column, where **Hand to agents**

@@ -205,7 +205,8 @@ def test_backlog_lists_unlabelled_issues_and_hands_them_off(api, tracker, monkey
 
     backlog = api.factory_backlog("demo")
     assert backlog["supported"] and [i["id"] for i in backlog["issues"]] == ["2", saved["item_id"]]
-    assert backlog["issues"][0]["excerpt"] == "Tidy the logs" and backlog["issues"][1]["prd"] is True
+    # The whole description, as written: the panel shows a backlog issue the way it shows any item.
+    assert backlog["issues"][0]["body"] == "Tidy   the\nlogs" and backlog["issues"][1]["prd"] is True
 
     api.factory_hand_off("demo", "2")
     assert "factory" in tracker.issues["2"].labels and store.get_item("demo", "2")["status"] == store.READY

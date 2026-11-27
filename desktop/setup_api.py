@@ -51,6 +51,7 @@ STAGES = [
     ("image", "Building and uploading the agent image", re.compile(r"^==> Building and pushing")),
     ("runtime", "Creating the agent runtime", re.compile(r"^==> Creating/updating AgentCore")),
     ("factory", "Deploying the factory (queue, scheduler, webhooks)", re.compile(r"^==> (Packaging|Creating deployment bucket|Deploying the factory)")),
+    ("settle", "Waiting for the agent runtime to be ready", re.compile(r"^==> Waiting for the agent runtime")),
     ("ready", "Ready", re.compile(r"^==> Factory ready")),
 ]
 
@@ -218,7 +219,10 @@ class SetupApi:
 
     def _setup_existing(self, region: str) -> dict:
         """An AWS Software Factory deployment already in this account and region, if any."""
-        found = {"runtime_arn": None, "runtime_status": None, "stack_status": None, "model_id": None}
+        # `deployed_at` (epoch seconds) and `runtime_version`: when the runtime was last updated, which
+        # every deploy does, so it is when this deployment was last deployed.
+        found = {"runtime_arn": None, "runtime_status": None, "stack_status": None, "model_id": None,
+                 "deployed_at": None, "runtime_version": None}
         try:
             client = boto3.client("bedrock-agentcore-control", region_name=region)
             for page in client.get_paginator("list_agent_runtimes").paginate():
@@ -227,6 +231,10 @@ class SetupApi:
                         found.update(runtime_arn=runtime.get("agentRuntimeArn"), runtime_status=runtime.get("status"))
                         detail = client.get_agent_runtime(agentRuntimeId=runtime["agentRuntimeId"])
                         found["model_id"] = (detail.get("environmentVariables") or {}).get("BEDROCK_MODEL_ID") or None
+                        found["runtime_status"] = detail.get("status") or found["runtime_status"]
+                        found["runtime_version"] = detail.get("agentRuntimeVersion") or None
+                        updated = detail.get("lastUpdatedAt")
+                        found["deployed_at"] = int(updated.timestamp()) if hasattr(updated, "timestamp") else None
         except (ClientError, BotoCoreError, KeyError):
             pass
         try:

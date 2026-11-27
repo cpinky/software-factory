@@ -665,6 +665,11 @@ and hand work to the agents, without the desktop app being open.
    table, bucket, region, token secret, and a fresh `FACTORY_IMAGE_ID`.
 4. Package the Lambdas and create or update the CloudFormation stack (`deploy/factory.yaml`):
    table, bucket, queues, Lambdas, API, schedule, alarms, dashboard.
+5. Wait for the runtime to be `READY` (`deploy/wait_runtime.py`). Step 3 only submits the change;
+   AgentCore rolls the new image out afterwards, and the runtime reads `CREATING` or `UPDATING`
+   until it has. The script asks every 5 seconds, for up to 15 minutes (`RUNTIME_READY_TIMEOUT`).
+   A status ending in `FAILED`, or running out of time, fails the deploy with AgentCore's reason,
+   so "deployed" always means the new runtime is the one serving.
 
 The image tag is always `:latest`, so it can't tell two builds apart. `FACTORY_IMAGE_ID` (the
 deployment's timestamp) is what does.
@@ -682,6 +687,19 @@ What takes effect when:
 finishes, the wizard shows its closing screen once; opened again in the same session, it looks at
 the account afresh (`setup_use_account`) and offers the update again, so several deploys in a row
 don't need the app restarted.
+
+The deploy is a background process of the app (`setup_deploy`), not of the wizard, so the wizard
+can be closed while it runs. `desktop/ui/setup.js` keeps polling `setup_deploy_status` either way:
+
+- Opened during a deploy, the wizard goes straight to the progress screen, at the stage it is on.
+- If the deploy ends while the wizard is closed, a toast says how it went, and the outcome is
+  kept (`W.unseen`): the next time the wizard opens it shows the closing screen, or the failure
+  with its log, before anything else.
+
+The Deploy step of an account that already has a deployment says when it was last deployed, the
+runtime's version and its status. These come from the runtime itself (`lastUpdatedAt`,
+`agentRuntimeVersion` and `status`, read in `_setup_existing`), so they are right whichever
+machine deployed it.
 
 One more thing follows from the design: agents work on a clone of the project's base branch. When
 the project *is* this repo, a fix on a feature branch isn't in what agents see, or in the tests

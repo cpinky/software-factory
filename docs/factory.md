@@ -106,7 +106,7 @@ wizard (AWS account, requirements, GitHub token, deploy) and connect a project
 from the Factory view. By hand:
 
 ```bash
-./deploy/deploy.sh                       # image, runtime, and the factory stack
+./deploy/deploy.sh                       # image, runtime, the factory stack; waits for the runtime to be ready
 pip install -e .
 
 cloudagent factory project add web \

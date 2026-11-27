@@ -343,13 +343,13 @@ def expire_lock(item: dict, status: str, error: str) -> bool:
     ) is not None
 
 
-def revoke_lock(item: dict, status: str) -> bool:
+def revoke_lock(item: dict, status: str, **attrs) -> bool:
     """Take an item away from the agent working on it, on a person's say-so. The agent finds
     out the next time it renews its lease or saves, and stops without publishing anything.
-    Conditional on the agent we saw still being the owner."""
+    Conditional on the agent we saw still being the owner. `attrs` are set in the same write."""
     return _update(
         _item_key(item["project_id"], item["item_id"]),
-        {"status": status, "gsi1pk": f"STATUS#{status}", "updated_at": _iso()},
+        {**attrs, "status": status, "gsi1pk": f"STATUS#{status}", "updated_at": _iso()},
         removes=("lock_owner", "lock_expires"),
         condition=_OWNED, values={":owner": item.get("lock_owner", ""), ":fence": item.get("fence", 0)},
     ) is not None

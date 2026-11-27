@@ -856,7 +856,11 @@
         </div>
       </div>
       <div class="dr-main"><div class="dr-body">
-        <div class="dr-note">Not handed to the agents yet. Nothing happens to it until you hand it over${p.tracker_type === "github" ? ` or add the “${esc(p.trigger_label)}” label on GitHub` : ""}.</div>
+        ${i.unlabelling
+          ? `<div class="dr-note${i.unlabel_error ? " warn" : ""}">Taken back from the agents; nothing happens to it until you hand it over again. ${i.unlabel_error
+            ? `The factory couldn't remove the “${esc(p.trigger_label)}” label in ${esc(TRACKER_LABEL[p.tracker_type] || p.tracker_type)} (${esc(i.unlabel_error)}) and tries again on each sync. Removing the label there yourself also settles it.`
+            : `The factory is still removing its “${esc(p.trigger_label)}” label in ${esc(TRACKER_LABEL[p.tracker_type] || p.tracker_type)}.`}</div>`
+          : `<div class="dr-note">Not handed to the agents yet. Nothing happens to it until you hand it over${p.tracker_type === "github" ? ` or add the “${esc(p.trigger_label)}” label on GitHub` : ""}.</div>`}
         ${i.labels.length ? `<dl class="dr-facts"><dt>Labels</dt><dd>${i.labels.map((l) => `<span class="tag-chip">${esc(l)}</span>`).join(" ")}</dd></dl>` : ""}
         <section class="dr-section"><h5>Description</h5>${i.body ? `<div class="dr-desc md">${window.renderMarkdown(i.body)}</div>` : '<div class="dr-desc"><span class="muted">No description.</span></div>'}</section>
       </div></div>`, "drawer");
@@ -914,7 +918,7 @@
       review: [/^request_changes/.test(e.message) ? "bad" : "ok", IC.eye], published: ["ok", ICONS.pr], planned: ["ok", ICONS.check],
       related: ["", ICONS.folder], ready: ["ok", IC.eye], steer: ["", ICONS.pencil], steered: ["live", ICONS.pencil], merged: ["ok", ICONS.pr], automerge: ["", ICONS.pr],
       conflict: ["bad", ICONS.alert], approved: ["ok", ICONS.check], done: ["ok", ICONS.check], failed: ["bad", ICONS.alert], reaped: ["bad", ICONS.alert],
-      start_failed: ["bad", ICONS.alert], cancelled: ["", ICONS.x], rework: ["", ICONS.pencil], artifacts: ["", ICONS.folder],
+      start_failed: ["bad", ICONS.alert], unlabel_failed: ["bad", ICONS.alert], cancelled: ["", ICONS.x], rework: ["", ICONS.pencil], artifacts: ["", ICONS.folder],
     }[e.kind] || ["", IC.dot];
   }
 

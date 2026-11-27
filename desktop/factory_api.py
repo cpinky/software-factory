@@ -875,17 +875,33 @@ class FactoryApi:
             return {"supported": False, "issues": []}
         # In play, or merged while the tracker still shows the issue open (the factory's own
         # close didn't go through). A merged issue someone reopened later is backlog again.
-        in_play = {i["item_id"] for i in store.list_items(project_id)
+        items = store.list_items(project_id)
+        in_play = {i["item_id"] for i in items
                    if i["status"] not in (store.CANCELLED, store.DONE)
                    or (i["status"] == store.DONE and i.get("merged") and not i.get("issue_closed"))}
         now = time.time()
         FactoryApi._factory_closed = {key: until for key, until in FactoryApi._factory_closed.items() if until > now}
         in_play |= {issue for pid, issue in FactoryApi._factory_closed if pid == project_id}
         prd_label = project_setting(project, "prd_label")
-        backlog = {"supported": True, "issues": [
-            {"id": i.id, "title": i.title, "url": i.url, "labels": i.labels, "prd": prd_label in i.labels,
-             "body": i.body or ""}
-            for i in issues if i.id not in in_play and not any(label.startswith("factory:") for label in i.labels)]}
+        def entry(i, **more):
+            return {"id": i.id, "title": i.title, "url": i.url, "labels": i.labels, "prd": prd_label in i.labels, "body": i.body or "", **more}
+
+        listed = [entry(i) for i in issues if i.id not in in_play and not any(label.startswith("factory:") for label in i.labels)]
+        # Taken back from the agents, but the tracker hasn't let go of the trigger label yet (see
+        # sync.unlabel), so the listing above leaves it out. It is backlog all the same: without
+        # this it would be on neither the board nor the backlog until the removal goes through.
+        held = []
+        for item in items:
+            if item["status"] != store.CANCELLED or item.get("unlabelling") != sync.UNLABEL_PENDING \
+                    or any(e["id"] == item["item_id"] for e in listed):
+                continue
+            try:
+                issue = tracker.get_issue(item["item_id"])
+            except Exception:  # noqa: BLE001 - it shows up once the tracker answers
+                continue
+            if issue is not None and issue.open:
+                held.append(entry(issue, unlabelling=True, unlabel_error=item.get("unlabel_error") or ""))
+        backlog = {"supported": True, "issues": held + listed}
         expires = time.time() + (BACKLOG_ALL_CACHE_SECONDS if full else BACKLOG_CACHE_SECONDS)
         FactoryApi._factory_backlogs.setdefault(project_id, {})[full] = (expires, backlog)
         return backlog

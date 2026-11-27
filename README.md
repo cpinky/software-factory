@@ -75,6 +75,7 @@ factory/                the software factory, shared by Lambdas, sandbox and CLI
 deploy/
   deploy.sh                ECR + IAM + build/push + create/update runtime + factory stack
   create_runtime.py        boto3 create_agent_runtime/update_agent_runtime
+  wait_runtime.py          waits for the runtime to be READY; fails the deploy if its rollout fails
   factory.yaml             CloudFormation: DynamoDB, SQS, Lambdas, API Gateway, alarms
 tests/                  pytest suite for the factory
 Dockerfile              ARM64 image (required by AgentCore Runtime)
@@ -106,7 +107,10 @@ setup wizard walks through four steps:
 3. **GitHub** - paste a token; it is checked with GitHub and stored in
    Secrets Manager in your account (`cloudagent/github-token`).
 4. **Deploy** - runs `deploy/deploy.sh` against that account and shows its
-   progress. About 5 to 10 minutes.
+   progress. About 5 to 10 minutes; it is finished when AWS has rolled out
+   the agent runtime, not before. You can close the wizard meanwhile: the
+   deploy carries on, and Run setup in Settings shows where it is or how it
+   went. Afterwards this step shows when the account was last deployed.
 
 Everything is created in your own account, and the wizard finds an existing
 deployment if the account already has one. Reopen it any time from

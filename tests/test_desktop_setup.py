@@ -228,3 +228,55 @@ def test_running_setup_again_starts_from_the_deployed_model(api, monkeypatch):
     assert api.setup_use_account("", "us-east-2")["model_id"] == "us.anthropic.claude-opus-5-5"
     api.setup_adopt("arn:aws:bedrock-agentcore:us-east-2:1:runtime/x")
     assert api._config()["model_id"] == "us.anthropic.claude-opus-5-5"
+
+
+def test_a_deploy_waits_for_the_runtime_and_a_failed_rollout_fails_it(api, tmp_path, monkeypatch):
+    """The runtime is only updated when AgentCore has rolled it out, so that is the deploy's last stage."""
+    api.setup_use_account("", "us-east-2")
+    script = tmp_path / "deploy" / "deploy.sh"
+    script.parent.mkdir()
+    head = ('echo "==> Creating/updating AgentCore Runtime"\n'
+            'echo "agentRuntimeArn: arn:aws:bedrock-agentcore:us-east-2:123456789012:runtime/cloudagent-new"\n'
+            'echo "==> Waiting for the agent runtime to be ready"\necho "runtime status: UPDATING"\n')
+    monkeypatch.setenv("CLOUDAGENT_DEPLOY_SCRIPT", str(script))
+    assert [key for key, _, _ in setup_api.STAGES][-2:] == ["settle", "ready"]
+
+    script.write_text(head + 'echo "error: the agent runtime is UPDATE_FAILED: the image could not be pulled"\nexit 1\n')
+    api.setup_deploy({})
+    status = _wait(api)
+    assert status["ok"] is False and status["stage"] == "settle"
+    assert "UPDATE_FAILED: the image could not be pulled" in status["error"]
+    assert api._config()["arn"] == ""                                  # a rollout that failed isn't a deployment to use
+
+    script.write_text(head + 'echo "runtime status: READY"\necho "==> Factory ready"\n')
+    api.setup_deploy({})
+    status = _wait(api)
+    assert status["ok"] and status["stage"] == "ready" and api._config()["arn"].endswith("cloudagent-new")
+
+
+def test_waiting_for_the_runtime_ends_on_ready_failure_or_timeout(capsys):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("wait_runtime", setup_api.PROJECT_ROOT / "deploy" / "wait_runtime.py")
+    wait_runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wait_runtime)
+
+    class Client:
+        def __init__(self, *answers):
+            self.answers, self.asked = list(answers), []
+
+        def get_agent_runtime(self, agentRuntimeId):
+            self.asked.append(agentRuntimeId)
+            return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+    now = [0.0]
+    tick = lambda seconds: now.__setitem__(0, now[0] + seconds)  # noqa: E731
+    run = lambda client, timeout=900: wait_runtime.wait(client, "cloudagent-abc", timeout, sleep=tick, clock=lambda: now[0])  # noqa: E731
+
+    client = Client({"status": "UPDATING"}, {"status": "UPDATING"}, {"status": "READY", "agentRuntimeVersion": "7"})
+    assert run(client) == (True, "runtime ready: version 7") and client.asked == ["cloudagent-abc"] * 3
+    assert capsys.readouterr().out.splitlines() == ["runtime status: UPDATING", "runtime status: READY"]   # each status once
+
+    ok, message = run(Client({"status": "UPDATING"}, {"status": "UPDATE_FAILED", "failureReason": "the image could not be pulled"}))
+    assert not ok and "UPDATE_FAILED: the image could not be pulled" in message
+    ok, message = run(Client({"status": "UPDATING"}), timeout=20)
+    assert not ok and "still UPDATING after 20 seconds" in message

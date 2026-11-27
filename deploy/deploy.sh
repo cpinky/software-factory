@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end deploy: ECR repo -> IAM execution role -> build/push ARM64 image
 # -> create or update the AgentCore Runtime -> the software factory stack
-# (deploy/factory.yaml: DynamoDB, SQS, Lambdas, API Gateway, alarms).
+# (deploy/factory.yaml: DynamoDB, SQS, Lambdas, API Gateway, alarms) -> wait
+# for the runtime to be READY.
 #
 # Requires: aws cli (configured), docker with buildx, python3 + boto3.
 # Set FACTORY=0 to deploy only the interactive agent, without the factory.
@@ -161,8 +162,16 @@ PLATFORM_VERSION="${PLATFORM_VERSION:-V2}" \
   "$PYTHON" "$SCRIPT_DIR/create_runtime.py" | tee "$RUNTIME_OUTPUT"
 RUNTIME_ARN="$(sed -n 's/^agentRuntimeArn: //p' "$RUNTIME_OUTPUT")"
 
+# create_runtime.py only submits the change. AgentCore rolls the image out afterwards, so the
+# deploy isn't done until the runtime is READY; a rollout that fails stops it here.
+wait_for_runtime() {
+  echo "==> Waiting for the agent runtime to be ready"
+  AWS_REGION="$AWS_REGION" "$PYTHON" "$SCRIPT_DIR/wait_runtime.py" "$RUNTIME_ARN"
+}
+
 if [ "$FACTORY" = "0" ]; then
   echo "==> FACTORY=0: skipping the software factory stack"
+  wait_for_runtime
   exit 0
 fi
 : "${RUNTIME_ARN:?could not read the runtime ARN from create_runtime.py}"
@@ -195,6 +204,9 @@ aws cloudformation deploy --region "$AWS_REGION" --stack-name "$FACTORY_STACK" \
   --parameter-overrides \
     "TableName=$FACTORY_TABLE" "BucketName=$FACTORY_BUCKET" "RuntimeArn=$RUNTIME_ARN" \
     "GitHubTokenSecretId=$GITHUB_TOKEN_SECRET_ID" "AlarmEmail=${FACTORY_ALARM_EMAIL:-}"
+
+# Last: the rollout has had the stack deploy's time to get on with it.
+wait_for_runtime
 
 echo "==> Factory ready"
 aws cloudformation describe-stacks --region "$AWS_REGION" --stack-name "$FACTORY_STACK" \

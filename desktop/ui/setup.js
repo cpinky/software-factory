@@ -24,6 +24,7 @@
     customModel: false,   // "Other model id" chosen in the picker
     lines: [], logOpen: false, timer: null, busy: false, done: false,
     hasProjects: false,   // set when setup finishes: a redeploy keeps the projects already connected
+    unseen: false,        // a deploy ended while setup was closed: show how it went when setup is next opened
   };
 
   const stepIndex = (key = W.step) => STEPS.findIndex((s) => s.key === key);
@@ -219,7 +220,7 @@
       }).join("");
       return `
         <h1>${d.running ? "Deploying to your account…" : "The deploy didn't finish"}</h1>
-        <p class="setup-lede">${d.running ? "This usually takes 5 to 10 minutes; most of it is building and uploading the agent image. You can leave this window open and do something else." : "Nothing is lost: fix the problem below and deploy again. It picks up what's already there."}</p>
+        <p class="setup-lede">${d.running ? "This usually takes 5 to 10 minutes; most of it is building and uploading the agent image. The last step waits for AWS to finish rolling out the agent runtime. You can close setup and keep working: the deploy carries on, and Run setup in Settings brings you back to it." : "Nothing is lost: fix the problem below and deploy again. It picks up what's already there."}</p>
         <div class="setup-card">
           <div class="su-stages">${stages}</div>
           ${d.ok === false ? `<div class="dr-note bad">${esc(d.error || "The deploy failed.")}</div>` : ""}
@@ -239,6 +240,15 @@
     const deployedModel = id?.existing?.model_id;
     const modelChange = existing && deployedModel && deployedModel !== W.state.model_id;
     const modelName = (mid) => W.models?.models.find((m) => m.id === mid)?.name || mid;
+    // When the runtime was last updated, which every deploy does; its status says how that went.
+    const ex = id?.existing || {};
+    const status = ex.runtime_status || "";
+    const lastDeploy = existing && (ex.deployed_at || status) ? `<p class="muted" style="margin:0">${[
+      ex.deployed_at ? `Last deployed ${esc(new Date(ex.deployed_at * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }))}` : "",
+      ex.runtime_version ? `runtime version ${esc(ex.runtime_version)}` : "",
+      status === "READY" ? "ready" : /^(CREATING|UPDATING)$/.test(status) ? "AWS is still rolling it out"
+        : /FAILED$/.test(status) ? `<b>its last rollout failed (${esc(status)}); update the deployment to try again</b>` : esc(status.toLowerCase()),
+    ].filter(Boolean).join(" · ")}</p>` : "";
     return `
       <h1>${existing ? "AWS Software Factory is already deployed here" : "Ready to deploy"}</h1>
       <p class="setup-lede">${existing
@@ -246,6 +256,7 @@
           : ` Its agents use <b>${esc(modelName(deployedModel))}</b>; update it to switch them to <b>${esc(modelName(W.state.model_id))}</b>.`) : ""}`
         : `This creates everything AWS Software Factory needs in account ${esc(id?.account || "")}, region ${esc(id?.region || W.state.region)}.`}</p>
       <div class="setup-card">
+        ${lastDeploy}
         <ul class="su-creates">
           <li><b>Agent runtime</b><span>Bedrock AgentCore Runtime, a container registry for its image, and an IAM role for the sandboxes</span></li>
           <li><b>Factory</b><span>A DynamoDB table, three Lambda functions, an SQS queue, a one-minute schedule and a webhook endpoint</span></li>
@@ -363,6 +374,12 @@
         if (d.ok) { W.adopted = false; await finished(); window.CA.world?.celebrate(); }
         else W.logOpen = true;
         if (W.open) render();
+        else {
+          // It ended while setup was closed: say so now, and keep the outcome for when setup is opened.
+          W.unseen = true;
+          if (d.ok) toast("The deploy finished: AWS Software Factory is up to date.", "success");
+          else toast("The deploy didn't finish. Run setup from Settings to see why.", "error");
+        }
         return;
       }
       if (!W.open || W.step !== "deploy") return;
@@ -405,6 +422,7 @@
     $("#setup-body").innerHTML = `<div class="loading">${spinner}Loading…</div>`;
     try { W.state = await api().setup_state(); } catch (e) { $("#setup-body").innerHTML = `<div class="dr-note bad">${esc(errMsg(e))}</div>`; return; }
     if (W.state.deploy?.running) { W.deploy = W.state.deploy; W.lines = [...(W.deploy.lines || [])]; W.step = "deploy"; follow(); }
+    else if (W.unseen) W.step = "deploy";   // it ended while setup was closed: show how it went, once
     else if (W.done) {
       // Opened again after it finished: the closing screen has been seen. Look at the account
       // afresh, so the Deploy step offers to update the deployment that is there now.
@@ -413,6 +431,7 @@
       try { W.identity = await api().setup_use_account(W.state.profile, W.state.region); W.state.model_id = W.identity.model_id; }
       catch { W.identity = null; }
     }
+    W.unseen = false;
     if (!W.identity && !W.deploy?.running) W.step = "account";
     render();
   }

@@ -49,7 +49,6 @@ FAILED = "FAILED"          # gave up; needs a human
 CANCELLED = "CANCELLED"    # trigger label removed or PR closed unmerged
 
 ACTIVE = (CLAIMED, RUNNING)
-TERMINAL = (DONE, CANCELLED, PLANNED)
 ALL_STATUSES = (READY, CLAIMED, RUNNING, IN_REVIEW, PLANNED, DONE, FAILED, CANCELLED)
 
 _table = None

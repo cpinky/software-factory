@@ -518,3 +518,65 @@ def test_a_pull_request_event_merges_at_once_and_is_looked_at_again_when_it_is_t
     store.link_pr("demo", 6, "2")
     prs[6] = {"mergeable": False, "head": "h6"}
     assert sync.process_event(project, {"kind": "pr_ready", "pr_numbers": [6]}) is None and merged == [5]
+
+
+def test_a_planned_prd_is_done_once_every_sub_task_is(project, tracker):
+    def plan(prd, subs):
+        tracker.add(prd, "PRD", labels=("factory", "prd"))
+        sync.sync_project(project)
+        for n in subs:
+            tracker.add(n, f"Sub-task {n}", labels=("factory:proposed",))
+        store.update_unlocked("demo", str(prd), (store.READY,), status=store.PLANNED, plan_issues={f"k{n}": str(n) for n in subs})
+        tracker.add_label(str(prd), board.PLANNED)
+        return store.get_item("demo", str(prd))
+
+    def in_review(item_id, number):
+        claimed = store.claim_item("demo", item_id, f"s{item_id}")
+        store.update_locked("demo", item_id, f"s{item_id}", claimed["fence"], status=store.IN_REVIEW, release=True, pr_number=number, branch="b")
+        store.link_pr("demo", number, item_id)
+
+    prd = plan(1, (10, 11, 12))
+    sync.approve_plan(project, prd, ["10", "11"])                 # 12 stays proposed
+    in_review("10", 50)
+    in_review("11", 51)
+
+    # One sub-task merged: the plan isn't finished.
+    sync.process_event(project, {"kind": "pr_closed", "pr_number": 50, "merged": True})
+    assert store.get_item("demo", "10")["status"] == store.DONE and store.get_item("demo", "1")["status"] == store.PLANNED
+    # Both released ones merged, but one was never released and its issue is still open.
+    sync.process_event(project, {"kind": "pr_closed", "pr_number": 51, "merged": True})
+    assert sync.sync_project(project)["done"] == 0 and store.get_item("demo", "1")["status"] == store.PLANNED
+
+    # Someone closes the unreleased one (not doing it after all): now everything planned is finished.
+    tracker.issues["12"].open = False
+    assert sync.sync_project(project)["done"] == 1
+    done = store.get_item("demo", "1")
+    assert done["status"] == store.DONE and done["issue_closed"] is True
+    assert ("1", "completed") in tracker.closed and board.PLANNED not in tracker.issues["1"].labels
+    assert ("1", "Closed: every sub-task planned from this is finished (#10, #11, #12).") in tracker.comments
+    assert "all 3 sub-tasks are finished" in [e["message"] for e in store.list_events("demo", "1")]
+    assert sync.sync_project(project)["done"] == 0                # and only once
+
+    # The merge of the last sub-task finishes the plan there and then, without waiting for a sync.
+    prd = plan(2, (20, 21))
+    sync.approve_plan(project, prd)
+    in_review("20", 60)
+    in_review("21", 61)
+    sync.process_event(project, {"kind": "pr_closed", "pr_number": 60, "merged": True})
+    assert store.get_item("demo", "2")["status"] == store.PLANNED
+    sync.process_event(project, {"kind": "pr_closed", "pr_number": 61, "merged": True})
+    assert store.get_item("demo", "2")["status"] == store.DONE and ("2", "completed") in tracker.closed
+
+    # A sub-task taken back to the backlog (its label removed) leaves the plan open...
+    prd = plan(3, (30, 31))
+    sync.approve_plan(project, prd)
+    in_review("30", 70)
+    sync.process_event(project, {"kind": "pr_closed", "pr_number": 70, "merged": True})
+    tracker.remove_label("31", "factory")
+    sync.sync_project(project)
+    assert store.get_item("demo", "31")["status"] == store.CANCELLED and store.get_item("demo", "3")["status"] == store.PLANNED
+    # ...until a person closes the PRD's issue themselves, which finishes it whatever became of its sub-tasks.
+    tracker.issues["3"].open = False
+    assert sync.sync_project(project)["done"] == 1
+    assert store.get_item("demo", "3")["status"] == store.DONE
+    assert "issue closed in the tracker" in [e["message"] for e in store.list_events("demo", "3")]

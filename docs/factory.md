@@ -66,6 +66,14 @@ wait for a person: edit or close any you disagree with, then comment
 `/factory approve` on the PRD. Pass `--auto-approve-plans` when adding the
 project to skip that step.
 
+The PRD waits in the board's Plans column while its sub-tasks are worked.
+When every one of them is finished (merged, or closed), the factory closes
+the PRD's issue with a comment naming them and the PRD moves to Done. A
+sub-task you never released counts once you close its issue. A plan with a
+sub-task that failed, or that you took back to the backlog, stays in Plans
+until that is dealt with; closing the PRD's issue yourself also moves it to
+Done.
+
 ## The lock
 
 Two agents must never work the same item. The factory's lock is a lease on

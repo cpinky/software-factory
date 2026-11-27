@@ -93,8 +93,8 @@ work it reports on.
 | `CLAIMED` | Locked by the dispatcher; the sandbox is starting |
 | `RUNNING` | An agent is working on it (its `phase` says which step) |
 | `IN_REVIEW` | Work is pushed: a pull request is open, or one is waiting for a person to approve it |
-| `PLANNED` | A PRD whose sub-task issues have been created |
-| `DONE` | Merged, or the issue was closed |
+| `PLANNED` | A PRD whose sub-task issues have been created, until they are all finished |
+| `DONE` | Merged, or the issue was closed; for a PRD, every sub-task is finished |
 | `FAILED` | The factory gave up; a person has to act |
 | `CANCELLED` | Taken back from the agents; the issue is an ordinary backlog issue again |
 
@@ -522,6 +522,12 @@ An issue with the PRD label is planned, not coded.
    crash reuses them and doesn't create duplicates.
 4. The PRD becomes `PLANNED`. Its sub-tasks carry a "proposed" label, not the trigger label, until
    a person approves all or some of them. With `auto_approve_plans` they start at once.
+5. The PRD becomes `DONE` when its plan is finished (`sync.finish_plans`): every sub-task is a
+   `DONE` item, or was never released and its issue has been closed. The factory then closes the
+   PRD's issue with a comment naming the sub-tasks. This is checked when a sub-task's pull request
+   merges and on every sync. A sub-task that is still proposed, queued, in review, failed or
+   taken back to the backlog keeps the PRD `PLANNED`. Closing the PRD's issue by hand also makes
+   it `DONE`, whatever became of its sub-tasks.
 
 ## 14. Watching and steering a working agent
 

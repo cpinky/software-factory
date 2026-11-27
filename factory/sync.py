@@ -87,13 +87,15 @@ def sync_project(project: dict, tracker=None) -> dict:
                 counts["requeued"] += 1
                 store.add_event(pid, issue.id, "queued", "trigger label restored; queued again")
 
-    # Items we track whose issue is no longer open-and-labelled.
-    for item in store.list_items(pid):
-        if item["item_id"] in seen or item["status"] in store.TERMINAL or item["status"] in store.ACTIVE:
+    # Items we track whose issue is no longer open-and-labelled. A planned PRD is among them:
+    # closing its issue by hand finishes it, whatever became of its sub-tasks.
+    items = store.list_items(pid)
+    for item in items:
+        if item["item_id"] in seen or item["status"] in (store.DONE, store.CANCELLED) or item["status"] in store.ACTIVE:
             continue
         issue = tracker.get_issue(item["item_id"])
         if issue is None or not issue.open:
-            if store.update_unlocked(pid, item["item_id"], (store.READY, store.IN_REVIEW, store.FAILED), status=store.DONE):
+            if store.update_unlocked(pid, item["item_id"], (store.READY, store.IN_REVIEW, store.FAILED, store.PLANNED), status=store.DONE):
                 counts["done"] += 1
                 store.add_event(pid, item["item_id"], "done", "issue closed in the tracker")
                 metrics.emit("ItemsDone", project=pid)
@@ -102,6 +104,8 @@ def sync_project(project: dict, tracker=None) -> dict:
                 counts["cancelled"] += 1
                 store.add_event(pid, item["item_id"], "cancelled", f"'{label}' label removed")
 
+    if any(i["status"] == store.PLANNED for i in items):
+        counts["done"] += finish_plans(project, tracker)
     store.update_project(pid, last_synced=int(time.time()))
     return counts
 
@@ -484,6 +488,51 @@ def approve_plan(project: dict, prd_item: dict, only: list | None = None) -> int
     return len(chosen)
 
 
+def finish_plans(project: dict, tracker=None) -> int:
+    """Mark each planned PRD done once the work it was planned into is, and close its issue.
+    A plan is finished when every sub-task is: a factory item that is DONE, or an issue that
+    was never released to the agents and has been closed in the tracker. One with a sub-task
+    still proposed, queued, in review, failed or taken back to the backlog stays PLANNED.
+    Returns how many PRDs were finished."""
+    pid = project["id"]
+    items = store.list_items(pid)
+    status = {i["item_id"]: i["status"] for i in items}
+    finished = 0
+    for prd in items:
+        subs = [str(s) for s in (prd.get("plan_issues") or {}).values()]
+        if prd["status"] != store.PLANNED or not subs or any(status.get(s, store.DONE) != store.DONE for s in subs):
+            continue
+        try:
+            tracker = tracker or trackers.for_project(project)
+            for sub in (s for s in subs if s not in status):      # never released: the tracker knows
+                issue = tracker.get_issue(sub)
+                if issue is not None and issue.open:
+                    break
+            else:
+                sub = None
+        except Exception as exc:  # noqa: BLE001 - look again on the next sync
+            print(f"plan {pid}/{prd['item_id']} not checked: {exc}")
+            continue
+        if sub is not None or not store.update_unlocked(pid, prd["item_id"], (store.PLANNED,), status=store.DONE):
+            continue
+        finished += 1
+        store.add_event(pid, prd["item_id"], "done", f"all {len(subs)} sub-tasks are finished")
+        metrics.emit("ItemsDone", project=pid)
+        try:
+            if tracker.can_close:
+                issue = tracker.get_issue(prd["item_id"])
+                if issue is not None and issue.open:
+                    tracker.close_issue(prd["item_id"], completed=True)
+                    tracker.comment(prd["item_id"], "Closed: every sub-task planned from this is finished ("
+                                    + ", ".join(tracker.ref(s) for s in subs) + ").")
+                # Only now: while the issue is open, its "planned" label keeps it out of the backlog.
+                board.reflect(project, prd["item_id"], None, tracker=tracker)
+                store.update_unlocked(pid, prd["item_id"], (store.DONE,), issue_closed=True)
+        except Exception as exc:  # noqa: BLE001 - the item is already done
+            print(f"issue {pid}/{prd['item_id']} not closed after its plan finished: {exc}")
+    return finished
+
+
 def close_merged_issue(project: dict, item_id: str, pr_number: int) -> None:
     """Close the issue of a merged pull request. GitHub only does this itself when the
     issue is in the same repo and the merge went into the default branch; with a separate
@@ -528,6 +577,7 @@ def process_event(project: dict, event: dict) -> dict | None:
                 metrics.emit("ItemsDone", project=pid)
                 board.reflect(project, item["item_id"], None)
                 close_merged_issue(project, item["item_id"], event["pr_number"])
+                finish_plans(project)      # it may have been the last sub-task of a PRD
         elif store.update_unlocked(pid, item["item_id"], (store.IN_REVIEW,), status=store.CANCELLED, removes=("automerge",)):
             store.add_event(pid, item["item_id"], "cancelled", f"pull request #{event['pr_number']} closed without merging")
             board.reflect(project, item["item_id"], None)

@@ -537,7 +537,7 @@
     if (i.status === "IN_REVIEW" && i.rework_exhausted) chips.push(`<span class="f-chip warn">${text("rework limit reached")}</span>`);
     if (i.status === "PLANNED") chips.push(`<span class="f-chip">${text(plural(i.plan_issues.length, "sub-task"))}</span>`);
     if (i.status === "CANCELLED") chips.push(`<span class="f-chip">${text("cancelled")}</span>`);
-    if (i.status === "DONE") chips.push(`<span class="f-chip ok">${ICONS.check}${text("merged")}</span>`);
+    if (i.status === "DONE") chips.push(`<span class="f-chip ok">${ICONS.check}${text(i.kind === "prd" ? "sub-tasks finished" : "merged")}</span>`);
     let pipe = "";
     if (working) {
       const steps = i.kind === "prd" ? PRD_STEPS : TASK_STEPS;

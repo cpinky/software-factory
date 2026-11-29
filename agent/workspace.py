@@ -6,10 +6,13 @@ agents"), so a single fixed workspace directory is naturally scoped to one
 task - there's no risk of two tasks' checkouts colliding.
 """
 
+import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -248,6 +251,47 @@ def snapshot() -> str:
     finally:
         index.unlink(missing_ok=True)
     return patch if patch.strip() and len(patch) <= MAX_SNAPSHOT_BYTES else ""
+
+
+def _worktree_tree(repo: Path) -> str:
+    """The tree `git add -A` would commit in `repo`: the tracked files as they are in the working copy, plus
+    the untracked files git doesn't ignore. Staged into a copy of the index, as `snapshot` does."""
+    with tempfile.TemporaryDirectory(prefix="fingerprint-") as scratch:
+        index = Path(scratch) / "index"
+        env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+        if (repo / ".git" / "index").exists():
+            # With the index's own modification time. Git only trusts a file's size and time over its contents when
+            # the file is older than the index; a copy stamped "now" would hide a same-size edit made right after
+            # the agent's last `git add`.
+            shutil.copy2(repo / ".git" / "index", index)
+        subprocess.run(["git", "add", "-A"], cwd=repo, env=env, check=True, capture_output=True, timeout=300)
+        return subprocess.run(["git", "write-tree"], cwd=repo, env=env, check=True, capture_output=True, text=True,
+                              timeout=300).stdout.strip()
+
+
+def _tracked_paths(repo: Path) -> str:
+    """Names which paths git tracks in `repo` (the agent's own index, read and not written). A check that lists
+    its files with git (`git ls-files | xargs ...`, `pre-commit run --all-files`) never looks at a file that
+    isn't tracked yet, so the same contents are not the same thing to it before and after the file's `git add`."""
+    listed = subprocess.run(["git", "ls-files", "-z"], cwd=repo, check=True, capture_output=True, timeout=300).stdout
+    return hashlib.sha256(listed).hexdigest()
+
+
+def fingerprint() -> str | None:
+    """Names the contents of every file that would go into the pull request, committed or not, and which of
+    them git tracks: in the checkout and in every related repository cloned beside it, the tracked files as they
+    are in the working copy plus the untracked files git doesn't ignore. Committing what is tracked doesn't
+    change it; any edit, new file or deletion does, and so does starting to track a file (or ceasing to). Files
+    git ignores are left out: test runs rewrite their own caches. None when it can't be computed, which must be
+    read as "different from everything". Safe to take while the agent is using git."""
+    try:
+        beside = related_root()
+        repos = [WORKSPACE_ROOT] + sorted(d for d in (beside.iterdir() if beside.is_dir() else []) if (d / ".git").exists())
+        trees = [[repo.name if repo != WORKSPACE_ROOT else "", _worktree_tree(repo), _tracked_paths(repo)] for repo in repos]
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[workspace] couldn't fingerprint the files: {exc}")
+        return None
+    return hashlib.sha256(json.dumps(trees).encode()).hexdigest() if all(tree for _, tree, _ in trees) else None
 
 
 def restore(patch: str, message: str) -> bool:

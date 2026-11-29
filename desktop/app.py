@@ -8,6 +8,7 @@ pushed back with `window.cloudagent.onEvent(...)`.
 Local state, shared with the CLI:
     ~/.cloudagent/sessions.json          session records (cli/sessions.py)
     ~/.cloudagent/config.json            AWS profile + region, runtime ARN (written by the setup wizard)
+    ~/.cloudagent/deploy.{json,log,exit} the last deploy from the setup wizard: its record, output and exit code
     ~/.cloudagent/transcripts/<id>.json  conversation history per session
     ~/.cloudagent/runs/<id>.json         terminal command history per session
     ~/.cloudagent/previews/<id>/         web app screenshots per session (+ index.json)
@@ -116,6 +117,10 @@ class Api(FactoryApi, SetupApi, AssistantApi):
         self._pending: dict[str, tuple[dict, dict]] = {}  # created by start_task, not yet running
         self._exec: dict[str, dict] = {}  # session name -> the terminal command currently running
         self._lock = threading.Lock()
+        try:
+            self._setup_resume()   # a deploy that was still running, or ended unseen, when the app last quit
+        except Exception:  # noqa: BLE001 - the app opens regardless; setup looks again when it is opened
+            pass
 
     # ---- config -----------------------------------------------------------
 

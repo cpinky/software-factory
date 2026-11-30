@@ -447,6 +447,17 @@ Notes on each:
   agent's explanation.
 - **The reviewer** (`agent/review.py`) has a fresh context: the issue and the diff, not the coding
   agent's reasoning. It can read files and can't change anything.
+  - **The verdict depends on no provider feature.** The reviewer is asked to end its reply with a
+    JSON object (`verdict`, `summary`, `findings`), and `parse_verdict` reads it out of the reply's
+    text: no forced tool, no structured-output option, nothing a model could refuse. So it is the
+    same on Claude and on a GPT model.
+  - **Where the object may be.** The last thing in the reply, inside a ```` ```json ```` fence, or
+    followed by a closing sentence. When the words after it hold a brace of their own, the last
+    object in the reply that is a verdict is taken. `request_changes` counts only with at least
+    one `blocking` finding.
+  - **A reply with no verdict** (or no text at all after the reviewer's last tool result) is an
+    approval with the note "The reviewer's reply could not be parsed": a reviewer malfunction
+    doesn't block work that passed every check. Its tokens are counted either way.
 
 ## 9. The agent loop
 
@@ -474,6 +485,7 @@ tool call ends the turn.
   for edits, and for `run_checks` in a message of its own: a check run on files that are
   changing proves nothing.
 - **Tools for a planning run:** `shell`, `read_file`, `list_dir`, `get_code_context`, `submit_plan`.
+  The plan is the input of an ordinary tool call (section 13).
 - **Conversation length.** A sliding window keeps about 40 messages and drops the oldest when a
   prompt has been answered. The first message is pinned (`pin_first=1` in `build_agent`) and is
   never dropped: in a coding run it is the "Resolve this issue" prompt with the issue and the
@@ -483,8 +495,10 @@ tool call ends the turn.
   accepts. Newer Claude models sign each thinking block against everything before it, and refuse a
   request that replays one after earlier content changed. So whenever the history is cut, the
   thinking blocks left in it are removed too (`ThinkingSafeWindow`). A conversation with no
-  thinking blocks in it, which is every conversation with a GPT model as the agents ask it, is
-  left exactly as the library's own window leaves it.
+  thinking blocks in it is left exactly as the library's own window leaves it. A GPT model's
+  conversation can hold some: `us.openai.gpt-6.2-sol` returns a reasoning block unasked now and
+  then (below). Until a trim it goes back with the conversation as it came, which Bedrock
+  accepts; a trim removes it like any other.
 - **Prompt caching.** On for every agent, the planner and the reviewer:
   `cache_config=CacheConfig(strategy="auto")` in `bedrock_model` (`agent/coding_agent.py`). The
   library marks the end of the system prompt and the end of the conversation so far, and Bedrock
@@ -524,9 +538,15 @@ What wraps every turn (`Run._ask`):
   its input is taken as it is. Passing the per-attempt budget (`max_tokens`,
   4,000,000) ends the turn and fails the run. Before that point a coding run winds down (below).
 - A response cut off for length doesn't fail the attempt: the agent is told why and asked to take
-  smaller steps, up to three times.
+  smaller steps, up to three times. Bedrock ends such a response with the stop reason `max_tokens`
+  whatever the model, and the agent library raises on it (`MaxTokensReachedException`). The
+  response that was cut off was paid for, so its tokens are counted toward the budget before the
+  turn goes on (`Run._ask_whole`); they used to be dropped.
 - Text before a tool call is treated as thinking aloud. Only the text after the last tool call is
-  the turn's answer.
+  the turn's answer. A turn that ends on a tool result with no text after it has an empty answer,
+  on any model, and no caller depends on it: the pull request description falls back to the
+  coding summary, the planner's reply is not read at all (the plan is its tool call, section 13),
+  and the reviewer's verdict is the approval with a note (section 8).
 - Everything goes into the transcript, which is uploaded when the run ends.
 
 ### Telling a working model from a dead connection
@@ -598,7 +618,7 @@ the step-down. Only an id that names another provider changes anything.
 | | Claude (`anthropic`), and an id naming no provider | Another provider (`openai`, ...) |
 | --- | --- | --- |
 | Request fields | `LIVE_STREAM_FIELDS`, level 0, stepping down on a refusal | None: no `additionalModelRequestFields` at all, whatever `level` is passed |
-| Thinking | Adaptive, summarized into the stream; blocks are dropped when the history is cut | Not asked for: no reasoning option is sent. The GPT models measured return no thinking blocks; any that came back would be dropped on a trim the same way |
+| Thinking | Adaptive, summarized into the stream; blocks are dropped when the history is cut | Not asked for: no reasoning option is sent. `us.openai.gpt-6.2-sol` still returns a reasoning block in some answers, holding only `redactedContent`; it is replayed as it came and dropped on a trim the same way |
 | Read timeout | 120 s (900 s once stepped down to level 2) | 900 s from the first call |
 | Prompt caching | `CacheConfig(strategy="auto")`: cache points after the system prompt and the conversation | The same configuration, for which the library places no point on a GPT model. Bedrock caches those by itself |
 | A refused cache point | Goes to the caller: Claude takes them | The model is rebuilt without `cache_config` and the call retried |
@@ -645,8 +665,45 @@ The step lasts for the run, and a model with no `cache_config` left has nothing 
 - A bare `openai.gpt-…` id is refused by Bedrock for on-demand use: a GPT model is named by an
   inference profile.
 
-Not run: a whole factory run, the planner or the reviewer on a GPT model; a conversation long
-enough to be trimmed; an `eu.` or `apac.` profile; an agent turn on any other provider's model.
+**The reviewer, the planner and a coding turn, for real.** 30 November 2026, `us-east-1`, the
+sandbox's own role, `us.openai.gpt-6.2-sol`, on a throwaway three-file repository:
+
+- *The reviewer* (`agent.review.review`), four times. A diff with a bug in it: `request_changes`
+  with one blocking finding, in one model call. A diff that needed the code around it: three tool
+  calls (`read_file` and `list_dir` in one message, then `read_file`), then `request_changes` with a
+  blocking finding and a note. Two correct diffs: `approve`, no findings. Every reply was the JSON
+  object and nothing else, pretty-printed or on one line, so every verdict parsed. Usage was
+  counted; these short reviews' reports had no cache fields.
+- *The planner* (the agent `_plan` builds, asked through `Run.ask`), seven times. Given
+  `submit_plan` from the start it read the repository with `shell`, called `submit_plan` once, was
+  told `plan accepted`, and replied with a summary: three model calls. `factory_tools.submitted_plan`
+  was set each time. Without `submit_plan` on its first turn it answered in text, and the "No valid
+  plan has been submitted yet" prompt then got the plan in one tool call. Words in the PRD prompt
+  asking for a text answer first did not: it submitted, as its system prompt says to.
+- *Reasoning nobody asked for.* In five of those seven planning runs one answer began with a
+  `reasoningContent` block; the two looked into held only `redactedContent` (opaque bytes starting
+  `rsn_`). None came in the coding or review turns. The request after it was accepted with the
+  block in the conversation. Nothing reads it: the text of a turn and a tool call's input are
+  taken from their own blocks.
+- *A coding turn* (`CODING_PROMPT`, the coding tools, `_task_prompt`, through `Run.ask`), twice.
+  It read two files in one message, edited, saved a progress note, ran `run_checks` (both checks
+  passed), committed, and ended with a summary: seven and eight model calls of 2,200 to 3,000
+  tokens, most of each read from Bedrock's cache and reported outside `inputTokens`. Asked for the
+  pull request description afterwards, it replied with the description only.
+- *Winding down.* The second of those turns had a budget of 24,000 tokens with five calls kept
+  back. The `wind_down` event came at 12,140 tokens, after the fifth call; the notice went out on
+  the output of the next `shell` call (the commit), and the agent saved its progress note and
+  finished without starting anything new. That script's budget left no room for a review after
+  the description, and the review took it past 24,000: `GaveUp`, as for any run over its budget.
+
+Nothing in these runs behaved differently from a Claude run. The two defects fixed with them came
+from the scripted tests and are not GPT's own: a verdict followed by words with a brace in them
+was not found, and a cut-off response's tokens were not counted.
+
+Not run: a whole factory run from the queue to a pull request (the table, a tracker and a push are
+not part of a sandbox's own role); a real response cut off at the output limit; the planner or the
+reviewer on `global.openai.gpt-5.4`; a conversation long enough to be trimmed; an `eu.` or `apac.`
+profile; an agent turn on any other provider's model.
 
 ### Running low on budget: winding down
 
@@ -1088,6 +1145,16 @@ An issue with the PRD label is planned, not coded.
 
 1. A planning agent reads the repo (it can't change files) and calls `submit_plan` with a task list:
    key, title, description, acceptance criteria, dependencies. At most `max_plan_tasks` (20).
+   - **The plan depends on no provider feature.** `submit_plan` is an ordinary tool, called like
+     `read_file`: the task list is its input. The call is not forced (`toolChoice`) and no
+     structured output is asked for, so a model that serves tool use serves this, Claude or GPT.
+   - **The tool decides, not the reply.** `submit_plan` validates the list (`planner.validate`). A
+     list with problems is answered with them and the model calls again; a good one is kept in
+     `factory_tools.submitted_plan` and answered `plan accepted`. What the model says afterwards
+     is not read.
+   - **A model that answers in text** has submitted nothing, whatever the text holds. It is
+     asked up to twice more ("No valid plan has been submitted yet. Call submit_plan with the full
+     task list now."), and a run that still has no plan gives up.
 2. `factory/planner.py` validates the plan and files one issue per task in dependency order,
    each linked in the tracker to the issues it waits for (`planner.create_issues`, through
    `filing.file_issue`).
@@ -1544,7 +1611,11 @@ they run, until it is merged.
 `pytest` from the repo root, on moto's in-memory AWS. No account needed.
 
 - `tests/test_factory_run.py` runs the whole in-sandbox pipeline against a real git repository with
-  a scripted stand-in for the model.
+  a scripted stand-in for the model. Where the agent library itself matters, the stand-in is
+  one level down: the real agents and their real tools, with Bedrock's stream scripted (the
+  `bedrock` fixture). That is how a whole coding run with a wind-down, the reviewer, the planner
+  and a cut-off response are run under a GPT model id and under a Claude one. No test calls
+  Bedrock.
 - `tests/test_orchestration.py`, `test_store.py`, `test_trackers.py` cover the tick, the lock and
   the adapters.
 - `tests/test_depcache.py` covers the dependency cache's parts on their own (section 10): the key

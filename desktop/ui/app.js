@@ -1205,6 +1205,7 @@
     openModal("#settings-modal");
     window.Factory?.accounts($("#set-accounts"));
     renderModelSetting();
+    renderHistorySetting();
     api().factory_mcp_command().then((r) => { $("#set-mcp").textContent = r.command; }).catch(() => { $("#set-mcp").textContent = "Unavailable"; });
     $("#set-mcp-copy").innerHTML = ICONS.copy;
     $("#set-mcp-copy").onclick = async () => { await copyText($("#set-mcp").textContent); toast("Copied. Paste it into Terminal.", "success"); };
@@ -1243,6 +1244,53 @@
       sel.value = cur.model_id;
       sel.disabled = false;
     };
+  }
+
+  /** The Settings dialog's "Chat history": after how many days without use a past conversation is deleted when the
+      app starts. Nothing saved, or 0, is off and keeps them all. Changed in place; a save that is refused, here or by
+      the Python side, puts the box and the number back to what is saved. */
+  let historySaving = null;   // the save under way, if any: it and the form's Save rewrite the same config file, so that one waits for it
+  function renderHistorySetting() {
+    const on = $("#set-history-on"), days = $("#set-history-days");
+    const saved = () => { const d = S.settings.assistant_history_days; return typeof d === "number" && d > 0 ? d : 0; };
+    const show = () => {
+      on.checked = saved() > 0;
+      days.value = saved() || 90;
+      on.disabled = false;
+      days.disabled = !on.checked;
+    };
+    const save = async (n) => {
+      const from = [on, days].find((el) => el === document.activeElement);
+      on.disabled = days.disabled = true;
+      try {
+        n = await call("assistant_set_history_days", n);
+        S.settings.assistant_history_days = n;
+        toast(n ? `Past conversations are deleted after ${n} ${n === 1 ? "day" : "days"} without use` : "Past conversations are kept until you delete them", "success");
+      } catch { /* shown */ }
+      show();
+      // A disabled control gives its focus up: hand it back, unless the person has moved on meanwhile.
+      if (from && !from.disabled && [from, document.body].includes(document.activeElement)) from.focus();
+    };
+    const start = (n) => {
+      const saving = historySaving = save(n).finally(() => { if (historySaving === saving) historySaving = null; });
+    };
+    // While it is on the number is a whole one from 1: an empty box or a 0 must not turn it off unasked.
+    const saveDays = () => {
+      const n = days.value.trim() === "" ? NaN : Number(days.value);
+      if (on.checked && n === saved()) return show();   // nothing new, as when Enter has saved it and the box is then left
+      if (Number.isInteger(n) && n >= 1 && n <= 3650) return start(n);
+      toast("Give a number of days between 1 and 3650, or turn it off.", "error");
+      show();
+    };
+    on.onchange = () => (on.checked ? saveDays() : start(0));
+    days.onchange = saveDays;
+    // Enter in a form's field presses the form's Save, and this field is not the form's to save: it saves the number, as leaving the box does.
+    days.onkeydown = (e) => {
+      if (e.key !== "Enter" || e.isComposing) return;
+      e.preventDefault();
+      saveDays();
+    };
+    show();
   }
 
   function renderMotionSeg() {
@@ -1294,6 +1342,7 @@
   async function saveSettings(e) {
     e.preventDefault();
     try {
+      await historySaving;   // never rejects
       S.settings = await call("save_settings", $("#set-arn").value, $("#set-region").value);
       closeModals();
       toast("Settings saved", "success");

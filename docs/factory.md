@@ -874,7 +874,17 @@ two that start agent work.
 
 Codex can connect to the same MCP server. It starts `desktop/mcp_server.py` as
 a subprocess and talks to it over stdio, as Claude Code does, so there is
-nothing else to run or deploy. Add this entry to `~/.codex/config.toml`
+nothing else to run or deploy. The app's Settings shows a second command under
+**Codex**; run it once in Terminal, from any folder:
+
+```
+codex mcp add software-factory --env PYTHONPATH=/path/to/checkout -- /path/to/.venv/bin/python -m desktop.mcp_server
+```
+
+The command the app shows has this installation's own paths in it, quoted
+where they need it, so paste it as it is.
+
+To set the server up by hand instead, add this entry to `~/.codex/config.toml`
 (create the file if it does not exist):
 
 ```toml
@@ -895,16 +905,16 @@ Replace both example paths with your own, written out in full (no `~`):
   package installed.
 
 Codex reads `config.toml` when it starts, so a session that is already open
-does not see the new entry. After saving the file, quit Codex and start it
-again (in an editor extension, reload the editor window), then open a new
-session.
+does not see the new entry. After running the command or saving the file, quit
+Codex and start it again (in an editor extension, reload the editor window),
+then open a new session.
 
 To check the connection, ask Codex to list your factory projects, for example
 "List my Software Factory projects". It should call `list_projects` and answer
 with each project's name, repository and item counts. If it says it has no
-such tool, or the server fails to start, check the two paths in the entry and
-that the desktop app itself works with the same environment: the server reads
-the app's settings from `~/.cloudagent/config.json`.
+such tool, or the server fails to start, check the paths in the command or the
+entry and that the desktop app itself works with the same environment: the
+server reads the app's settings from `~/.cloudagent/config.json`.
 
 Codex gets the same five tools described above, with the same rules:
 `create_issue` and `tell_agent` can start paid agent work, and there is no tool

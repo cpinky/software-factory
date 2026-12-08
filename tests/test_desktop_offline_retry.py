@@ -102,10 +102,11 @@ def test_an_answer_that_never_comes_is_waited_for_15_seconds_then_the_button_is_
     page.click(TRY_AGAIN, force=True)
     assert asked(page) == before + 1
 
-    # Until the 15 seconds are up it is still checking, the periodic refresh having come round meanwhile.
+    # Until the 15 seconds are up it is still checking, the periodic refresh having come round meanwhile: once,
+    # since the timer waits for the refresh it started (poll in factory.js), and that one isn't answered either.
     page.clock.run_for(TIMEOUT_MS - 1)
     assert button(page) == CHECKING and page.inner_text(MESSAGE) == "Checking…"
-    assert asked(page) >= before + 1 + (TIMEOUT_MS - 1) // POLL_MS
+    assert asked(page) == before + 2
 
     # Then it stops waiting: the button is as it was, the keyboard back on it, and the screen says what happened.
     page.clock.run_for(1)

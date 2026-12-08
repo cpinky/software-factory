@@ -8,6 +8,7 @@
   const { $, $$, esc, api, call, toast, errMsg, copyText, timeAgo, repoShort, ICONS, world, confirmDialog, openModal, closeModals } = window.CA;
 
   const POLL_MS = 5000;
+  const POLL_STUCK_MS = 30000;   // how long the timer waits for the refresh it started before it starts another: see poll()
   // "Try again" on the screen that says the factory isn't reachable: how long it shows that it is checking
   // at the least (a retry that fails at once is still seen to have happened), and how long it waits at the most.
   const RETRY_MIN_MS = 500;
@@ -44,6 +45,7 @@
     busy: new Set(),       // keys of the actions under way: see act() and actionBtn()
     describe: {},          // project -> text in the board's "describe a task" box
     timer: null,
+    polling: null,         // { at }: the refresh the timer started that hasn't settled yet, and when it started
     sig: {},               // region -> last rendered JSON, to skip identical re-renders
     related: { for: null, list: [], candidates: null, suggested: [], error: "" },   // Configuration tab: the project's related repos
     issueKind: "task",
@@ -374,9 +376,20 @@
 
   function startPolling() {
     stopPolling();
-    F.timer = setInterval(() => { if (F.active && !document.hidden) refresh(); }, POLL_MS);
+    F.timer = setInterval(poll, POLL_MS);
   }
   function stopPolling() { clearInterval(F.timer); F.timer = null; }
+
+  /** One tick of the timer: refresh, unless the refresh the timer started before is still out. With AWS not
+   *  answering, each one waits for the backend to give up, and a new one every tick would pile up behind it.
+   *  One that is still out after POLL_STUCK_MS is not waited for any longer, so polling never stops for good.
+   *  Only the timer holds back: a refresh() from a button or after an action runs at once, whatever is out. */
+  function poll() {
+    if (!F.active || document.hidden) return;
+    if (F.polling && Date.now() - F.polling.at < POLL_STUCK_MS) return;
+    const mine = F.polling = { at: Date.now() };
+    refresh().finally(() => { if (F.polling === mine) F.polling = null; });
+  }
 
   // ---------------------------------------------------------------- sidebar
   function renderSidebar() {

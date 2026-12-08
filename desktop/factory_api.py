@@ -272,7 +272,9 @@ class FactoryApi:
     def _item_view(item: dict, by_id: dict | None = None, full: bool = False) -> dict:
         view = {key: item.get(key) for key in (
             "item_id", "title", "kind", "status", "phase", "attempts", "url", "pr_url", "pr_number", "branch", "deps",
-            "priority", "labels", "rework_count", "rework_exhausted", "tokens", "fence", "lock_owner", "lock_expires")}
+            "priority", "labels", "rework_count", "rework_exhausted", "tokens", "fence", "lock_owner", "lock_expires",
+            # The branch a `base:<branch>` label points the item at, and why a bad one keeps it from starting.
+            "target_branch", "target_error")}
         view["kind"] = view["kind"] or "task"
         view["merged"] = bool(item.get("merged"))    # how a DONE item finished, for store.item_state
         # Finished by an agent, branch pushed, waiting for a person to open the pull request.
@@ -539,7 +541,7 @@ class FactoryApi:
         if not item:
             raise KeyError(f"There's no item '{item_id}' in '{project_id}'.")
         review = {"diff": "", "source": "", "checks": [], "mergeable": None, "merge_state": "", "state": "", "head_sha": "",
-                  "truncated": False, "error": "", "pr_number": item.get("pr_number"), "base": project_setting(project, "base_branch")}
+                  "truncated": False, "error": "", "pr_number": item.get("pr_number"), "base": target.of(project, item)}
         try:
             host, files, sha = sync.code_host(project), None, ""
             if item.get("pr_number"):

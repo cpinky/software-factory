@@ -524,7 +524,10 @@ def test_a_side_chat_opened_on_highlighted_text_is_told_that_the_question_is_abo
     assert [m["role"] for m in api._assistant_chat("demo").messages] == ["user", "assistant"]
     kept = b"".join(f.read_bytes() for f in assistant_api.CHATS.rglob("*") if f.is_file())
     assert b"what does this mean" not in kept and b"highlighted_passage" not in kept and b"press Approve" not in kept
-    assert api.assistant_history("demo")["conversations"] == []
+    # The History lists the conversation the person is in, as its current one, and nothing of the side chat.
+    [current] = api.assistant_history("demo")["conversations"]
+    assert (current["id"], current["current"], current["messages"]) == (before[0]["id"], True, 2)
+    assert api.assistant_history_search("demo", "Approve")["conversations"] == []
 
     # The side chat that is opened next knows nothing of the passage.
     again = api.assistant_side_open("demo")

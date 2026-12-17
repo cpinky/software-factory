@@ -281,14 +281,35 @@ def _month(ts: float | None = None) -> str:
     return time.strftime("%Y-%m", time.gmtime(ts))
 
 
+def _day(ts: float | None = None) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(ts))
+
+
+USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+
+
 def add_usage(project_id: str, input_tokens: int, output_tokens: int, month: str | None = None, *,
-              cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> None:
+              cache_read_tokens: int = 0, cache_write_tokens: int = 0, model_id: str = "", day: str | None = None) -> None:
     """Add one run's tokens to the project's total for the month. `input_tokens` is all input, cached
-    or not; the cache counts say how much of it was read from the prompt cache and written to it."""
+    or not; the cache counts say how much of it was read from the prompt cache and written to it.
+    With `model_id`, the tokens are also added to that model's record for the day (UTC), which is
+    what the cost of a project is worked out from (see get_model_usage)."""
     if input_tokens or output_tokens:
-        _update({"pk": f"USAGE#{project_id}", "sk": month or _month()}, {"updated_at": _iso()},
-                adds={"input_tokens": int(input_tokens), "output_tokens": int(output_tokens), "runs": 1,
-                      "cache_read_tokens": int(cache_read_tokens), "cache_write_tokens": int(cache_write_tokens)})
+        counts = {"input_tokens": int(input_tokens), "output_tokens": int(output_tokens),
+                  "cache_read_tokens": int(cache_read_tokens), "cache_write_tokens": int(cache_write_tokens)}
+        day = day or _day()
+        _update({"pk": f"USAGE#{project_id}", "sk": month or day[:7]}, {"updated_at": _iso()}, adds={**counts, "runs": 1})
+        if model_id:
+            _update({"pk": f"USAGE#{project_id}", "sk": f"DAY#{day}#{model_id}"},
+                    {"updated_at": _iso(), "day": day, "model_id": model_id}, adds={**counts, "runs": 1})
+
+
+def get_model_usage(project_id: str, since: str) -> list[dict]:
+    """A project's tokens per day (UTC) and model, from the day `since` (YYYY-MM-DD) on: one dict per
+    day and model, with the day, the model id and the counts add_usage keeps."""
+    found = _query_all(KeyConditionExpression=Key("pk").eq(f"USAGE#{project_id}") & Key("sk").between(f"DAY#{since}", "DAY#~"))
+    return [{"day": r["day"], "model_id": r["model_id"], "runs": int(r.get("runs") or 0),
+             **{key: int(r.get(key) or 0) for key in USAGE_FIELDS}} for r in map(_plain, found)]
 
 
 def get_usage(project_id: str, month: str | None = None) -> dict:

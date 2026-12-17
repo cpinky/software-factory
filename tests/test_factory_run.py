@@ -1271,7 +1271,7 @@ def test_a_model_that_refuses_cache_points_is_asked_again_without_them_and_the_r
     config = agent.model.get_config()
     assert "cache_config" not in config and "additional_request_fields" not in config
     assert config["max_tokens"] == requests[1]["inferenceConfig"]["maxTokens"] and agent.model.client.meta.config.read_timeout == 900
-    assert usage == {"input_tokens": 160, "output_tokens": 36, "cache_read_tokens": 0, "cache_write_tokens": 0}     # the refused call cost nothing
+    assert usage == {"input_tokens": 160, "output_tokens": 36, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}     # the refused call cost nothing
     # The run continues on that model: the next prompt is not refused, and nothing is rebuilt.
     model = agent.model
     assert asyncio.run(ask(agent, "The checks failed."))[0] == ["tool_call", "tool_result", "done"]
@@ -1689,12 +1689,16 @@ def test_cached_tokens_count_as_input_once_and_are_also_recorded_apart():
         return usage
 
     cached = counted(CACHED_CALL)
-    assert cached == {"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37}
+    assert cached == {"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37, "cache_write_1h_tokens": 0}
     assert total_tokens(cached) == 14932 == sum(CACHED_CALL.values())            # each token once
     assert counted({**CACHED_CALL, "totalTokens": 14932}) == cached              # as Bedrock sends it, with its own total
+    # Bedrock's cacheDetails says how long the writes are cached: the 1-hour ones are counted apart, as part of the writes.
+    hour = counted({**CACHED_CALL, "cacheDetails": [{"ttl": "1h", "inputTokens": 30}, {"ttl": "5m", "inputTokens": 7}]})
+    assert hour == {**cached, "cache_write_1h_tokens": 30}
+    assert counted({**CACHED_CALL, "cacheDetails": [{"ttl": "5m", "inputTokens": 37}]}) == cached
     # With caching off there are no cache fields, and the counts are what they always were.
     plain = counted({"inputTokens": 1000, "outputTokens": 200}, {"inputTokens": 14900, "outputTokens": 4, "totalTokens": 14904})
-    assert plain == {"input_tokens": 15900, "output_tokens": 204, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert plain == {"input_tokens": 15900, "output_tokens": 204, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
     assert total_tokens(plain) == 16104
     # A provider that counts cached tokens inside inputTokens says so with its total: they are not added again.
     inside = counted({"inputTokens": 14928, "outputTokens": 4, "totalTokens": 14932, "cacheReadInputTokens": 14887, "cacheWriteInputTokens": 37})
@@ -1723,16 +1727,16 @@ def test_a_gpt_models_tokens_are_counted_once_however_its_report_holds_the_cache
 
     # No cache fields at all: the two calls of one tool-using turn, as the stream reported them.
     plain = counted({"inputTokens": 80, "outputTokens": 18, "totalTokens": 98}, {"inputTokens": 120, "outputTokens": 15, "totalTokens": 135})
-    assert plain == {"input_tokens": 200, "output_tokens": 33, "cache_read_tokens": 0, "cache_write_tokens": 0} and total_tokens(plain) == 233
+    assert plain == {"input_tokens": 200, "output_tokens": 33, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0} and total_tokens(plain) == 233
     # Cache fields that are there and zero say the same.
     zero = counted({"inputTokens": 13, "outputTokens": 5, "totalTokens": 18, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0})
-    assert zero == {"input_tokens": 13, "output_tokens": 5, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert zero == {"input_tokens": 13, "output_tokens": 5, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
     # Bedrock caches a GPT model's prompt by itself, and reports it as it does for Claude: cached tokens outside
     # `inputTokens`, inside `totalTokens`. A 5,240-token prompt, written to the cache and then read from it.
     wrote = counted({"inputTokens": 2, "outputTokens": 5, "totalTokens": 5245, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 5238})
-    assert wrote == {"input_tokens": 5240, "output_tokens": 5, "cache_read_tokens": 0, "cache_write_tokens": 5238}
+    assert wrote == {"input_tokens": 5240, "output_tokens": 5, "cache_read_tokens": 0, "cache_write_tokens": 5238, "cache_write_1h_tokens": 0}
     outside = counted({"inputTokens": 282, "outputTokens": 5, "totalTokens": 5245, "cacheReadInputTokens": 4958, "cacheWriteInputTokens": 0})
-    assert outside == {"input_tokens": 5240, "output_tokens": 5, "cache_read_tokens": 4958, "cache_write_tokens": 0}
+    assert outside == {"input_tokens": 5240, "output_tokens": 5, "cache_read_tokens": 4958, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
     # The same call with the cached tokens inside `inputTokens`: the total is input plus output, and it counts the same.
     inside = {"inputTokens": 5240, "outputTokens": 5, "totalTokens": 5245, "cacheReadInputTokens": 4958}
     assert inside["totalTokens"] == inside["inputTokens"] + inside["outputTokens"]
@@ -1762,7 +1766,7 @@ def test_a_run_counts_cached_tokens_toward_its_budget_and_records_them_apart(pro
     monkeypatch.setattr(ScriptedAgent, "usage", CACHED_CALL)
     run = run_with(14932)
     assert asyncio.run(run.ask(ScriptedAgent([]), "go")) == "done"                # exactly the budget: not over it
-    assert run.tokens == {"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37}
+    assert run.tokens == {"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37, "cache_write_1h_tokens": 0}
     assert list(run.calls) == [14932]                                             # the size the wind-down reserve is worked out from
     tight = run_with(14931)
     with pytest.raises(factory_run.GaveUp, match="more than its budget of 14,931 tokens"):
@@ -1772,7 +1776,7 @@ def test_a_run_counts_cached_tokens_toward_its_budget_and_records_them_apart(pro
     run = run_with(100_000)
     run.spend({"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37})
     run.spend({"input_tokens": 50, "output_tokens": 5})
-    assert run.tokens == {"input_tokens": 14978, "output_tokens": 9, "cache_read_tokens": 14887, "cache_write_tokens": 37}
+    assert run.tokens == {"input_tokens": 14978, "output_tokens": 9, "cache_read_tokens": 14887, "cache_write_tokens": 37, "cache_write_1h_tokens": 0}
 
     # The live view shows the same total, the turn in progress included, and the cache counts next to it.
     s3 = boto3.client("s3", region_name=config.REGION)
@@ -1809,12 +1813,12 @@ def test_the_reviewers_tokens_are_counted_by_the_same_rule(monkeypatch):
     # What the library adds up over a review of two model calls, with caching on...
     answer.usage = {"inputTokens": 8, "outputTokens": 33, "totalTokens": 29852, "cacheReadInputTokens": 14887, "cacheWriteInputTokens": 14924}
     _verdict, usage = asyncio.run(review.review("us.anthropic.claude-fable-5-2", "title", "body", "diff"))
-    assert usage == {"input_tokens": 29819, "output_tokens": 33, "cache_read_tokens": 14887, "cache_write_tokens": 14924}
+    assert usage == {"input_tokens": 29819, "output_tokens": 33, "cache_read_tokens": 14887, "cache_write_tokens": 14924, "cache_write_1h_tokens": 0}
     assert reviewers[0].model.get_config()["cache_config"] == CacheConfig(strategy="auto")
     # ...and with it off, when the counts are what they were.
     answer.usage = {"inputTokens": 29800, "outputTokens": 33, "totalTokens": 29833}
     _verdict, usage = asyncio.run(review.review("us.anthropic.claude-fable-5-2", "title", "body", "diff"))
-    assert usage == {"input_tokens": 29800, "output_tokens": 33, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert usage == {"input_tokens": 29800, "output_tokens": 33, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
 
 
 def test_a_run_that_reads_nearly_everything_from_the_cache_still_winds_down_and_still_runs_out(sandbox, monkeypatch):
@@ -1829,7 +1833,7 @@ def test_a_run_that_reads_nearly_everything_from_the_cache_still_winds_down_and_
     assert item["status"] == store.IN_REVIEW and item["follow_up"] == "101"
     # 5 model calls and the stand-in reviewer's 55 tokens for each of 4 reviews: one beside each of the three gate
     # runs that failed, and the one of the code that passed. Each token is in the total once.
-    assert item["tokens"] == {"input_tokens": 5 * 1014 + 4 * 50, "output_tokens": 5 * 186 + 4 * 5, "cache_read_tokens": 5000, "cache_write_tokens": 50}
+    assert item["tokens"] == {"input_tokens": 5 * 1014 + 4 * 50, "output_tokens": 5 * 186 + 4 * 5, "cache_read_tokens": 5000, "cache_write_tokens": 50, "cache_write_1h_tokens": 0}
     # The month's record has the same counts.
     assert store.get_usage("demo") == {"month": store.get_usage("demo")["month"], "runs": 1, **item["tokens"]}
 
@@ -2589,7 +2593,7 @@ def test_a_whole_run_on_a_gpt_model_codes_winds_down_and_counts_as_it_does_on_cl
     assert factory_tools.progress_note == "add() adds its two arguments in order; the checks pass."
     # Nine model calls: seven of the coding turn, the reviewer's, and the description. Each token is counted once.
     assert len(bedrock.requests) == 9
-    assert item["tokens"] == {"input_tokens": 9000, "output_tokens": 1800, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert item["tokens"] == {"input_tokens": 9000, "output_tokens": 1800, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
     assert store.get_usage("demo")["input_tokens"] == 9000 and store.get_usage("demo")["output_tokens"] == 1800
     # With five calls' worth kept back, the budget is low once the fifth call is counted...
     [told] = _events("wind_down")
@@ -2650,7 +2654,7 @@ def test_a_review_on_a_gpt_model_gives_its_verdict_however_the_reply_is_laid_out
         for layout, reply in replies.items():
             got, usage = reviewed(model_id, _says(reply, usage=cached))
             assert got == verdict, layout                               # parsed: not the fallback, and nothing lost
-            assert usage == {"input_tokens": 1000 + 5240, "output_tokens": 205, "cache_read_tokens": 4958, "cache_write_tokens": 0}
+            assert usage == {"input_tokens": 1000 + 5240, "output_tokens": 205, "cache_read_tokens": 4958, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
             assert len(bedrock.requests) == 2 and WRONG in _read(bedrock.requests[1])      # it read the file it asked for
             _only_claude_is_sent_claudes_fields(bedrock, model_id)
         # A reply with no verdict in it, or none at all after the last tool result, is an approval with a note on
@@ -2658,7 +2662,7 @@ def test_a_review_on_a_gpt_model_gives_its_verdict_however_the_reply_is_laid_out
         for reply in (_says("Looks right to me."), _says()):
             got, usage = reviewed(model_id, reply)
             assert got == {"verdict": "approve", "summary": "The reviewer's reply could not be parsed; treated as no findings.", "findings": []}
-            assert usage == {"input_tokens": 2000, "output_tokens": 400, "cache_read_tokens": 0, "cache_write_tokens": 0}
+            assert usage == {"input_tokens": 2000, "output_tokens": 400, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
 
     # The reviewer on a GPT model is the same agent, asked without anything only Claude takes.
     reviewed(GPT, _says(said))
@@ -2689,7 +2693,7 @@ def test_a_prd_is_planned_on_a_gpt_model_from_its_submit_plan_call_also_when_it_
     item = sandbox.start(None, item_id="9", kind="prd")
     assert item["status"] == store.PLANNED and item["plan"] == SUBTRACTION == factory_tools.submitted_plan
     assert sorted(item["plan_issues"]) == ["cli", "docs", "impl"] and sandbox.branches() == ["main"]
-    assert item["tokens"] == {"input_tokens": 3000, "output_tokens": 600, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert item["tokens"] == {"input_tokens": 3000, "output_tokens": 600, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
     first = bedrock.requests[0]
     assert "<prd id=\"9\">\nPRD: subtraction support" in _read(first) and "calc.py" in _read(first)
     assert [tool["toolSpec"]["name"] for tool in first["toolConfig"]["tools"]] == ["shell", "read_file", "list_dir", "get_code_context", "submit_plan"]
@@ -2755,7 +2759,7 @@ def test_a_response_cut_off_for_length_is_carried_on_from_and_paid_for_on_a_gpt_
     assert written == [RIGHT]                                           # the calls that were cut off never ran
     assert all(request["inferenceConfig"]["maxTokens"] >= coding_agent.FALLBACK_MAX_TOKENS for request in bedrock.requests)
     # The responses that were cut off were paid for: all four calls are in the run's tokens.
-    assert run.tokens == {"input_tokens": 4000, "output_tokens": 800, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert run.tokens == {"input_tokens": 4000, "output_tokens": 800, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
     assert list(run.calls) == [1200] * 4 and run.turn_usage == {}
     _only_claude_is_sent_claudes_fields(bedrock, model_id)
 

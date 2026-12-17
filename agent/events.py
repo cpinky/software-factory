@@ -21,8 +21,9 @@ def cap(value):
 
 def new_usage() -> dict:
     """An empty token count. `input_tokens` is all input, cached or not; the cache counts say how much
-    of it was read from the prompt cache and how much was written to it."""
-    return {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    of it was read from the prompt cache and how much was written to it; `cache_write_1h_tokens` is the
+    part of the writes cached for an hour rather than the default 5 minutes, which costs more."""
+    return {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
 
 
 def total_tokens(usage: dict) -> int:
@@ -37,7 +38,11 @@ def count_usage(usage: dict, reported: dict) -> None:
     With prompt caching on, Bedrock leaves cached tokens out of `inputTokens` and reports them in
     `cacheReadInputTokens` and `cacheWriteInputTokens`, both absent when caching is off. A provider
     that counts them inside `inputTokens` shows it by `totalTokens` being input plus output alone
-    (the rule in the docstring of strands.types.event_loop.Usage); its input is taken as it is."""
+    (the rule in the docstring of strands.types.event_loop.Usage); its input is taken as it is.
+
+    Bedrock's `cacheDetails` breaks the writes down by how long they are cached (`ttl` "5m" or "1h");
+    the "1h" ones are counted apart too. A report without it (or a sum of calls, which Strands adds up
+    without it) leaves every write a 5-minute one."""
     fresh, output = reported.get("inputTokens") or 0, reported.get("outputTokens") or 0
     read, write = reported.get("cacheReadInputTokens") or 0, reported.get("cacheWriteInputTokens") or 0
     included = reported.get("totalTokens") == fresh + output
@@ -45,6 +50,9 @@ def count_usage(usage: dict, reported: dict) -> None:
     usage["output_tokens"] = usage.get("output_tokens", 0) + output
     usage["cache_read_tokens"] = usage.get("cache_read_tokens", 0) + read
     usage["cache_write_tokens"] = usage.get("cache_write_tokens", 0) + write
+    write_1h = sum(detail.get("inputTokens") or 0 for detail in reported.get("cacheDetails") or []
+                   if isinstance(detail, dict) and detail.get("ttl") == "1h")
+    usage["cache_write_1h_tokens"] = usage.get("cache_write_1h_tokens", 0) + min(write_1h, write)
 
 
 def client_events(event: dict, usage: dict):

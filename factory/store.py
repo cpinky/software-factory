@@ -285,18 +285,22 @@ def _day(ts: float | None = None) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(ts))
 
 
-USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cache_write_1h_tokens")
 
 
 def add_usage(project_id: str, input_tokens: int, output_tokens: int, month: str | None = None, *,
-              cache_read_tokens: int = 0, cache_write_tokens: int = 0, model_id: str = "", day: str | None = None) -> None:
+              cache_read_tokens: int = 0, cache_write_tokens: int = 0, cache_write_1h_tokens: int = 0,
+              model_id: str = "", day: str | None = None) -> None:
     """Add one run's tokens to the project's total for the month. `input_tokens` is all input, cached
     or not; the cache counts say how much of it was read from the prompt cache and written to it.
+    `cache_write_1h_tokens` is the part of the writes cached for an hour, not the default 5 minutes
+    (records made before it was kept have none: all their writes are 5-minute ones).
     With `model_id`, the tokens are also added to that model's record for the day (UTC), which is
     what the cost of a project is worked out from (see get_model_usage)."""
     if input_tokens or output_tokens:
         counts = {"input_tokens": int(input_tokens), "output_tokens": int(output_tokens),
-                  "cache_read_tokens": int(cache_read_tokens), "cache_write_tokens": int(cache_write_tokens)}
+                  "cache_read_tokens": int(cache_read_tokens), "cache_write_tokens": int(cache_write_tokens),
+                  "cache_write_1h_tokens": int(cache_write_1h_tokens)}
         day = day or _day()
         _update({"pk": f"USAGE#{project_id}", "sk": month or day[:7]}, {"updated_at": _iso()}, adds={**counts, "runs": 1})
         if model_id:
@@ -318,7 +322,8 @@ def get_usage(project_id: str, month: str | None = None) -> dict:
     return {"month": month, "input_tokens": int(found.get("input_tokens") or 0),
             "output_tokens": int(found.get("output_tokens") or 0), "runs": int(found.get("runs") or 0),
             "cache_read_tokens": int(found.get("cache_read_tokens") or 0),      # absent from records made before caching
-            "cache_write_tokens": int(found.get("cache_write_tokens") or 0)}
+            "cache_write_tokens": int(found.get("cache_write_tokens") or 0),
+            "cache_write_1h_tokens": int(found.get("cache_write_1h_tokens") or 0)}     # absent from records made before 1-hour writes were kept
 
 
 # ---- work items ------------------------------------------------------------

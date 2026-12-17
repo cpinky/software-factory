@@ -1,7 +1,7 @@
 """What a project's tokens cost, in dollars, at the prices the AWS Price List API gives for Bedrock.
 
 The Price List API (`pricing:GetProducts`) has one product per model, region and kind of token:
-input, output, and the prompt cache's reads and writes. `fetch_prices` reads every Bedrock service
+input, output, and the prompt cache's reads and writes (5-minute and 1-hour writes priced apart). `fetch_prices` reads every Bedrock service
 code it lists for a region and keeps the on-demand prices, as dollars per million tokens, by the
 model's name in the Price List ("Claude Sonnet 4.5"). `match` finds the entry for a Bedrock model id
 ("us.anthropic.claude-sonnet-4-5-20250929-v1:0") by the words and version numbers in the two, and
@@ -21,7 +21,10 @@ import time
 import boto3
 from botocore.config import Config
 
-TOKEN_TYPES = ("input", "output", "cache_read", "cache_write")
+TOKEN_TYPES = ("input", "output", "cache_read", "cache_write", "cache_write_1h")
+# The counts a usage record keeps (store.USAGE_FIELDS). `cache_write_tokens` is every cache write;
+# `cache_write_1h_tokens` the part of it written for an hour, absent from records made before it was kept.
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cache_write_1h_tokens")
 PRICE_LIST_REGION = "us-east-1"      # one of the few regions the Price List API answers in; it covers every region
 CACHE_SECONDS = 6 * 3600             # how long prices read from the Price List are used
 RETRY_SECONDS = 600                  # after the Price List couldn't be read, how long before it is asked again
@@ -30,7 +33,9 @@ CLIENT_LIMITS = Config(connect_timeout=3, read_timeout=10, retries={"total_max_a
 DAYS = 3                             # days of daily spend a breakdown shows
 # Prices that aren't the plain on-demand price per token of a text model.
 _SKIP = re.compile(r"batch|provisioned|reserved|commitment|flex|priority|latency|long[- ]?context|lctx|custom|"
-                   r"train|storage|image|video|audio|speech|embedding|guardrail|knowledge|search|1h")
+                   r"train|storage|image|video|audio|speech|embedding|guardrail|knowledge|search")
+# A cache write kept for an hour, which costs more than the default 5-minute one.
+_ONE_HOUR = re.compile(r"1h|1[- ]?hour|one[- ]hour")
 _REGIONAL_PREFIXES = {"us", "eu", "apac", "ap", "jp", "au", "ca", "us-gov", "global"}
 _NOT_NAME = {"anthropic", "amazon", "aws", "meta", "model", "on", "demand"}      # words a Price List name may add
 
@@ -41,8 +46,13 @@ def _token_type(text: str) -> str | None:
     text = text.lower()
     if _SKIP.search(text):
         return None
+    one_hour = bool(_ONE_HOUR.search(text))
     if "cache" in text:
-        return "cache_read" if "read" in text else "cache_write" if "write" in text else None
+        if "read" in text:
+            return "cache_read"
+        return ("cache_write_1h" if one_hour else "cache_write") if "write" in text else None
+    if one_hour:
+        return None
     if "output" in text:
         return "output"
     if "input" in text:
@@ -165,16 +175,21 @@ def match(model_id: str, prices: dict) -> str | None:
 # ---- dollars ---------------------------------------------------------------
 
 def cost(usage: dict, price: dict) -> float:
-    """Dollars for `usage` (counts as store.add_usage keeps them) at `price` (dollars per million tokens by token type)."""
+    """Dollars for `usage` (counts as store.add_usage keeps them) at `price` (dollars per million tokens by token type).
+    Cache writes are 5-minute ones except the `cache_write_1h_tokens` of them (none in records from before it was
+    kept), which take the 1-hour price, or the 5-minute one where the Price List has no 1-hour price for the model."""
     read, write = usage.get("cache_read_tokens") or 0, usage.get("cache_write_tokens") or 0
+    write_1h = min(write, usage.get("cache_write_1h_tokens") or 0)
     fresh = max(0, (usage.get("input_tokens") or 0) - read - write)
     rate_in = price.get("input") or 0
+    rate_write = price.get("cache_write", rate_in)
     return (fresh * rate_in + (usage.get("output_tokens") or 0) * (price.get("output") or 0)
-            + read * price.get("cache_read", rate_in) + write * price.get("cache_write", rate_in)) / 1_000_000
+            + read * price.get("cache_read", rate_in) + (write - write_1h) * rate_write
+            + write_1h * price.get("cache_write_1h", rate_write)) / 1_000_000
 
 
 def _add(total: dict, usage: dict) -> None:
-    for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+    for key in USAGE_KEYS:
         total[key] = total.get(key, 0) + (usage.get(key) or 0)
 
 
@@ -209,8 +224,7 @@ def summarize(records: list[dict], prices: dict, month_usage: dict, model_id: st
         if record["day"].startswith(month):
             _add(by_model.setdefault(record["model_id"], {}), record)
             _add(counted, record)
-    older = {key: max(0, (month_usage.get(key) or 0) - counted.get(key, 0)) for key in ("input_tokens", "output_tokens",
-                                                                                     "cache_read_tokens", "cache_write_tokens")}
+    older = {key: max(0, (month_usage.get(key) or 0) - counted.get(key, 0)) for key in USAGE_KEYS}
     if model_id and (older["input_tokens"] or older["output_tokens"]):
         _add(by_model.setdefault(model_id, {}), older)
     models = []

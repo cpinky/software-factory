@@ -21,6 +21,7 @@
     tab: "board",
     tabMenu: false,        // the list of tabs under the collapsed tab control is open (the bar is too narrow for the pills)
     colMenu: false,        // the list of columns under the board's collapsed "Columns" control is open (the row is too narrow for the switches)
+    costOpen: false,       // the project header's spend breakdown was opened by a click (hovering shows it too)
     board: null,           // factory_board(project)
     all: null,             // key of the column whose "See all" view is open (the "all" tab): "backlog" or one of COLUMNS
     done: null,            // factory_done(project): every finished item, for the Done column's "See all" view
@@ -506,11 +507,39 @@
     const spent = u.input_tokens + u.output_tokens;
     const limit = p.monthly_token_budget ?? null;      // null: this project has no monthly limit
     if (!spent && limit === null) return "";
-    const cost = costOf(u, p);
+    const cost = p.cost?.total == null ? costOf(u, p) : "";     // the project's own prices, when the AWS Price List can't be read
     const cap = limit === null ? "" : ` of ${fmtTokens(limit)}`;
     const title = p.over_budget ? "The monthly token budget is spent, so queued work is waiting. Raise it or set it to no limit in the Configuration tab, or wait for next month."
       : `Tokens used by this project's agents in ${u.month} (UTC)${limit === null ? ". No monthly limit is set, so work never waits because of tokens used" : ""}`;
-    return `<span class="meta-sep">·</span><span class="${p.over_budget ? "tag-chip over" : ""}" title="${title}">${p.over_budget ? "Budget reached: " : ""}${fmtTokens(spent)}${cap} tokens this month${limit === null ? " (no limit)" : ""}${cost ? ` · ≈ ${cost}` : ""}</span>`;
+    return `<span class="meta-sep">·</span><span class="${p.over_budget ? "tag-chip over" : ""}" title="${title}">${p.over_budget ? "Budget reached: " : ""}${fmtTokens(spent)}${cap} tokens this month${limit === null ? " (no limit)" : ""}${cost ? ` · ≈ ${cost}` : ""}</span>${costHtml(p)}`;
+  }
+
+  const fmtUsd = (usd) => (usd >= 100 ? `$${Math.round(usd).toLocaleString()}` : usd >= 0.995 || !usd ? `$${usd.toFixed(2)}` : `$${usd.toFixed(usd < 0.1 ? 3 : 2)}`);
+  const dayLabel = (day, i, n) => (i === n - 1 ? "Today" : i === n - 2 ? "Yesterday"
+    : new Date(`${day}T00:00:00Z`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" }));
+
+  /** This month's dollars at the AWS Price List's prices (p.cost, factory_api._project_cost); hovering or
+   *  clicking it shows the last three days' spend and what each model cost. */
+  function costHtml(p) {
+    const c = p.cost;
+    if (!c || c.total == null || !c.models.length) return "";
+    const days = c.days.map((d, i) => `<tr><td>${dayLabel(d.day, i, c.days.length)}</td><td class="num">${fmtUsd(d.cost)}</td></tr>`).join("");
+    const models = c.models.map((m) => `<tr title="${esc(m.model_id)}"><td>${esc(m.name || m.model_id)}<small>${fmtTokens(m.input_tokens + m.output_tokens)} tokens</small></td>
+      <td class="num">${m.priced ? fmtUsd(m.cost) : '<span class="muted">no price</span>'}</td></tr>`).join("");
+    return `<span class="meta-sep">·</span><span class="f-cost${F.costOpen ? " open" : ""}">
+      <button class="meta-link" data-cost aria-expanded="${!!F.costOpen}" aria-haspopup="dialog" title="This month's spend at AWS Price List prices${c.partial ? ", leaving out the models with no price" : ""}">≈ ${fmtUsd(c.total)}${c.partial ? "+" : ""} this month</button>
+      <div class="f-cost-pop" role="dialog" aria-label="Spend breakdown">
+        <div class="f-cost-h">Daily spend (UTC)</div><table>${days}</table>
+        <div class="f-cost-h">Models used in ${esc(c.month)}</div><table>${models}</table>
+        <small class="muted">On-demand prices from the AWS Price List, by input, output and prompt-cache tokens.${c.unpriced.length ? ` No price was found for ${c.unpriced.map(esc).join(", ")}.` : ""}</small>
+      </div></span>`;
+  }
+
+  function toggleCost(open = !F.costOpen) {
+    if (!!F.costOpen === open) return false;
+    F.costOpen = open;
+    renderHeader();
+    return true;
   }
 
   function renderHeader() {
@@ -2520,7 +2549,7 @@
     closeDrawer();
     F.project = id || null;
     F.tab = tab;
-    F.tabMenu = F.colMenu = false;
+    F.tabMenu = F.colMenu = F.costOpen = false;
     F.board = F.done = F.activity = F.backlog = null;
     F.backlogSettled = F.backlogWhole = false;
     F.boardKnown = null;
@@ -2836,6 +2865,7 @@
       if (href) return void api().open_url(href.dataset.href);
       if (e.target.closest(".dr-desc a[href], .plan-body a[href]")) return;   // a link: app.js's listener on the document has opened it
       if (e.target.closest("[data-tab-menu]")) return void toggleTabMenu();
+      if (e.target.closest("[data-cost]")) return void toggleCost();
       const tab = e.target.closest("[data-ftab]");
       if (tab) return void setTab(tab.dataset.ftab);
       const all = e.target.closest("[data-see-all]");
@@ -2966,6 +2996,7 @@
     document.addEventListener("click", (e) => {
       if (!e.target.closest(".f-tabpick")) closeTabMenu();
       if (!e.target.closest(".col-pick")) closeColMenu();
+      if (!e.target.closest(".f-cost")) toggleCost(false);
     });
     $("#f-main").addEventListener("keydown", (e) => {
       const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
@@ -3002,7 +3033,7 @@
     },
     leave() { F.active = false; stopPolling(); window.Assistant?.hide(); },
     /** Escape: close the open tab or "Columns" menu, or else the drawer. */
-    escape() { return closeTabMenu() || closeColMenu() || closeDrawer(); },
+    escape() { return closeTabMenu() || closeColMenu() || toggleCost(false) || closeDrawer(); },
     /** Keyboard shortcuts while the Factory is showing. Returns true when handled. */
     key(e, mod) {
       if (stepShot(e)) return true;   // the review screen: ← and → step through the screenshots

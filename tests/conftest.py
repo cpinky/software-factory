@@ -22,13 +22,21 @@ import boto3  # noqa: E402
 import pytest  # noqa: E402
 from moto import mock_aws  # noqa: E402
 
-from factory import metrics, store, trackers  # noqa: E402
+from factory import metrics, pricing, store, trackers  # noqa: E402
 from factory.trackers.base import DependencyError, Issue, Tracker  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
 def quiet_metrics(monkeypatch):
     monkeypatch.setattr(metrics, "emit", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def price_list(monkeypatch):
+    """The AWS Price List, never asked for real: no prices unless a test sets some in the dict this returns."""
+    prices: dict = {}
+    monkeypatch.setattr(pricing, "PRICES", pricing.PriceCache(fetch=lambda region: prices, background=False))
+    return prices
 
 
 @pytest.fixture

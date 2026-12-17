@@ -25,7 +25,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-from factory import board, config, filing, http, secrets, store, sync, target, trackers
+from factory import board, config, filing, http, pricing, secrets, store, sync, target, trackers
 from factory.config import DEFAULTS, project_setting, token_budget
 from factory.trackers.github import API as GITHUB_API
 from factory.trackers.github import GitHub, repo_from_url
@@ -228,7 +228,21 @@ class FactoryApi:
             view["usage"] = store.get_usage(project["id"])
             spent = view["usage"]["input_tokens"] + view["usage"]["output_tokens"]
             view["over_budget"] = view["monthly_token_budget"] is not None and spent >= view["monthly_token_budget"]
+            view["cost"] = FactoryApi._project_cost(project, view["usage"])
         return view
+
+    @staticmethod
+    def _project_cost(project: dict, usage: dict) -> dict:
+        """This month's spend in dollars at the AWS Price List's Bedrock prices, with the last few days' and
+        each model's (pricing.summarize). Without prices, `total` is None and `error` says why."""
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        since = min(f"{usage['month']}-01", pricing.last_days(today)[0])
+        try:
+            records = store.get_model_usage(project["id"], since)
+            model_id = project.get("model_id") or store.default_model()
+            return pricing.summarize(records, pricing.PRICES.get(config.REGION), usage, model_id, today)
+        except Exception as exc:  # noqa: BLE001 - the token counts are still worth showing
+            return {"total": None, "days": [], "models": [], "unpriced": [], "partial": False, "currency": "USD", "error": str(exc)[:300]}
 
     @staticmethod
     def _needs(project_id: str, items: list[dict]) -> list[dict]:

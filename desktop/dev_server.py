@@ -46,7 +46,7 @@ import boto3  # noqa: E402
 from moto import mock_aws  # noqa: E402
 
 from desktop import app, assistant_api, chat_history, setup_api  # noqa: E402
-from factory import http, store, trackers  # noqa: E402
+from factory import http, pricing, store, trackers  # noqa: E402
 from factory.trackers.base import DependencyError, Issue, Tracker  # noqa: E402
 
 REGION, ACCOUNT = "us-west-2", "123456789012"
@@ -192,6 +192,14 @@ def seed() -> None:
             store.update_unlocked("demo", issue.id, (item["status"],), status=status, **extra)
         store.add_event("demo", issue.id, "synced", "Picked up from the tracker")
     tracker.create_issue("Write a changelog", "Not handed to the agents yet.", [])
+    for ago, model, (fresh, read, write, out) in [
+            (2, "us.anthropic.claude-sonnet-5", (400_000, 2_600_000, 120_000, 90_000)),
+            (1, "us.anthropic.claude-sonnet-5", (250_000, 1_900_000, 80_000, 60_000)),
+            (1, "us.anthropic.claude-haiku-4-5-20251001-v1:0", (300_000, 0, 0, 40_000)),
+            (0, "us.anthropic.claude-sonnet-5", (150_000, 900_000, 50_000, 30_000))]:
+        day = time.strftime("%Y-%m-%d", time.gmtime(time.time() - ago * 86400))
+        store.add_usage("demo", fresh + read + write, out, day[:7], cache_read_tokens=read, cache_write_tokens=write,
+                        model_id=model, day=day)
     store.add_event("demo", "103", "failed", "the checks failed three times; needs a human",
                     detail="\n".join(f"| Step {n} | What the agent reported about the search page on line {n} of its summary. |" for n in range(1, 81)))
     store.add_event("demo", "103", "context", "3 relevant files: search.py, index.py, tests/test_search.py", files=["search.py", "index.py", "tests/test_search.py"])
@@ -354,6 +362,10 @@ def main() -> None:
     app.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
     app.CONFIG_FILE.write_text(json.dumps({"arn": f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT}:runtime/demo", "region": REGION}))
     seed()
+    # Moto has no Price List: the demo's are made up, in the shape factory.pricing.fetch_prices returns.
+    pricing.PRICES = pricing.PriceCache(fetch=lambda region: {
+        "Claude Sonnet 5": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
+        "Claude Haiku 4.5": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25}})
 
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(DemoApi()))
     print(f"AWS Software Factory demo UI at http://127.0.0.1:{port}/  (pretend AWS and GitHub; nothing is saved)", flush=True)

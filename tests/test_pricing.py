@@ -41,7 +41,8 @@ def prices():
 
 
 def test_the_price_list_gives_dollars_per_million_tokens_by_model_and_token_type(prices):
-    assert prices["Claude Sonnet 4.5"] == pytest.approx({"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75})
+    assert prices["Claude Sonnet 4.5"] == pytest.approx({"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75,
+                                                          "cache_write_1h": 6.0})
     assert prices["Claude Sonnet 4.5 (global)"] == pytest.approx({"input": 2.7})
     assert prices["Claude Sonnet 4"] == pytest.approx({"input": 3.3, "output": 16.5})      # priced per million already
     assert "Titan Image Generator" not in prices                                           # not tokens
@@ -94,6 +95,61 @@ def test_cost_charges_each_token_type_at_its_own_price():
     assert pricing.cost(usage, price) == pytest.approx(3.0 + 0.6 + 3.75 + 1.5)
     # no cache prices: cached tokens are charged as input
     assert pricing.cost(usage, {"input": 3.0, "output": 15.0}) == pytest.approx(12.0 + 1.5)
+
+
+# Claude Opus 5.5 in us-east-1 as the Price List gives it (regional and global), with its 1-hour cache writes.
+OPUS_PRODUCTS = [
+    product("Claude Opus 5.5", "USE1-Claude-Opus-5.5-input-tokens", "Input tokens", 5.5, unit="1M tokens"),
+    product("Claude Opus 5.5", "USE1-Claude-Opus-5.5-output-tokens", "Output tokens", 27.5, unit="1M tokens"),
+    product("Claude Opus 5.5", "USE1-Claude-Opus-5.5_cache_write_tokens_standard", "Cache write input tokens", 5.5, unit="1M tokens"),
+    product("Claude Opus 5.5", "USE1-Claude-Opus-5.5_cache_write_tokens_1h_standard", "Cache write input tokens", 8.8, unit="1M tokens"),
+    product("Claude Opus 5.5", "USE1-Global-Claude-Opus-5.5_cache_write_tokens_standard", "Cache write input tokens", 5.0, unit="1M tokens"),
+    product("Claude Opus 5.5", "USE1-Global-Claude-Opus-5.5_cache_write_tokens_1h_standard", "Cache write input tokens", 8.0, unit="1M tokens"),
+    product("Claude Opus 5.5", "USE1-Global-Claude-Opus-5.5-input-tokens", "Input tokens", 5.0, unit="1M tokens"),
+]
+
+
+def test_1_hour_cache_writes_are_read_from_the_price_list_as_their_own_token_type():
+    prices = pricing.build_prices(OPUS_PRODUCTS)
+    assert prices["Claude Opus 5.5"] == pytest.approx({"input": 5.5, "output": 27.5, "cache_write": 5.5, "cache_write_1h": 8.8})
+    assert prices["Claude Opus 5.5 (global)"] == pytest.approx({"input": 5.0, "cache_write": 5.0, "cache_write_1h": 8.0})
+    # a 1-hour price of anything but a cache write is still not an on-demand token price
+    assert pricing._token_type("Input tokens USE1-Model-input-tokens-1h") is None
+
+
+def test_1_hour_cache_writes_are_charged_at_the_1_hour_price_and_5_minute_ones_at_the_5_minute_price():
+    price = {"input": 5.5, "output": 27.5, "cache_read": 0.55, "cache_write": 5.5, "cache_write_1h": 8.8}
+    # 3M cache writes, 1M of them for an hour: 2M at $5.50 and 1M at $8.80
+    usage = {"input_tokens": 3_000_000, "cache_write_tokens": 3_000_000, "cache_write_1h_tokens": 1_000_000, "output_tokens": 0}
+    assert pricing.cost(usage, price) == pytest.approx(2 * 5.5 + 8.8)
+    # a record without the split (made before it was kept) is all 5-minute writes, as it always was
+    old = {"input_tokens": 3_000_000, "cache_write_tokens": 3_000_000, "output_tokens": 0}
+    assert pricing.cost(old, price) == pytest.approx(3 * 5.5)
+    assert pricing.cost({**old, "cache_write_1h_tokens": 0}, price) == pricing.cost(old, price)
+    # a model with no 1-hour price in the Price List: its 1-hour writes take the 5-minute price
+    no_1h = {key: usd for key, usd in price.items() if key != "cache_write_1h"}
+    assert pricing.cost(usage, no_1h) == pytest.approx(3 * 5.5)
+    # and with no cache write price at all, the input price
+    assert pricing.cost(usage, {"input": 5.5, "output": 27.5}) == pytest.approx(3 * 5.5)
+
+
+def test_a_projects_spend_counts_its_1_hour_cache_writes_apart():
+    prices = pricing.build_prices(OPUS_PRODUCTS)
+    opus, glob = "us.anthropic.claude-opus-5-5-v1:0", "global.anthropic.claude-opus-5-5-v1:0"
+    records = [
+        {"day": "2026-10-01", "model_id": opus, "input_tokens": 2_000_000, "output_tokens": 0,
+         "cache_write_tokens": 2_000_000, "cache_write_1h_tokens": 1_000_000},
+        {"day": "2026-10-02", "model_id": glob, "input_tokens": 1_000_000, "output_tokens": 0,
+         "cache_write_tokens": 1_000_000, "cache_write_1h_tokens": 1_000_000},
+    ]
+    month = {"month": "2026-10", "input_tokens": 4_000_000, "output_tokens": 0,
+             "cache_write_tokens": 4_000_000, "cache_write_1h_tokens": 3_000_000}       # 1M 1-hour writes from before records by model
+    summary = pricing.summarize(records, prices, month, opus, "2026-10-02")
+    assert [d["cost"] for d in summary["days"]] == pytest.approx([0.0, 5.5 + 8.8, 8.0])
+    by_model = {m["model_id"]: m for m in summary["models"]}
+    assert by_model[opus]["cache_write_1h_tokens"] == 2_000_000
+    assert by_model[opus]["cost"] == pytest.approx(5.5 + 2 * 8.8)
+    assert summary["total"] == pytest.approx(5.5 + 2 * 8.8 + 8.0)
 
 
 def test_a_projects_spend_by_day_and_model(prices):
@@ -187,9 +243,9 @@ def test_usage_is_kept_per_day_and_model(table):
     assert table.get_usage("demo", "2026-10")["input_tokens"] == 1700
     assert sorted(table.get_model_usage("demo", "2026-10-01"), key=lambda r: (r["day"], r["model_id"])) == [
         {"day": "2026-10-01", "model_id": "m1", "runs": 2, "input_tokens": 1500, "output_tokens": 150,
-         "cache_read_tokens": 600, "cache_write_tokens": 0},
+         "cache_read_tokens": 600, "cache_write_tokens": 0, "cache_write_1h_tokens": 0},
         {"day": "2026-10-02", "model_id": "m2", "runs": 1, "input_tokens": 200, "output_tokens": 20,
-         "cache_read_tokens": 0, "cache_write_tokens": 0}]
+         "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}]
     assert len(table.get_model_usage("demo", "2026-09-01")) == 3
 
 

@@ -531,7 +531,7 @@
       <div class="f-cost-pop" role="dialog" aria-label="Spend breakdown">
         <div class="f-cost-h">Daily spend (UTC)</div><table>${days}</table>
         <div class="f-cost-h">Models used in ${esc(c.month)}</div><table>${models}</table>
-        <small class="muted">On-demand prices from the AWS Price List, by input, output and prompt-cache tokens.${c.unpriced.length ? ` No price was found for ${c.unpriced.map(esc).join(", ")}.` : ""}</small>
+        <small class="muted">On-demand prices from the AWS Price List, by input, output and prompt-cache tokens (1-hour cache writes at their own price).${c.unpriced.length ? ` No price was found for ${c.unpriced.map(esc).join(", ")}.` : ""}</small>
       </div></span>`;
   }
 

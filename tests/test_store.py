@@ -209,15 +209,15 @@ def test_a_months_usage_keeps_cached_tokens_apart_and_reads_older_records_withou
     # A record written before prompt caching was on has no cache counts.
     table.table().put_item(Item={"pk": "USAGE#demo", "sk": "2026-10", "input_tokens": 700, "output_tokens": 350, "runs": 2})
     assert table.get_usage("demo", "2026-10") == {"month": "2026-10", "input_tokens": 700, "output_tokens": 350, "runs": 2,
-                                                  "cache_read_tokens": 0, "cache_write_tokens": 0}
+                                                  "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
     assert table.get_usage("demo", "2026-09") == {"month": "2026-09", "input_tokens": 0, "output_tokens": 0, "runs": 0,
-                                                  "cache_read_tokens": 0, "cache_write_tokens": 0}
+                                                  "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
 
     # Input tokens are all input, so the cache counts are a part of them and never added to the month's total.
-    table.add_usage("demo", 14928, 4, "2026-10", cache_read_tokens=14887, cache_write_tokens=37)
+    table.add_usage("demo", 14928, 4, "2026-10", cache_read_tokens=14887, cache_write_tokens=37, cache_write_1h_tokens=20)
     table.add_usage("demo", 100, 50, "2026-10")                                   # a run that cached nothing
     assert table.get_usage("demo", "2026-10") == {"month": "2026-10", "input_tokens": 15728, "output_tokens": 404, "runs": 4,
-                                                  "cache_read_tokens": 14887, "cache_write_tokens": 37}
+                                                  "cache_read_tokens": 14887, "cache_write_tokens": 37, "cache_write_1h_tokens": 20}
     table.add_usage("demo", 5, 5, cache_read_tokens=3)
     assert table.get_usage("demo")["cache_read_tokens"] == 3 and table.get_usage("demo")["runs"] == 1     # this month's own record
 

@@ -1264,7 +1264,7 @@ async def run(payload: dict) -> None:
         try:
             store.add_usage(task.pid, task.tokens["input_tokens"], task.tokens["output_tokens"],
                             cache_read_tokens=task.tokens["cache_read_tokens"], cache_write_tokens=task.tokens["cache_write_tokens"],
-                            model_id=task.model_id)
+                            cache_write_1h_tokens=task.tokens.get("cache_write_1h_tokens", 0), model_id=task.model_id)
         except Exception as exc:  # noqa: BLE001
             print(f"[factory] usage not recorded: {exc}")
         try:

@@ -705,6 +705,7 @@ the step-down. Only an id that names another provider changes anything.
 | Prompt caching | `CacheConfig(strategy="auto")`: cache points after the system prompt and the conversation | The same configuration, for which the library places no point on a GPT model. Bedrock caches those by itself |
 | A refused cache point | Goes to the caller: Claude takes them | The model is rebuilt without `cache_config` and the call retried |
 | Output limit | The library's figure, else 32,000 | The same rule |
+| A screenshot | Inside the `toolResult`, as the tool returned it | An OpenAI model: beside the `toolResult` from the first call. Any other: inside, and beside once it refuses that |
 
 **A refused cache point.** `strands-agents` 1.67.0 resolves `"auto"` per model
 (`BedrockModel._cache_strategy`): cache points for Claude and the Nova models it lists, none for an
@@ -716,6 +717,17 @@ back, rebuilds the model with no `cache_config`, and the call is made again. Bed
 not a validation error but `AccessDeniedException: You invoked an unsupported model or your request
 did not allow prompt caching`; a validation error that names the cache point is treated the same.
 The step lasts for the run, and a model with no `cache_config` left has nothing more to give up.
+
+**A screenshot in a tool result.** `screenshot_preview` returns its image inside the tool result.
+`us.openai.gpt-6.2-sol` refuses such a request (`ValidationException: This model doesn't support the
+image field for user messages. Remove image and try again.`) but takes the same image as a block of
+its own beside the `toolResult` in the same user message. `FactoryBedrockModel` (coding_agent.py)
+reshapes the request as it is sent (`images_beside_tool_results`): the image moves out, the tool
+result keeps `IMAGE_BESIDE_NOTE` in its place, and the image follows the message's tool results.
+An OpenAI model is sent that shape from its first call; Claude never is; a model whose id names
+another provider, or none, is sent it once it refuses with that error, and from then on. Only the
+request changes: the agent's history keeps the image in the tool result, so `client_events` and the
+run's `screenshots` see one shape whatever the model.
 
 **What real calls showed.** November 2026, `us-east-1`, with the sandbox's own role, against
 `us.openai.gpt-6.2-sol` and `global.openai.gpt-5.4`:

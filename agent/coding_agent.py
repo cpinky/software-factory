@@ -157,6 +157,89 @@ MODEL_READ_TIMEOUT_SECONDS = 120       # with a live stream: how long silence is
 QUIET_READ_TIMEOUT_SECONDS = 900       # without one: a long response is silent, and has to be waited for
 
 
+# ---- screenshots for models that take no image inside a tool result ---------
+#
+# screenshot_preview returns its picture inside the tool result. Claude takes that; OpenAI's GPT-6.2 models
+# (`us.openai.gpt-6.2-sol`, measured in us-east-1) refuse the whole request: "ValidationException: This model
+# doesn't support the image field for user messages. Remove image and try again." They do take the same
+# image as a block of its own beside the tool result, in the same user message. So for such a model each
+# request is reshaped as it is sent: the image leaves the tool result, which keeps a short note in its place,
+# and comes right after the tool results of that message. The agent's own history keeps the image in the
+# tool result, so what reads the conversation (client_events in events.py, the factory run's screenshots)
+# sees one shape whatever the model.
+#
+# Which models get the reshaped request: an OpenAI model from its first call (the family that was measured
+# to refuse); Claude never; any other model only after it refuses with the error above, when the request is
+# sent again reshaped, once, and every later request of that model is reshaped too.
+IMAGE_BESIDE_NOTE = "screenshot attached (the image follows the tool results of this message)"
+_IMAGES_IN_TOOL_RESULTS_REFUSED = "support the image field"
+
+
+def images_beside_tool_results(request: dict) -> dict:
+    """A Converse request with every image inside a tool result moved beside it: each such image becomes a
+    block of its own after the message's last tool result, and the tool result keeps IMAGE_BESIDE_NOTE in
+    its place. The request is not changed; one without such images comes back as it was."""
+    messages, moved_any = [], False
+    for message in request.get("messages") or []:
+        content, images, last_result = [], [], -1
+        for block in message.get("content") or []:
+            result = block.get("toolResult") if isinstance(block, dict) else None
+            if result and any("image" in c for c in result.get("content") or []):
+                kept = []
+                for c in result["content"]:
+                    if "image" in c:
+                        images.append({"image": c["image"]})
+                        kept.append({"text": IMAGE_BESIDE_NOTE})
+                    else:
+                        kept.append(c)
+                block = {"toolResult": {**result, "content": kept}}
+            if result is not None:
+                last_result = len(content)
+            content.append(block)
+        if images:
+            moved_any = True
+            content[last_result + 1:last_result + 1] = images
+            message = {**message, "content": content}
+        messages.append(message)
+    return {**request, "messages": messages} if moved_any else request
+
+
+def _refused_images_in_tool_results(error: BaseException) -> bool:
+    return _refused(error, ("ValidationException",), (_IMAGES_IN_TOOL_RESULTS_REFUSED,))
+
+
+class FactoryBedrockModel(BedrockModel):
+    """Strands' Bedrock model, sending images beside tool results to a model that takes none inside one
+    (see images_beside_tool_results). `images_beside` says whether it does so already. It hooks into
+    `_converse`, the one place every Converse and ConverseStream request of the pinned strands version
+    passes, with the request already formatted."""
+
+    def __init__(self, *args, images_beside: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.images_beside = images_beside
+
+    def _converse(self, converse_method, request: dict):
+        if self.images_beside:
+            return super()._converse(converse_method, images_beside_tool_results(request))
+        try:
+            return super()._converse(converse_method, request)
+        except Exception as error:  # noqa: BLE001 - anything but this refusal goes on as it was
+            if provider_of(request.get("modelId", "")) == "anthropic" or not _refused_images_in_tool_results(error):
+                raise
+            reshaped = images_beside_tool_results(request)
+            if reshaped is request:
+                raise
+        print(f"[agent] {request.get('modelId')} refused an image inside a tool result; sending images beside them")
+        response = super()._converse(converse_method, reshaped)
+        self.images_beside = True       # only once the reshaped request was taken
+        return response
+
+
+def sends_images_beside(model_id: str) -> bool:
+    """Whether a model is sent images beside tool results from its first call: an OpenAI model."""
+    return provider_of(model_id) == "openai"
+
+
 def bedrock_model(model_id: str, level: int = 0, cache: bool = True) -> BedrockModel:
     """The Bedrock model for an agent, with an output limit set even for models the library has no data on.
     `level` indexes LIVE_STREAM_FIELDS: how much of a live stream this model is asked for. A model of
@@ -176,7 +259,8 @@ def bedrock_model(model_id: str, level: int = 0, cache: bool = True) -> BedrockM
         level = len(LIVE_STREAM_FIELDS) - 1
     fields = LIVE_STREAM_FIELDS[level]
     timeout = MODEL_READ_TIMEOUT_SECONDS if fields else QUIET_READ_TIMEOUT_SECONDS
-    model = BedrockModel(model_id=model_id, boto_client_config=Config(read_timeout=timeout, connect_timeout=10),
+    model = FactoryBedrockModel(model_id=model_id, boto_client_config=Config(read_timeout=timeout, connect_timeout=10),
+                                images_beside=sends_images_beside(model_id),
                          **({"cache_config": CacheConfig(strategy="auto")} if cache else {}),
                          **({"additional_request_fields": fields} if fields else {}))
     if not model.get_config().get("max_tokens"):
@@ -216,6 +300,13 @@ def _refused_cache_points(error: BaseException) -> bool:
                     ("cachePoint", "cache point", "cache_control", "prompt caching", "Prompt caching"))
 
 
+def _keeping_images_beside(new, old):
+    """A rebuilt model, still sending images beside tool results when the one it replaces had learned to."""
+    if getattr(old, "images_beside", False):
+        new.images_beside = True
+    return new
+
+
 def _ask_for_less(agent, error: BaseException, before: list) -> bool:
     """After a failed call: if the model refused what it was asked for, put the conversation back as it
     was and give the agent a model that is asked for less. False when that isn't what went wrong.
@@ -230,12 +321,12 @@ def _ask_for_less(agent, error: BaseException, before: list) -> bool:
         level = LIVE_STREAM_FIELDS.index(asked) + 1
         print(f"[agent] {config.get('model_id')} refused live-stream level {level - 1}; asking for level {level}")
         agent.messages[:] = before
-        agent.model = bedrock_model(config["model_id"], level)
+        agent.model = _keeping_images_beside(bedrock_model(config["model_id"], level), model)
         return True
     if config.get("cache_config") and not takes_claude_fields(config.get("model_id", "")) and _refused_cache_points(error):
         print(f"[agent] {config.get('model_id')} refused cache points; asking without prompt caching")
         agent.messages[:] = before
-        agent.model = bedrock_model(config["model_id"], cache=False)
+        agent.model = _keeping_images_beside(bedrock_model(config["model_id"], cache=False), model)
         return True
     return False
 

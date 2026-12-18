@@ -360,6 +360,17 @@ class Run:
         if total_tokens(self.tokens) > self.setting("max_tokens"):
             raise GaveUp(f"the task used more than its budget of {self.setting('max_tokens'):,} tokens")
 
+    def fold(self, usage: dict) -> None:
+        """Add the tokens of a model call that failed or was stopped to the run's totals. They were paid for
+        like any others, so they count toward spend and the budget all the same; but this never raises (no
+        budget check here), so it can't hide the exception that ended the call. The next `spend`, or the end
+        of the run, sees them."""
+        try:
+            for key in self.tokens:
+                self.tokens[key] += int((usage or {}).get(key, 0) or 0)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[factory] tokens of a failed model call not counted: {exc}")
+
     # ---- running low on budget ---------------------------------------------
 
     def reserve(self) -> int:
@@ -475,9 +486,9 @@ class Run:
             try:
                 return await self._ask(agent, prompt)
             except MaxTokensReachedException:
-                # The response that was cut off was paid for like any other: it counts toward the budget.
-                cut_off, self.turn_usage = self.turn_usage, {}
-                self.spend(cut_off)
+                # The response that was cut off was paid for like any other: `_ask` counted it toward the budget,
+                # and a budget it took the run over ends the attempt here.
+                self.spend(new_usage())
                 self.note("cutoff", "a response was too long and was cut off; continuing in smaller steps")
                 prompt = CUTOFF_PROMPT
         return await self._ask(agent, prompt)
@@ -514,6 +525,12 @@ class Run:
                     self.check_budget()
                 if total_tokens(usage) + total_tokens(self.tokens) > self.setting("max_tokens"):
                     break
+        except BaseException:
+            # The turn failed, was cut off or was stopped (a lost lock, a cancel): what it used so far was
+            # paid for all the same. Counted here, once, without a budget check that could hide the error.
+            self.turn_usage = {}
+            self.fold(usage)
+            raise
         finally:
             await stream.aclose()
         self.turn_usage = {}
@@ -834,8 +851,8 @@ async def _implement(run: Run) -> None:
     def read_diff(fork: str):
         """A review of the diff as it is now (not awaited: the caller decides when)."""
         diff = workspace.git("diff", fork, "HEAD")
-        return review.review(run.model_id, item.get("title") or "", "\n\n".join(filter(None, [
-            item.get("body") or "", run.instructions(), _partial_note(factory_tools.follow_up)])), diff)
+        return _counting_failures(run, review.review(run.model_id, item.get("title") or "", "\n\n".join(filter(None, [
+            item.get("body") or "", run.instructions(), _partial_note(factory_tools.follow_up)])), diff))
 
     fix_rounds = review_rounds = 0
     results: list[checks.CheckResult] = []
@@ -958,6 +975,17 @@ async def _implement(run: Run) -> None:
         + ("Begin by saying that this covers part of the issue, and which part. " if follow_up else "")
         + "Reply with the description only."), notice=False)
     await _publish(run, description or summary, results, baseline, verdict, fix_rounds, follow_up, reused=bool(reused))
+
+
+async def _counting_failures(run: Run, reading):
+    """Await a review, adding what it used to the run's totals when it fails or is cancelled (a lost lock,
+    or a round that ended while it read beside the checks): those tokens were paid for too. A review that
+    finishes returns its usage, for the caller to spend once."""
+    try:
+        return await reading
+    except BaseException as error:
+        run.fold(getattr(error, "usage", None) or {})
+        raise
 
 
 def _partial_note(follow_up: dict | None) -> str:
@@ -1243,7 +1271,6 @@ async def run(payload: dict) -> None:
             await _plan(task)
         else:
             await _implement(task)
-        metrics.emit("TokensUsed", total_tokens(task.tokens), project=task.pid)
     except LostLock:
         print(f"[factory] {task.pid}/{task.item_id}: lost the lock; stopping without publishing")
     except GaveUp as exc:
@@ -1261,6 +1288,8 @@ async def run(payload: dict) -> None:
             fork = workspace.git("merge-base", f"origin/{workspace.base_branch}", "HEAD")
             task.keep("diff.patch", workspace.git("diff", fork) if fork else "")
         task.upload_artifacts()
+        # Every run's tokens, finished, failed or stopped: a failed turn was paid for like any other.
+        metrics.emit("TokensUsed", total_tokens(task.tokens), project=task.pid)
         try:
             store.add_usage(task.pid, task.tokens["input_tokens"], task.tokens["output_tokens"],
                             cache_read_tokens=task.tokens["cache_read_tokens"], cache_write_tokens=task.tokens["cache_write_tokens"],

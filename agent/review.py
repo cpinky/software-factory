@@ -104,9 +104,20 @@ async def review(model_id: str, title: str, body: str, diff: str) -> tuple[dict,
     reviewer = Agent(model=bedrock_model(model_id), system_prompt=REVIEW_PROMPT,
                      tools=[read_file, list_dir, get_code_context], callback_handler=None)
     clipped = diff[:MAX_DIFF_CHARS] + ("\n... [diff truncated; read the files for the rest]" if len(diff) > MAX_DIFF_CHARS else "")
-    result = await invoke(reviewer,
-        f"<issue>\n{title}\n\n{body}\n</issue>\n\n<diff>\n{clipped}\n</diff>\n\nReview this change.")
-    usage = getattr(getattr(result, "metrics", None), "accumulated_usage", None) or {}
+    try:
+        result = await invoke(reviewer,
+            f"<issue>\n{title}\n\n{body}\n</issue>\n\n<diff>\n{clipped}\n</diff>\n\nReview this change.")
+    except BaseException as error:
+        # A review that fails or is cancelled was still paid for: what it used so far goes with the error, as `usage`.
+        try:
+            error.usage = _counted(getattr(getattr(reviewer, "event_loop_metrics", None), "accumulated_usage", None) or {})
+        except Exception:  # noqa: BLE001 - never hide the error itself
+            pass
+        raise
+    return parse_verdict(str(result)), _counted(getattr(getattr(result, "metrics", None), "accumulated_usage", None) or {})
+
+
+def _counted(usage: dict) -> dict:
     counted = new_usage()
     count_usage(counted, usage)         # cached tokens are counted as they are for the coding agent
-    return parse_verdict(str(result)), counted
+    return counted

@@ -280,7 +280,12 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   and token counts also show an estimated cost when the AWS Price List can't
   be read. That estimate uses the prices you typed, not your AWS bill, and
   prices every input token at the input price: cached tokens are billed for
-  less, so it reads high.
+  less, so it reads high. Tokens from runs made before usage was recorded by
+  model have their own line in the spend breakdown, "Earlier runs (model not
+  recorded)", priced at the model the project was on when its model setting
+  was first changed that month, or, when that isn't known, at the factory's
+  default model, which the line says is an assumption. Changing a project's
+  model setting never re-prices past runs.
 - **Live cost of a running item**: while an agent works an item, its sandbox
   saves its progress file (`runs/<project>/<item>/attempt-<n>/live.json`)
   every 10 seconds with the run's full usage (input, output, cache read,

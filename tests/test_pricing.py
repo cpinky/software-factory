@@ -146,9 +146,10 @@ def test_a_projects_spend_counts_its_1_hour_cache_writes_apart():
              "cache_write_tokens": 4_000_000, "cache_write_1h_tokens": 3_000_000}       # 1M 1-hour writes from before records by model
     summary = pricing.summarize(records, prices, month, opus, "2026-10-02")
     assert [d["cost"] for d in summary["days"]] == pytest.approx([0.0, 5.5 + 8.8, 8.0])
-    by_model = {m["model_id"]: m for m in summary["models"]}
-    assert by_model[opus]["cache_write_1h_tokens"] == 2_000_000
-    assert by_model[opus]["cost"] == pytest.approx(5.5 + 2 * 8.8)
+    by_model = {m["model_id"]: m for m in summary["models"] if not m.get("earlier")}
+    earlier = next(m for m in summary["models"] if m.get("earlier"))                 # on a line of its own
+    assert by_model[opus]["cache_write_1h_tokens"] == 1_000_000 and earlier["cache_write_1h_tokens"] == 1_000_000
+    assert by_model[opus]["cost"] == pytest.approx(5.5 + 8.8) and earlier["cost"] == pytest.approx(8.8)
     assert summary["total"] == pytest.approx(5.5 + 2 * 8.8 + 8.0)
 
 
@@ -170,14 +171,18 @@ def test_a_projects_spend_by_day_and_model(prices):
     assert summary["days"] == [{"day": "2026-09-30", "cost": pytest.approx(3.0)},
                                {"day": "2026-10-01", "cost": pytest.approx(sonnet_day + opus_day)},
                                {"day": "2026-10-02", "cost": 0.0}]
-    by_model = {m["model_id"]: m for m in summary["models"]}
-    assert by_model[sonnet]["cost"] == pytest.approx(sonnet_day + 3.0) and by_model[sonnet]["name"] == "Claude Sonnet 4.5"
-    assert by_model[sonnet]["input_tokens"] == 3_000_000
+    by_model = {m["model_id"]: m for m in summary["models"] if not m.get("earlier")}
+    assert by_model[sonnet]["cost"] == pytest.approx(sonnet_day) and by_model[sonnet]["name"] == "Claude Sonnet 4.5"
+    assert by_model[sonnet]["input_tokens"] == 2_000_000
+    earlier = [m for m in summary["models"] if m.get("earlier")]                         # on a line of its own
+    assert earlier == [{**earlier[0], "model_id": sonnet, "label": pricing.EARLIER, "assumed": False, "priced": True,
+                        "cost": pytest.approx(3.0), "input_tokens": 1_000_000}]
     assert by_model[opus]["cost"] == pytest.approx(opus_day)
     assert by_model[unknown] == {**by_model[unknown], "priced": False, "cost": 0.0}
     assert summary["unpriced"] == [unknown]
     assert summary["total"] == pytest.approx(sonnet_day + 3.0 + opus_day)
-    assert [m["model_id"] for m in summary["models"]] == [sonnet, opus, unknown]       # most spent first
+    assert [(m["model_id"], bool(m.get("earlier"))) for m in summary["models"]] == [
+        (sonnet, False), (sonnet, True), (opus, False), (unknown, False)]                # most spent first
     assert summary["partial"] is True                                                    # it leaves the unknown model out
 
 
@@ -414,3 +419,49 @@ def test_when_bedrock_cant_be_read_the_words_still_price_the_models(table, price
     table.add_usage("demo", 1_000_000, 0, model_id="us.openai.gpt-6.2-sol", day=today)
     cost = FactoryApi._project_view(store.get_project("demo"), [])["cost"]
     assert cost["total"] == pytest.approx(2.2) and cost["error"] == ""
+
+
+OPUS, SOL = "us.anthropic.claude-opus-5-5", "us.openai.gpt-6.2-sol"
+
+
+def _demo_with_earlier_runs(table, price_list, monkeypatch, model_id=None):
+    """A project on `model_id` with 1M input tokens on Opus 5.5, recorded by model, and 2M from before tokens were."""
+    price_list.update(pricing.build_prices(NAMED_PRODUCTS))
+    table.set_default_model(OPUS)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    store.put_project({"id": "demo", "repo_url": "https://github.com/o/r", "tracker": {"type": "github"},
+                       **({"model_id": model_id} if model_id else {})}, new=True)
+    table.add_usage("demo", 2_000_000, 0)                                  # no model recorded
+    table.add_usage("demo", 1_000_000, 0, model_id=OPUS, day=today)
+
+
+def _set_model(model_id):
+    api = FactoryApi.__new__(FactoryApi)
+    api._factory = lambda: {}
+    project = store.get_project("demo")
+    return api.factory_save_project({"id": "demo", "repo_url": project["repo_url"], "tracker_type": "github", "model_id": model_id})
+
+
+def test_changing_a_projects_model_never_changes_what_its_past_runs_cost(table, price_list, monkeypatch):
+    _demo_with_earlier_runs(table, price_list, monkeypatch)
+    before = FactoryApi._project_view(store.get_project("demo"), [])["cost"]
+    assert before["total"] == pytest.approx(3 * 5.5)
+    monkeypatch.setattr("factory.trackers.for_project", lambda project: type("T", (), {"list_issues": lambda self, label: []})())
+    _set_model(SOL)
+    assert store.get_project("demo")["model_id"] == SOL
+    after = FactoryApi._project_view(store.get_project("demo"), [])["cost"]
+    assert after["total"] == pytest.approx(before["total"])
+    earlier = [m for m in after["models"] if m.get("earlier")]
+    assert earlier == [{**earlier[0], "model_id": OPUS, "name": "Claude Opus 5.5", "label": "Earlier runs (model not recorded)",
+                        "assumed": False, "input_tokens": 2_000_000, "cost": pytest.approx(11.0)}]
+    _set_model(OPUS)                                                       # and back: the first model noted stays
+    _set_model(SOL)
+    assert FactoryApi._project_view(store.get_project("demo"), [])["cost"]["total"] == pytest.approx(before["total"])
+
+
+def test_earlier_runs_with_no_model_in_effect_known_are_priced_at_the_factorys_default_and_say_so(table, price_list, monkeypatch):
+    _demo_with_earlier_runs(table, price_list, monkeypatch, model_id=SOL)  # the setting changed before it was noted
+    cost = FactoryApi._project_view(store.get_project("demo"), [])["cost"]
+    earlier = [m for m in cost["models"] if m.get("earlier")]
+    assert earlier == [{**earlier[0], "model_id": OPUS, "assumed": True, "cost": pytest.approx(11.0)}]
+    assert cost["total"] == pytest.approx(3 * 5.5)

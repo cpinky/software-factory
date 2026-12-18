@@ -282,12 +282,16 @@ def last_days(today: str, days: int = DAYS) -> list[str]:
     return [(day - datetime.timedelta(days=n)).isoformat() for n in range(days - 1, -1, -1)]
 
 
+EARLIER = "Earlier runs (model not recorded)"
+
+
 def summarize(records: list[dict], prices: dict, month_usage: dict, model_id: str, today: str,
-              names: dict | None = None, manual: dict | None = None) -> dict:
+              names: dict | None = None, manual: dict | None = None, assumed: bool = False) -> dict:
     """A project's spend: `records` are its tokens per day and model (store.get_model_usage) from the first
     of the month or `DAYS` days back, whichever is earlier; `month_usage` its total for the month (store.get_usage).
     Tokens in the month's total that no daily record has (runs from before they were kept by model) are
-    taken as the project's `model_id`'s. Returns the month's `total` in dollars, the spend of each of the
+    listed on a line of their own (`earlier: True`, labelled EARLIER), priced at `model_id`: the model in
+    effect when they ran, or, with `assumed`, the one taken to have run them as it can't be known. Returns the month's `total` in dollars, the spend of each of the
     last `DAYS` days, and each model used this month with its tokens and cost. A model the Price List has
     no price for is listed as `priced: False` and counts for nothing in the totals. `names` and `manual` are
     match's: Bedrock's model names and the Price List names set by hand."""
@@ -311,13 +315,17 @@ def summarize(records: list[dict], prices: dict, month_usage: dict, model_id: st
             _add(by_model.setdefault(record["model_id"], {}), record)
             _add(counted, record)
     older = {key: max(0, (month_usage.get(key) or 0) - counted.get(key, 0)) for key in USAGE_KEYS}
-    if model_id and (older["input_tokens"] or older["output_tokens"]):
-        _add(by_model.setdefault(model_id, {}), older)
     models = []
-    for mid, usage in by_model.items():
+
+    def line(mid: str, usage: dict, **extra) -> dict:
         price, name = priced(mid), match(mid, prices, names, manual)
-        models.append({"model_id": mid, "name": name or "", "priced": price is not None,
-                       "cost": round(cost(usage, price), 6) if price else 0.0, **usage})
+        return {"model_id": mid, "name": name or "", "priced": price is not None,
+                "cost": round(cost(usage, price), 6) if price else 0.0, **usage, **extra}
+
+    for mid, usage in by_model.items():
+        models.append(line(mid, usage))
+    if model_id and (older["input_tokens"] or older["output_tokens"]):
+        models.append(line(model_id, older, earlier=True, assumed=assumed, label=EARLIER))
     models.sort(key=lambda m: (-m["cost"], m["model_id"]))
     # Nothing priced: no dollar figure at all, not $0 (the view falls back to the project's own prices).
     # Some models priced: the total is theirs alone, and `partial` says it leaves the others out.

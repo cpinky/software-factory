@@ -2,6 +2,7 @@
 applied to its tokens per model and per token type."""
 
 import json
+import random
 import time
 
 import pytest
@@ -115,6 +116,50 @@ def test_1_hour_cache_writes_are_read_from_the_price_list_as_their_own_token_typ
     assert prices["Claude Opus 5.5 (global)"] == pytest.approx({"input": 5.0, "cache_write": 5.0, "cache_write_1h": 8.0})
     # a 1-hour price of anything but a cache write is still not an on-demand token price
     assert pricing._token_type("Input tokens USE1-Model-input-tokens-1h") is None
+
+
+# OpenAI GPT-6.2 Sol in us-east-1 as the Price List gives it: base and long-context entries, regional and global,
+# with cache writes priced for 30 minutes.
+SOL_PRODUCTS = [
+    product("OpenAI GPT-6.2 Sol", f"USE1-MP:USE1_{kind}_tokens{marker}_standard-Units", text, usd, unit="1M tokens")
+    for kind, text, regional, global_, long_regional, long_global in [
+        ("input", "Input tokens", 2.2, 2.0, 4.4, 4.0),
+        ("output", "Output tokens", 11.0, 10.0, 16.5, 15.0),
+        ("cache_read", "Cache read input tokens", 0.11, 0.10, 0.22, 0.20),
+        ("cache_write", "Cache write input tokens", 2.75, 2.5, 5.5, 5.0),
+    ]
+    for marker, usd in [("_30m" if kind == "cache_write" else "", regional), ("_global" + ("_30m" if kind == "cache_write" else ""), global_),
+                        ("_long_ctx", long_regional), ("_global_long_ctx", long_global)]
+]
+
+
+@pytest.mark.parametrize("order", ["as listed", "reversed", "long context first", "shuffled"])
+def test_long_context_prices_are_never_taken_for_the_base_price_whatever_order_they_come_in(order):
+    products = {"as listed": SOL_PRODUCTS, "reversed": SOL_PRODUCTS[::-1],
+                "long context first": sorted(SOL_PRODUCTS, key=lambda p: "long_ctx" not in p),
+                "shuffled": random.Random(12).sample(SOL_PRODUCTS, len(SOL_PRODUCTS))}[order]
+    assert sorted(products) == sorted(SOL_PRODUCTS)
+    prices = pricing.build_prices(products)
+    assert prices["OpenAI GPT-6.2 Sol"] == pytest.approx({"input": 2.2, "output": 11.0, "cache_read": 0.11, "cache_write": 2.75})
+    assert prices["OpenAI GPT-6.2 Sol (global)"] == pytest.approx({"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write": 2.5})
+    # Claude prices read alongside are what they were.
+    both = pricing.build_prices(OPUS_PRODUCTS + list(products))
+    assert both["Claude Opus 5.5"] == pytest.approx({"input": 5.5, "output": 27.5, "cache_write": 5.5, "cache_write_1h": 8.8})
+
+
+@pytest.mark.parametrize("usage_type", ["USE1_input_tokens_long_ctx_standard", "USE1-input-tokens-long-context",
+                                        "USE1 input tokens long context", "USE1-input-tokens-longcontext", "USE1-input-tokens-lctx"])
+def test_every_spelling_of_long_context_is_skipped(usage_type):
+    assert pricing._token_type(f"Input tokens {usage_type}") is None
+
+
+def test_entries_that_still_compete_keep_the_base_one_whatever_order_they_come_in():
+    plain = product("Example Model", "USE1-Example-input-tokens", "Input tokens", 1.0, unit="1M tokens")
+    variant = product("Example Model", "USE1-Example-input-tokens-tier-2", "Input tokens", 0.8, unit="1M tokens")
+    assert pricing.build_prices([plain, variant]) == pricing.build_prices([variant, plain]) == {"Example Model": {"input": 1.0}}
+    assert pricing.competing([variant, plain]) == {("Example Model", "input"): [(0.8, "USE1-Example-input-tokens-tier-2"),
+                                                                                (1.0, "USE1-Example-input-tokens")]}
+    assert pricing.competing(SOL_PRODUCTS) == {}      # once long context is skipped, each Sol price has one entry
 
 
 def test_1_hour_cache_writes_are_charged_at_the_1_hour_price_and_5_minute_ones_at_the_5_minute_price():

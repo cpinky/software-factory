@@ -31,8 +31,9 @@ RETRY_SECONDS = 600                  # after the Price List couldn't be read, ho
 # Each Price List call waits at most this long; the reads run in the background (PriceCache), never in a view.
 CLIENT_LIMITS = Config(connect_timeout=3, read_timeout=10, retries={"total_max_attempts": 2})
 DAYS = 3                             # days of daily spend a breakdown shows
-# Prices that aren't the plain on-demand price per token of a text model.
-_SKIP = re.compile(r"batch|provisioned|reserved|commitment|flex|priority|latency|long[- ]?context|lctx|custom|"
+# Prices that aren't the plain on-demand price per token of a text model. Long-context requests are
+# priced apart, under usage types like "USE1_input_tokens_long_ctx_standard" or "...-long-context-...".
+_SKIP = re.compile(r"batch|provisioned|reserved|commitment|flex|priority|latency|long[-_ ]?(context|ctx)|lctx|custom|"
                    r"train|storage|image|video|audio|speech|embedding|guardrail|knowledge|search")
 # A cache write kept for an hour, which costs more than the default 5-minute one.
 _ONE_HOUR = re.compile(r"1h|1[- ]?hour|one[- ]hour")
@@ -91,10 +92,10 @@ def parse_product(product: dict | str) -> tuple[str, str, float, str] | None:
     return None
 
 
-def build_prices(products: list) -> dict[str, dict]:
-    """Price List products as {model name: {token type: dollars per million tokens}}. The regional price is
-    kept over a cross-region (global) one, which is under "<name> (global)"."""
-    prices: dict[str, dict] = {}
+def _entries(products: list) -> dict[tuple[str, str], list[tuple[float, str]]]:
+    """{(model name, token type): [(dollars per million tokens, usage type), ...]} for the Price List products
+    that are on-demand token prices; a cross-region (global) price is under "<name> (global)"."""
+    entries: dict[tuple[str, str], list[tuple[float, str]]] = {}
     for product in products:
         found = parse_product(product)
         if not found:
@@ -102,8 +103,31 @@ def build_prices(products: list) -> dict[str, dict]:
         name, kind, usd, usage_type = found
         if "global" in usage_type.lower():
             name = f"{name} (global)"
-        prices.setdefault(name, {}).setdefault(kind, usd)
+        entries.setdefault((name, kind), []).append((usd, usage_type))
+    return entries
+
+
+def _base(entries: list[tuple[float, str]]) -> tuple[float, str]:
+    """The base price of entries competing for one model and token type, whatever order they came in: the
+    usage type with the fewest words (the fewest markers added to the plain one), then the lowest price."""
+    return min(entries, key=lambda e: (len(re.findall(r"[a-z]+|\d+", e[1].lower())), e[0], e[1]))
+
+
+def build_prices(products: list) -> dict[str, dict]:
+    """Price List products as {model name: {token type: dollars per million tokens}}. The regional price is
+    kept apart from a cross-region (global) one, which is under "<name> (global)". Variants that aren't the
+    base on-demand price (batch, flex, priority, long context, ...) are skipped (_SKIP); where entries still
+    compete for a model and token type, the base one is kept (_base), so the order they come in doesn't matter."""
+    prices: dict[str, dict] = {}
+    for (name, kind), found in _entries(products).items():
+        prices.setdefault(name, {})[kind] = _base(found)[0]
     return {name: kinds for name, kinds in prices.items() if "input" in kinds or "output" in kinds}
+
+
+def competing(products: list) -> dict[tuple[str, str], list[tuple[float, str]]]:
+    """The (model name, token type) pairs that more than one Price List entry maps to, with those entries:
+    for checking which models' prices build_prices had to choose between."""
+    return {key: sorted(found) for key, found in _entries(products).items() if len(found) > 1}
 
 
 def fetch_prices(region: str, client=None) -> dict[str, dict]:

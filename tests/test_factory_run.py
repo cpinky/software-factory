@@ -2783,6 +2783,130 @@ def test_a_response_cut_off_for_length_is_carried_on_from_and_paid_for_on_a_gpt_
     assert len(bedrock.requests) == factory_run.MAX_CUTOFFS + 1 and run.tokens["input_tokens"] == 3000
 
 
+# ---- screenshots on a model that takes no image inside a tool result ----
+
+# What Bedrock answered `us.openai.gpt-6.2-sol` sent an image inside a toolResult (measured in us-east-1).
+NO_IMAGE_IN_TOOL_RESULT = "This model doesn't support the image field for user messages. Remove image and try again."
+# An id that names no provider: an application inference profile, behind which any model may be.
+UNNAMED = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3"
+SHOT = b"\xff\xd8\xff\xe0 a jpeg"
+
+
+def _image_inside_a_tool_result(request) -> bool:
+    return any("image" in c for message in request["messages"] for block in message["content"]
+               for c in block.get("toolResult", {}).get("content", []))
+
+
+@pytest.mark.parametrize("model_id, refuses", [(GPT, True), (UNNAMED, True), (CLAUDE, False)])
+def test_a_screenshot_step_completes_and_is_kept_for_the_review_screen_in_either_message_shape(bedrock, monkeypatch, model_id, refuses):
+    """The worker takes a screenshot and then answers. A model that refuses an image inside a tool result (Bedrock's
+    answer stubbed with its own wording) is sent it beside the tool result instead: a GPT model from its first call,
+    a model whose id says nothing after one refusal. Claude is sent the shape it always was. Either way the run keeps
+    the screenshot it shows on the review screen."""
+    from botocore.exceptions import ClientError
+
+    from agent import coding_agent, preview
+    from agent.tools.preview import screenshot_preview
+
+    info = {"url": "http://localhost:5173/", "title": "Demo", "status": 200, "width": 1280, "height": 800,
+            "console_errors": [], "failed_requests": []}
+
+    def screenshot(*_args, **_kwargs):
+        preview.last_shot = info
+        return SHOT, info
+
+    monkeypatch.setattr(preview, "screenshot", screenshot)
+    monkeypatch.setattr(factory_run.store, "add_event", lambda *a, **k: None)
+    answers = iter([_says(("screenshot_preview", {"path": "/"})), _says("The page renders.")])
+
+    def answer(request):
+        if refuses and _image_inside_a_tool_result(request):
+            raise ClientError({"Error": {"Code": "ValidationException", "Message": NO_IMAGE_IN_TOOL_RESULT}}, "ConverseStream")
+        return next(answers)
+
+    bedrock.answer = answer
+    run = factory_run.Run({"project": {"id": "demo", "model_id": model_id}, "item": {"item_id": "1"}, "lock": {"owner": "o", "fence": 1}})
+    agent = coding_agent.build_agent(run.model_id, tools=[screenshot_preview], system_prompt="Be brief.", quiet=True)
+    assert asyncio.run(run.ask(agent, "Check the page.")) == "The page renders."
+
+    after = [r for r in bedrock.requests if any("toolResult" in b for b in r["messages"][-1]["content"])]
+    assert len(after) == (2 if model_id == UNNAMED else 1)         # one refusal, then the same request reshaped
+    sent = after[-1]["messages"][-1]["content"]
+    if refuses:
+        assert not _image_inside_a_tool_result(after[-1])
+        result, image = sent[0]["toolResult"], sent[1]
+        assert result["content"][0] == {"text": coding_agent.IMAGE_BESIDE_NOTE} and "HTTP 200" in result["content"][1]["text"]
+        assert image == {"image": {"format": "jpeg", "source": {"bytes": SHOT}}}
+        assert agent.model.images_beside
+    else:
+        assert [b for b in sent if "cachePoint" not in b] == [{"toolResult": {"toolUseId": sent[0]["toolResult"]["toolUseId"], "status": "success",
+                                                                               "content": [{"image": {"format": "jpeg", "source": {"bytes": SHOT}}},
+                                                                                           sent[0]["toolResult"]["content"][1]]}}]
+        assert not agent.model.images_beside
+    # The agent's own history keeps the screenshot where the tool put it, whatever was sent.
+    assert agent.messages[2]["content"][0]["toolResult"]["content"][0]["image"]["source"]["bytes"] == SHOT
+    # And the run keeps it for the review screen, once.
+    assert [(shot["name"], shot["url"], image) for shot, image in run.screenshots] == [("screenshot-01.jpg", info["url"], SHOT)]
+    assert [e["type"] for e in run.transcript].count("preview") == 1
+
+
+def test_images_inside_tool_results_are_moved_beside_them_and_nothing_else_changes():
+    from agent import coding_agent
+
+    image = {"image": {"format": "jpeg", "source": {"bytes": SHOT}}}
+    request = {"modelId": GPT, "messages": [
+        {"role": "user", "content": [{"text": "Check the page."}]},
+        {"role": "user", "content": [
+            {"toolResult": {"toolUseId": "a", "status": "success", "content": [image, {"text": "page a"}]}},
+            {"toolResult": {"toolUseId": "b", "content": [{"text": "no picture"}]}},
+            {"cachePoint": {"type": "default"}}]}]}
+    before = json.loads(json.dumps(request, default=str))
+    moved = coding_agent.images_beside_tool_results(request)
+    assert json.loads(json.dumps(request, default=str)) == before              # the request it was given is unchanged
+    assert moved["messages"][0] is request["messages"][0]
+    assert moved["messages"][1]["content"] == [
+        {"toolResult": {"toolUseId": "a", "status": "success", "content": [{"text": coding_agent.IMAGE_BESIDE_NOTE}, {"text": "page a"}]}},
+        {"toolResult": {"toolUseId": "b", "content": [{"text": "no picture"}]}},
+        image,                                                                 # after the tool results, ahead of the cache point
+        {"cachePoint": {"type": "default"}}]
+    plain = {"modelId": GPT, "messages": [request["messages"][0]]}
+    assert coding_agent.images_beside_tool_results(plain) is plain
+
+
+def test_only_the_refusal_of_an_image_inside_a_tool_result_reshapes_the_request_and_never_for_claude():
+    from botocore.exceptions import ClientError
+
+    from agent import coding_agent
+
+    refused = ClientError({"Error": {"Code": "ValidationException", "Message": NO_IMAGE_IN_TOOL_RESULT}}, "ConverseStream")
+    request = {"modelId": CLAUDE, "messages": [{"role": "user", "content": [
+        {"toolResult": {"toolUseId": "a", "content": [{"image": {"format": "jpeg", "source": {"bytes": SHOT}}}]}}]}]}
+    sent = []
+
+    def refuse(**kwargs):
+        sent.append(kwargs)
+        raise refused
+
+    assert [coding_agent.sends_images_beside(m) for m in (GPT, CLAUDE, UNNAMED)] == [True, False, False]
+    claude = coding_agent.bedrock_model(CLAUDE)
+    with pytest.raises(ClientError):
+        claude._converse(refuse, request)
+    assert len(sent) == 1 and not claude.images_beside                         # Claude: sent as it was, once
+    other = coding_agent.bedrock_model(UNNAMED)
+    with pytest.raises(ClientError):
+        other._converse(refuse, {**request, "modelId": UNNAMED})
+    assert len(sent) == 3 and not _image_inside_a_tool_result(sent[-1]) and not other.images_beside   # tried once reshaped
+    too_long = ClientError({"Error": {"Code": "ValidationException", "Message": "The input is too long."}}, "ConverseStream")
+
+    def fail(**kwargs):
+        sent.append(kwargs)
+        raise too_long
+
+    with pytest.raises(ClientError):
+        other._converse(fail, {**request, "modelId": UNNAMED})
+    assert len(sent) == 4                                                      # any other error is not retried
+
+
 # ---- saving the dependency cache -------------------------------------------
 
 # Stands in for npm, without a network: `npm ci` "installs" one package, anything else (`npm test`) passes.

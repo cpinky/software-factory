@@ -1306,6 +1306,13 @@ class FactoryApi:
             raise RuntimeError("This deployment was made before the model could be changed here. "
                                "Run setup and choose Update the deployment once; after that it can.")
         SetupApi._require_model(self._factory_config()[0], model_id)
+        previous = store.default_model()
+        if previous != model_id:
+            # Projects without a model of their own ran on the default until now: note it for their tokens with no
+            # record of their model, so the new default doesn't re-price them.
+            for project in store.list_projects():
+                if not project.get("model_id"):
+                    store.keep_earlier_model(project["id"], previous)
         store.set_default_model(model_id)
         if hasattr(self, "_save_config"):
             self._save_config(model_id=model_id)

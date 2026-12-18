@@ -119,6 +119,56 @@ def fetch_prices(region: str, client=None) -> dict[str, dict]:
     return build_prices(products)
 
 
+# ---- reading model names from Bedrock ---------------------------------------
+
+def _model_id(arn_or_id: str) -> str:
+    """The id at the end of a model or inference profile ARN ("…:foundation-model/anthropic.claude-…"), or the id itself."""
+    return (arn_or_id or "").rsplit("/", 1)[-1]
+
+
+def build_names(foundation: list[dict], profiles: list[dict]) -> dict[str, str]:
+    """{model id or inference profile id: the model's name}, from Bedrock's foundation model summaries
+    (`modelId`, `modelName`) and inference profile summaries (`inferenceProfileId` and the `models` it
+    calls): a profile takes the name of the foundation model it points to."""
+    names = {m["modelId"]: m["modelName"] for m in foundation if m.get("modelId") and m.get("modelName")}
+    for p in profiles:
+        profile_id = p.get("inferenceProfileId")
+        if not profile_id:
+            continue
+        for target in p.get("models") or []:
+            name = names.get(_model_id(target.get("modelArn") or ""))
+            if name:
+                names[profile_id] = name
+                break
+    return names
+
+
+def fetch_names(region: str, client=None) -> dict[str, str]:
+    """Bedrock's model names in `region`, read with ListFoundationModels and ListInferenceProfiles (see build_names)."""
+    client = client or boto3.client("bedrock", region_name=region, config=CLIENT_LIMITS)
+    foundation = client.list_foundation_models().get("modelSummaries") or []
+    profiles, token = [], None
+    while True:
+        page = client.list_inference_profiles(maxResults=1000, **({"nextToken": token} if token else {}))
+        profiles += page.get("inferenceProfileSummaries") or []
+        token = page.get("nextToken")
+        if not token:
+            break
+    return build_names(foundation, profiles)
+
+
+def bedrock_name(model_id: str, names: dict) -> str | None:
+    """The name Bedrock gives the model `model_id` (an id, a profile id or an ARN of either), or None.
+    A cross-region profile Bedrock didn't list is looked up by the model id after its prefix."""
+    mid = _model_id(model_id)
+    if names.get(mid):
+        return names[mid]
+    scope, _, base = mid.partition(".")
+    if base and scope in _REGIONAL_PREFIXES:
+        return names.get(base) or None
+    return None
+
+
 # ---- matching a model id to a Price List name --------------------------------
 
 def _words(text: str) -> list[str]:
@@ -149,25 +199,51 @@ def model_words(model_id: str) -> list[str]:
     return _words(name)
 
 
-def match(model_id: str, prices: dict) -> str | None:
-    """The Price List name in `prices` that is the model `model_id` names, or None. Every word of the name
-    must be in the id, and the version numbers must be the same; of those, the one with the most words
-    in common. A "global." model id takes the cross-region price where the Price List has one."""
+def _provider(model_id: str) -> str:
+    """The provider part of a Bedrock model id ("openai" in "us.openai.gpt-6.2-sol"), or ""."""
+    segments = _model_id(model_id).split(".")
+    if len(segments) > 2 and segments[0] in _REGIONAL_PREFIXES:
+        segments = segments[1:]
+    return segments[0].lower() if len(segments) > 1 else ""
+
+
+def _word_match(model_id: str, prices: dict) -> str | None:
+    """The regional Price List name in `prices` that has the words of `model_id`: every word of the name
+    must be in the id, except words that only name the provider ("OpenAI", or the id's own provider), and
+    the version numbers must be the same; of those, the one with the most words in common."""
     wanted = model_words(model_id)
     if not wanted:
         return None
+    provider = set(_words(_provider(model_id)))
     numbers = {w for w in wanted if not w.isalpha()}
     best, score = None, (0, 0)
     for name in prices:
         if name.endswith(" (global)"):
             continue
-        words = [w for w in _words(name) if w not in _NOT_NAME]
+        words = [w for w in _words(name) if w not in _NOT_NAME and w not in provider]
         if {w for w in words if not w.isalpha()} != numbers or not set(words) <= set(wanted):
             continue
         common = len(set(words) & set(wanted))
         if common and (common, -len(words)) > score:
             best, score = name, (common, -len(words))
-    if best and model_id.rsplit("/", 1)[-1].startswith("global.") and f"{best} (global)" in prices:
+    return best
+
+
+def match(model_id: str, prices: dict, names: dict | None = None, manual: dict | None = None) -> str | None:
+    """The Price List name in `prices` that is the model `model_id` names, or None. First the name `manual`
+    gives the id ({model id: Price List name}, set by hand), then the name Bedrock gives the model (`names`,
+    see fetch_names) where the Price List has exactly that name, and else the words of the two (_word_match).
+    A "global." model id takes the cross-region price where the Price List has one."""
+    mid = _model_id(model_id)
+    by_hand = (manual or {}).get(model_id) or (manual or {}).get(mid)
+    if by_hand and by_hand in prices:
+        if by_hand.endswith(" (global)"):
+            return by_hand
+        best = by_hand
+    else:
+        exact = bedrock_name(model_id, names or {})
+        best = exact if exact and exact in prices and not exact.endswith(" (global)") else _word_match(model_id, prices)
+    if best and mid.startswith("global.") and f"{best} (global)" in prices:
         return f"{best} (global)"
     return best
 
@@ -198,20 +274,22 @@ def last_days(today: str, days: int = DAYS) -> list[str]:
     return [(day - datetime.timedelta(days=n)).isoformat() for n in range(days - 1, -1, -1)]
 
 
-def summarize(records: list[dict], prices: dict, month_usage: dict, model_id: str, today: str) -> dict:
+def summarize(records: list[dict], prices: dict, month_usage: dict, model_id: str, today: str,
+              names: dict | None = None, manual: dict | None = None) -> dict:
     """A project's spend: `records` are its tokens per day and model (store.get_model_usage) from the first
     of the month or `DAYS` days back, whichever is earlier; `month_usage` its total for the month (store.get_usage).
     Tokens in the month's total that no daily record has (runs from before they were kept by model) are
     taken as the project's `model_id`'s. Returns the month's `total` in dollars, the spend of each of the
     last `DAYS` days, and each model used this month with its tokens and cost. A model the Price List has
-    no price for is listed as `priced: False` and counts for nothing in the totals."""
+    no price for is listed as `priced: False` and counts for nothing in the totals. `names` and `manual` are
+    match's: Bedrock's model names and the Price List names set by hand."""
     month = month_usage.get("month") or today[:7]
     by_model: dict[str, dict] = {}
     days = {day: 0.0 for day in last_days(today)}
     unpriced: set[str] = set()
 
     def priced(mid: str) -> dict | None:
-        name = match(mid, prices)
+        name = match(mid, prices, names, manual)
         if not name:
             unpriced.add(mid)
         return prices.get(name) if name else None
@@ -229,7 +307,7 @@ def summarize(records: list[dict], prices: dict, month_usage: dict, model_id: st
         _add(by_model.setdefault(model_id, {}), older)
     models = []
     for mid, usage in by_model.items():
-        price, name = priced(mid), match(mid, prices)
+        price, name = priced(mid), match(mid, prices, names, manual)
         models.append({"model_id": mid, "name": name or "", "priced": price is not None,
                        "cost": round(cost(usage, price), 6) if price else 0.0, **usage})
     models.sort(key=lambda m: (-m["cost"], m["model_id"]))
@@ -248,11 +326,13 @@ class PriceCache:
     The read runs on a thread of its own, without the lock held, so a view never waits on the Price List:
     until the first read is done there are no prices, and while a later one runs, the ones read before
     are used. When it can't be read, the error is kept for RETRY_SECONDS before it is tried again.
-    `background=False` reads in the calling thread instead (still without the lock; for tests)."""
+    `background=False` reads in the calling thread instead (still without the lock; for tests).
+    `source` is what is read, as the errors name it; NAMES keeps Bedrock's model names the same way."""
 
-    def __init__(self, fetch=None, background: bool = True):
+    def __init__(self, fetch=None, background: bool = True, source: str = "the AWS Price List"):
         self.fetch = fetch or (lambda region: fetch_prices(region))
         self.background = background
+        self.source = source
         self.lock = threading.Lock()
         self.found: dict[str, tuple[float, dict]] = {}
         self.failed: dict[str, tuple[float, str]] = {}
@@ -262,7 +342,7 @@ class PriceCache:
         try:
             prices, error = self.fetch(region), ""
         except Exception as exc:  # noqa: BLE001 - the Price List is a nicety; the view still shows tokens
-            prices, error = None, f"The AWS Price List couldn't be read: {exc}"[:300]
+            prices, error = None, f"{self.source[:1].upper()}{self.source[1:]} couldn't be read: {exc}"[:300]
         with self.lock:
             self.reading.discard(region)
             if error:
@@ -293,8 +373,18 @@ class PriceCache:
             if prices is not None:
                 return prices
             if region in self.reading:
-                raise RuntimeError("Prices are still being read from the AWS Price List.")
-            raise RuntimeError(self.failed.get(region, (0, "The AWS Price List couldn't be read."))[1])
+                raise RuntimeError(f"Prices are still being read from {self.source}.")
+            raise RuntimeError(self.failed.get(region, (0, f"{self.source[:1].upper()}{self.source[1:]} couldn't be read."))[1])
+
+
+def names_or_none(region: str) -> dict:
+    """Bedrock's model names for `region` (NAMES), or {} while they are being read or when Bedrock can't be
+    read: pricing then falls back to matching words, and the dollar figure is still shown."""
+    try:
+        return NAMES.get(region)
+    except Exception:  # noqa: BLE001 - the names only make matching exact; words still match without them
+        return {}
 
 
 PRICES = PriceCache()
+NAMES = PriceCache(fetch=lambda region: fetch_names(region), source="Bedrock's model list")

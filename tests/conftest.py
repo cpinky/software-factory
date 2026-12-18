@@ -36,6 +36,8 @@ def price_list(monkeypatch):
     """The AWS Price List, never asked for real: no prices unless a test sets some in the dict this returns."""
     prices: dict = {}
     monkeypatch.setattr(pricing, "PRICES", pricing.PriceCache(fetch=lambda region: prices, background=False))
+    # Bedrock's model names, never asked for real either: none, so models are priced by their words.
+    monkeypatch.setattr(pricing, "NAMES", pricing.PriceCache(fetch=lambda region: {}, background=False))
     return prices
 
 

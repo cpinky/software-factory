@@ -1963,9 +1963,14 @@ Things in it that aren't obvious:
   id…**. The defaults are not part of this and stay Claude Sonnet 5 (`DEFAULT_MODEL`,
   `model_for_region`, `store.default_model`).
 - **The check on a model for the agents** (`model_problem` in `setup_api.py`) is two Converse calls
-  of one output token each. The first is a plain "hi": if it fails, Bedrock won't run the model for this account (no access, a
-  wrong id, a retired model), and the message says to enable access in the Bedrock console or
-  choose another model. The second is the same request plus a `toolConfig` with one small tool
+  of at most 16 output tokens each (`PROBE_MAX_TOKENS`): some models refuse a smaller `maxTokens`
+  as an invalid request (the GPT-6.2 models turn down 1 and 8 and take 16). The first is a plain
+  "hi". If it fails with a `ValidationException`, Bedrock rejected the request itself, which says
+  nothing about access, and the message is "Bedrock rejected the test request: …" with Bedrock's
+  words and nothing about the console (a mistyped id usually lands here too, so the wizard's row
+  says to check the id). If it fails any other way, Bedrock won't run the model for this account
+  (no access, a model not enabled, a retired model), and the message says
+  to enable access in the Bedrock console or choose another model. The second is the same request plus a `toolConfig` with one small tool
   and no tool choice. The model doesn't have to call it; Bedrock only has to take the request. A
   `ValidationException` here means the model takes no tool definitions, since the tool is the
   only difference from the request that just passed, and an agent works through tools, so the

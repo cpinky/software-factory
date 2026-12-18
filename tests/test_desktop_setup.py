@@ -728,6 +728,7 @@ def aws_error(code, message):
 
 DENIED = ("AccessDeniedException", "You don't have access to the model with the specified model ID.")
 NO_TOOLS = ("ValidationException", "This model doesn't support tool use.")
+INVALID = ("ValidationException", "The model returned the following errors: The provided request is not valid")
 
 
 @pytest.fixture
@@ -746,12 +747,12 @@ def test_a_model_is_asked_twice_and_the_second_request_carries_a_tool(bedrock):
     fake = bedrock()
     SetupApi._require_model("us-east-2", "openai.gpt-oss-120b-1:0")
     plain, with_tool = fake.requests                               # exactly two calls
-    assert "toolConfig" not in plain and plain["inferenceConfig"] == {"maxTokens": 1}
+    assert "toolConfig" not in plain and plain["inferenceConfig"] == {"maxTokens": setup_api.PROBE_MAX_TOKENS}
     assert plain["modelId"] == with_tool["modelId"] == "openai.gpt-oss-120b-1:0"
     tools = with_tool["toolConfig"]["tools"]
     assert len(tools) == 1 and tools[0]["toolSpec"]["name"] and tools[0]["toolSpec"]["inputSchema"]["json"]["type"] == "object"
     assert "toolChoice" not in with_tool["toolConfig"]             # the model need not call it
-    assert with_tool["inferenceConfig"] == {"maxTokens": 1} and with_tool["messages"] == plain["messages"]
+    assert with_tool["inferenceConfig"] == {"maxTokens": setup_api.PROBE_MAX_TOKENS} and with_tool["messages"] == plain["messages"]
 
 
 def test_a_model_bedrock_wont_run_is_refused_with_how_to_enable_it(bedrock):
@@ -762,6 +763,47 @@ def test_a_model_bedrock_wont_run_is_refused_with_how_to_enable_it(bedrock):
                                   "You don't have access to the model with the specified model ID. "
                                   "Enable access to it in the Bedrock console, or choose another model.")
     assert len(fake.requests) == 1                                 # the call with a tool is not made
+
+
+class FussyBedrock(Bedrock):
+    """A model like GPT-6.2: the account has access, and a request asking for fewer than 9 output tokens is
+    refused as not valid."""
+
+    def converse(self, **request):
+        self.requests.append(request)
+        if request["inferenceConfig"]["maxTokens"] < 9:
+            raise aws_error(*INVALID)
+        return {"output": {"message": {"role": "assistant", "content": [{"text": "Hi"}]}}, "stopReason": "max_tokens"}
+
+
+@pytest.mark.parametrize("model_id", ["us.openai.gpt-6.2-sol", "us.openai.gpt-6.2-astra"])
+def test_a_model_with_a_minimum_output_limit_passes_the_check(monkeypatch, model_id):
+    fake = FussyBedrock()
+    monkeypatch.setattr(setup_api.boto3, "client", lambda service, **kw: fake)
+    assert setup_api.model_problem("us-east-1", model_id) is None
+    SetupApi._require_model("us-east-1", model_id)
+    assert setup_api.PROBE_MAX_TOKENS >= 16 and len(fake.requests) == 4
+
+
+def test_a_plain_request_bedrock_rejects_as_invalid_is_not_called_an_access_problem(bedrock):
+    fake = bedrock(plain=INVALID)
+    assert setup_api.model_problem("us-east-1", "us.openai.gpt-6.2-sol") == ("invalid", f"{INVALID[0]}: {INVALID[1]}")
+    with pytest.raises(RuntimeError) as refused:
+        SetupApi._require_model("us-east-1", "us.openai.gpt-6.2-sol")
+    message = str(refused.value)
+    assert message == (f"Bedrock rejected the test request to us.openai.gpt-6.2-sol in us-east-1: {INVALID[0]}: {INVALID[1]} "
+                       "Choose another model.")
+    assert "console" not in message and "Enable access" not in message and "wouldn't run" not in message
+    assert len(fake.requests) == 2                                 # one call per check; the call with a tool is not made
+
+
+@pytest.mark.parametrize("error", [DENIED, ("ResourceNotFoundException", "Model not found."),
+                                   ("AccessDeniedException", "Model access is not enabled for this account.")])
+def test_an_access_failure_of_the_plain_call_says_to_enable_access(bedrock, error):
+    bedrock(plain=error)
+    assert setup_api.model_problem("us-east-1", "us.openai.gpt-6.2-sol") == ("access", f"{error[0]}: {error[1]}")
+    with pytest.raises(RuntimeError, match="Enable access to it in the Bedrock console"):
+        SetupApi._require_model("us-east-1", "us.openai.gpt-6.2-sol")
 
 
 def test_a_model_that_takes_no_tool_definitions_is_refused_without_advice_about_access(bedrock):
@@ -812,6 +854,12 @@ def test_the_wizards_bedrock_row_says_which_of_the_two_checks_failed(api, bedroc
     assert denied["fix"] == ("In the AWS console, open Bedrock in us-west-2 and enable access to the model "
                              "(us.anthropic.claude-opus-5-5), or choose a different model below. Agents can't run without it, "
                              "but you can deploy first.")
+
+    bedrock(plain=INVALID)
+    invalid = row("us.openai.gpt-6.2-sol")
+    assert invalid["ok"] is False and invalid["blocking"] is False
+    assert invalid["detail"] == f"Bedrock rejected the test request: {INVALID[0]}: {INVALID[1]}"
+    assert "console" not in invalid["fix"] + invalid["detail"] and "enable access" not in invalid["fix"]
 
     bedrock(tools=NO_TOOLS)
     refused = row("acme.text-only-v1:0")

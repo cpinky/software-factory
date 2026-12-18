@@ -240,7 +240,8 @@ class FactoryApi:
         try:
             records = store.get_model_usage(project["id"], since)
             model_id = project.get("model_id") or store.default_model()
-            return pricing.summarize(records, pricing.PRICES.get(config.REGION), usage, model_id, today)
+            return pricing.summarize(records, pricing.PRICES.get(config.REGION), usage, model_id, today,
+                                     names=pricing.names_or_none(config.REGION), manual=config.price_names())
         except Exception as exc:  # noqa: BLE001 - the token counts are still worth showing
             return {"total": None, "days": [], "models": [], "unpriced": [], "partial": False, "currency": "USD", "error": str(exc)[:300]}
 

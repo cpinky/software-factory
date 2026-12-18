@@ -267,3 +267,143 @@ def test_a_project_view_says_why_there_is_no_dollar_total(table, monkeypatch):
     table.add_usage("demo", 1000, 100, model_id="m")
     cost = FactoryApi._project_view(store.get_project("demo"), [])["cost"]
     assert cost["total"] is None and "AccessDenied" in cost["error"]
+
+
+# OpenAI and Claude models in us-east-1 as the Price List names them, regional and global.
+NAMED_PRODUCTS = [
+    product("OpenAI GPT-6.2 Sol", "USE1-OpenAI-GPT-6.2-Sol-input-tokens", "Input tokens", 2.2, unit="1M tokens"),
+    product("OpenAI GPT-6.2 Sol", "USE1-OpenAI-GPT-6.2-Sol-output-tokens", "Output tokens", 11.0, unit="1M tokens"),
+    product("OpenAI GPT-6.2 Sol", "USE1-Global-OpenAI-GPT-6.2-Sol-input-tokens", "Input tokens", 2.0, unit="1M tokens"),
+    product("OpenAI GPT-6.2 Astra", "USE1-OpenAI-GPT-6.2-Astra-input-tokens", "Input tokens", 4.4, unit="1M tokens"),
+    product("OpenAI GPT-6.2 Astra", "USE1-Global-OpenAI-GPT-6.2-Astra-input-tokens", "Input tokens", 4.0, unit="1M tokens"),
+    product("Claude Opus 5.5", "USE1-Claude-Opus-5.5-input-tokens", "Input tokens", 5.5, unit="1M tokens"),
+    product("Claude Opus 5.5", "USE1-Global-Claude-Opus-5.5-input-tokens", "Input tokens", 5.0, unit="1M tokens"),
+    product("Claude Opus 5", "USE1-Claude-Opus-5-input-tokens", "Input tokens", 16.5, unit="1M tokens"),
+    product("Jamba Large", "USE1-Jamba-Large-input-tokens", "Input tokens", 2.0, unit="1M tokens"),
+]
+
+# Bedrock's ListFoundationModels and ListInferenceProfiles, as much of them as pricing reads.
+FOUNDATION = [
+    {"modelId": "anthropic.claude-opus-5-5", "modelName": "Claude Opus 5.5"},
+    {"modelId": "anthropic.claude-opus-5", "modelName": "Claude Opus 5"},
+    {"modelId": "openai.gpt-6.2-sol", "modelName": "OpenAI GPT-6.2 Sol"},
+    {"modelId": "openai.gpt-6.2-astra", "modelName": "GPT-6.2 Astra"},           # not the Price List's name: words decide
+    {"modelId": "ai21.jamba-l-v1:0", "modelName": "Jamba L"},                     # neither: no price
+]
+ARN = "arn:aws:bedrock:us-east-1::foundation-model/"
+PROFILES = [
+    {"inferenceProfileId": "us.anthropic.claude-opus-5-5", "models": [{"modelArn": ARN + "anthropic.claude-opus-5-5"}]},
+    {"inferenceProfileId": "global.anthropic.claude-opus-5-5", "models": [{"modelArn": ARN + "anthropic.claude-opus-5-5"}]},
+    {"inferenceProfileId": "us.openai.gpt-6.2-sol", "models": [{"modelArn": ARN + "openai.gpt-6.2-sol"}]},
+    {"inferenceProfileId": "us.example.alias", "models": [{"modelArn": "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-opus-5"}]},
+]
+
+
+@pytest.fixture
+def named_prices():
+    return pricing.build_prices(NAMED_PRODUCTS)
+
+
+class Bedrock:
+    """A Bedrock client with the two reads pricing makes, the profiles over two pages."""
+
+    def __init__(self):
+        self.asked = []
+
+    def list_foundation_models(self, **kwargs):
+        self.asked.append(("foundation", kwargs))
+        return {"modelSummaries": FOUNDATION}
+
+    def list_inference_profiles(self, **kwargs):
+        self.asked.append(("profiles", kwargs))
+        if kwargs.get("nextToken") == "2":
+            return {"inferenceProfileSummaries": PROFILES[2:]}
+        return {"inferenceProfileSummaries": PROFILES[:2], "nextToken": "2"}
+
+
+def test_bedrock_names_each_model_and_each_profile_by_the_model_it_calls():
+    client = Bedrock()
+    names = pricing.fetch_names("us-east-1", client=client)
+    assert names["anthropic.claude-opus-5-5"] == names["us.anthropic.claude-opus-5-5"] == names["global.anthropic.claude-opus-5-5"] == "Claude Opus 5.5"
+    assert names["us.openai.gpt-6.2-sol"] == "OpenAI GPT-6.2 Sol"
+    assert names["us.example.alias"] == "Claude Opus 5"                  # a profile's name is that of its model, whatever its id
+    assert [kwargs.get("nextToken") for what, kwargs in client.asked if what == "profiles"] == [None, "2"]
+
+
+@pytest.mark.parametrize("model_id, name", [
+    ("us.openai.gpt-6.2-sol", "OpenAI GPT-6.2 Sol"),
+    ("openai.gpt-6.2-sol", "OpenAI GPT-6.2 Sol"),
+    ("global.openai.gpt-6.2-sol", "OpenAI GPT-6.2 Sol (global)"),              # a global profile Bedrock didn't list: by its model
+    ("us.openai.gpt-6.2-astra", "OpenAI GPT-6.2 Astra"),                       # Bedrock's name isn't the Price List's: by its words
+    ("global.openai.gpt-6.2-astra", "OpenAI GPT-6.2 Astra (global)"),
+    ("us.anthropic.claude-opus-5-5", "Claude Opus 5.5"),
+    ("global.anthropic.claude-opus-5-5", "Claude Opus 5.5 (global)"),
+    ("anthropic.claude-opus-5", "Claude Opus 5"),
+    ("us.example.alias", "Claude Opus 5"),                                     # only Bedrock knows what this one is
+    ("ai21.jamba-l-v1:0", None),
+])
+def test_a_model_is_priced_by_the_name_bedrock_gives_it_first(named_prices, model_id, name):
+    names = pricing.fetch_names("us-east-1", client=Bedrock())
+    assert pricing.match(model_id, named_prices, names) == name
+
+
+@pytest.mark.parametrize("model_id, name", [
+    ("us.openai.gpt-6.2-sol", "OpenAI GPT-6.2 Sol"),                 # the provider word in the Price List name doesn't block it
+    ("openai.gpt-6.2-sol", "OpenAI GPT-6.2 Sol"),
+    ("global.openai.gpt-6.2-astra", "OpenAI GPT-6.2 Astra (global)"),
+    ("us.anthropic.claude-opus-5-5", "Claude Opus 5.5"),
+    ("us.anthropic.claude-opus-5", "Claude Opus 5"),                  # version numbers stay exact: 5 is never 5.5
+    ("us.anthropic.claude-opus-5-1", None),
+    ("us.openai.gpt-6.2", None),                                      # no plain GPT-6.2 in the list
+    ("us.example.alias", None),
+])
+def test_without_bedrocks_names_a_model_is_priced_by_its_words(named_prices, model_id, name):
+    assert pricing.match(model_id, named_prices) == name
+    assert pricing.match(model_id, named_prices, {}) == name
+
+
+def test_a_name_set_by_hand_comes_before_bedrocks_and_the_words(named_prices):
+    names = pricing.fetch_names("us-east-1", client=Bedrock())
+    manual = {"ai21.jamba-l-v1:0": "Jamba Large", "us.anthropic.claude-opus-5-5": "Claude Opus 5",
+              "global.openai.gpt-6.2-sol": "OpenAI GPT-6.2 Astra", "us.openai.gpt-6.2-astra": "Not In The Price List"}
+    assert pricing.match("ai21.jamba-l-v1:0", named_prices, names, manual) == "Jamba Large"
+    assert pricing.match("us.anthropic.claude-opus-5-5", named_prices, names, manual) == "Claude Opus 5"
+    assert pricing.match("global.openai.gpt-6.2-sol", named_prices, names, manual) == "OpenAI GPT-6.2 Astra (global)"   # the prefix still decides
+    assert pricing.match("us.openai.gpt-6.2-astra", named_prices, names, manual) == "OpenAI GPT-6.2 Astra"          # a name with no price: ignored
+
+
+def test_the_manual_setting_is_read_from_the_environment(monkeypatch):
+    from factory import config
+    monkeypatch.setenv("FACTORY_PRICE_NAMES", json.dumps({"ai21.jamba-l-v1:0": "Jamba Large", "x": 3}))
+    assert config.price_names() == {"ai21.jamba-l-v1:0": "Jamba Large"}
+    monkeypatch.setenv("FACTORY_PRICE_NAMES", "not json")
+    assert config.price_names() == {}
+    monkeypatch.delenv("FACTORY_PRICE_NAMES")
+    assert config.price_names() == {}
+
+
+def test_openai_models_are_in_a_projects_dollar_total(table, price_list, monkeypatch):
+    price_list.update(pricing.build_prices(NAMED_PRODUCTS))
+    monkeypatch.setattr(pricing, "NAMES", pricing.PriceCache(fetch=lambda region: pricing.build_names(FOUNDATION, PROFILES), background=False))
+    monkeypatch.setenv("FACTORY_PRICE_NAMES", json.dumps({"ai21.jamba-l-v1:0": "Jamba Large"}))
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    store.put_project({"id": "demo", "repo_url": "https://github.com/o/r", "tracker": {"type": "github"}}, new=True)
+    for model_id in ("us.openai.gpt-6.2-sol", "global.openai.gpt-6.2-astra", "ai21.jamba-l-v1:0", "us.example.mystery-1"):
+        table.add_usage("demo", 1_000_000, 0, model_id=model_id, day=today)
+    cost = FactoryApi._project_view(store.get_project("demo"), [])["cost"]
+    by_model = {m["model_id"]: m for m in cost["models"]}
+    assert by_model["us.openai.gpt-6.2-sol"]["cost"] == pytest.approx(2.2)
+    assert by_model["global.openai.gpt-6.2-astra"]["cost"] == pytest.approx(4.0)
+    assert by_model["ai21.jamba-l-v1:0"]["cost"] == pytest.approx(2.0)
+    assert cost["unpriced"] == ["us.example.mystery-1"] and cost["partial"] is True
+    assert cost["total"] == pytest.approx(8.2)
+
+
+def test_when_bedrock_cant_be_read_the_words_still_price_the_models(table, price_list, monkeypatch):
+    price_list.update(pricing.build_prices(NAMED_PRODUCTS))
+    monkeypatch.setattr(pricing, "NAMES", pricing.PriceCache(fetch=lambda region: (_ for _ in ()).throw(RuntimeError("AccessDenied")), background=False))
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    store.put_project({"id": "demo", "repo_url": "https://github.com/o/r", "tracker": {"type": "github"}}, new=True)
+    table.add_usage("demo", 1_000_000, 0, model_id="us.openai.gpt-6.2-sol", day=today)
+    cost = FactoryApi._project_view(store.get_project("demo"), [])["cost"]
+    assert cost["total"] == pytest.approx(2.2) and cost["error"] == ""

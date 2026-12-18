@@ -49,6 +49,20 @@ DEFAULTS = {
 EVENT_TTL_DAYS = 90
 
 
+def price_names() -> dict[str, str]:
+    """Price List names set by hand for model ids, used before any other way of pricing a model
+    (factory/pricing.match): FACTORY_PRICE_NAMES, a JSON object such as
+    {"us.example.model-1": "Example Model 1"}. {} when unset or not a JSON object of strings."""
+    import json
+    try:
+        found = json.loads(os.environ.get("FACTORY_PRICE_NAMES") or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(found, dict):
+        return {}
+    return {str(k): v for k, v in found.items() if isinstance(v, str) and v}
+
+
 def project_setting(project: dict, key: str):
     value = project.get(key)
     return DEFAULTS[key] if value is None else value

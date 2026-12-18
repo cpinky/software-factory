@@ -302,10 +302,11 @@ review with a "review the diff" chip. Open it and:
 The default model is saved in the factory's settings record in DynamoDB
 (`model_id`), and every run reads it as it starts, so changing it under
 **Default model** in the app's Settings applies from the next run without a
-redeploy. The app checks the model first, with two one-token calls, and
+redeploy. The app checks the model first, with two short calls, and
 saves nothing if either fails. The first is a plain call: a model Bedrock
 won't run for the account is refused, with the advice to enable access to it
-in the Bedrock console. The second sends the same request with one tool
+in the Bedrock console, and a request Bedrock rejects as invalid is refused
+with Bedrock's own message and no advice about access. The second sends the same request with one tool
 definition: a model Bedrock runs but that turns this down as invalid is
 refused because it doesn't accept tool definitions, which agents work
 through, and the only fix is another model. The setup wizard makes the same

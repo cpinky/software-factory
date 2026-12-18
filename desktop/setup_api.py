@@ -274,6 +274,10 @@ def _aws_message(exc: Exception) -> str:
     return str(exc) or type(exc).__name__
 
 
+# Output tokens for each model check call. Some models refuse a request whose maxTokens is below a minimum
+# (GPT-6.2 turns down 8 and takes 16), so the check asks for 16: still cheap, and taken by all of them.
+PROBE_MAX_TOKENS = 16
+
 # A tool for the model check to send. No model has to call it; Bedrock only has to take the request.
 PROBE_TOOL = {"toolSpec": {"name": "echo", "description": "Repeat a line of text.",
                            "inputSchema": {"json": {"type": "object", "properties": {"text": {"type": "string"}},
@@ -281,25 +285,27 @@ PROBE_TOOL = {"toolSpec": {"name": "echo", "description": "Repeat a line of text
 
 
 def model_problem(region: str, model_id: str) -> tuple[str, str] | None:
-    """Ask Bedrock whether agents can use `model_id`, with two one-token Converse calls: a plain
-    one, then the same one with a tool definition. None when Bedrock takes both; otherwise
-    (what, Bedrock's error), where what is "access" (Bedrock won't run the model for this account)
-    or "tools" (it runs, and the request with a tool is refused as invalid, so the model takes no
-    tool definitions and an agent, which works through tools, could do nothing with it). The two
-    requests differ only in the tool. Anything else that fails the second call (throttling, a
-    timeout, access) is "access": it doesn't show that the model lacks tool support."""
+    """Ask Bedrock whether agents can use `model_id`, with two short Converse calls (`PROBE_MAX_TOKENS`
+    output tokens each): a plain one, then the same one with a tool definition. None when Bedrock
+    takes both; otherwise (what, Bedrock's error), where what is "access" (Bedrock won't run the
+    model for this account), "invalid" (the plain request was refused as invalid, a
+    ValidationException, which says nothing about access) or "tools" (it runs, and the request with
+    a tool is refused as invalid, so the model takes no tool definitions and an agent, which works
+    through tools, could do nothing with it). The two requests differ only in the tool. Anything
+    else that fails the second call (throttling, a timeout, access) is "access": it doesn't show
+    that the model lacks tool support."""
     request = {"modelId": model_id, "messages": [{"role": "user", "content": [{"text": "hi"}]}],
-               "inferenceConfig": {"maxTokens": 1}}
+               "inferenceConfig": {"maxTokens": PROBE_MAX_TOKENS}}
+    invalid = lambda exc: isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") == "ValidationException"  # noqa: E731
     try:
         client = boto3.client("bedrock-runtime", region_name=region)
         client.converse(**request)
     except (ClientError, BotoCoreError) as exc:
-        return "access", _aws_message(exc)[:200]
+        return "invalid" if invalid(exc) else "access", _aws_message(exc)[:200]
     try:
         client.converse(**request, toolConfig={"tools": [PROBE_TOOL]})
     except (ClientError, BotoCoreError) as exc:
-        refused = isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") == "ValidationException"
-        return "tools" if refused else "access", _aws_message(exc)[:200]
+        return "tools" if invalid(exc) else "access", _aws_message(exc)[:200]
     return None
 
 
@@ -440,15 +446,19 @@ class SetupApi:
 
     @staticmethod
     def _require_model(region: str, model_id: str) -> None:
-        """Raise unless agents can use `model_id` in this account. Makes two one-token calls to it
+        """Raise unless agents can use `model_id` in this account. Makes two short calls to it
         (`model_problem`): a plain one, which shows Bedrock runs the model here, then one with a tool
-        definition, which a model that can't work as an agent refuses."""
+        definition, which a model that can't work as an agent refuses. Only an access failure is
+        met with advice about the Bedrock console."""
         if not re.fullmatch(r"[A-Za-z0-9.:/_-]{3,200}", model_id or ""):
             raise ValueError("That isn't a Bedrock model id.")
         problem = model_problem(region, model_id)
         if problem and problem[0] == "tools":
             raise RuntimeError(f"{model_id} can't be used by agents: it doesn't accept tool definitions "
                                f"({problem[1]}). Choose another model.")
+        if problem and problem[0] == "invalid":
+            raise RuntimeError(f"Bedrock rejected the test request to {model_id} in {region}: {problem[1]} "
+                               "Choose another model.")
         if problem:
             raise RuntimeError(f"Bedrock wouldn't run {model_id} in {region}: {problem[1]} "
                                "Enable access to it in the Bedrock console, or choose another model.")
@@ -523,6 +533,11 @@ class SetupApi:
                            "detail": f"{model_id} doesn't accept tool definitions ({problem[1]})",
                            "fix": "Agents work through tools, so they can't use this model. "
                                   "Choose a different model below."})
+        elif problem[0] == "invalid":
+            checks.append({"key": "bedrock", "label": "Bedrock model access", "ok": False, "blocking": False,
+                           "detail": f"Bedrock rejected the test request: {problem[1]}",
+                           "fix": f"Check the model id ({model_id}), or choose a different model below. "
+                                  "You can deploy first."})
         else:
             checks.append({"key": "bedrock", "label": "Bedrock model access", "ok": False, "blocking": False,
                            "detail": problem[1],

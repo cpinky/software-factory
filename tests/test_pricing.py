@@ -189,6 +189,13 @@ def test_no_model_with_a_price_means_no_dollar_total_not_zero(prices):
     assert summary["unpriced"] == ["arn:aws:bedrock:us-west-2:1:application-inference-profile/abc"]
 
 
+def test_one_runs_cost_is_none_for_a_model_with_no_price_not_zero(prices):
+    usage = {"input_tokens": 1_000_000, "output_tokens": 100_000}
+    assert pricing.run_cost(usage, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", prices) == pytest.approx(3.0 + 1.5)
+    assert pricing.run_cost(usage, "us.example.mystery-1-v1:0", prices) is None
+    assert pricing.run_cost(usage, "", prices) is None
+
+
 def test_the_price_list_is_read_in_the_background_and_never_holds_up_a_view():
     import threading
     release, done = threading.Event(), threading.Event()

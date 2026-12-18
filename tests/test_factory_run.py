@@ -1796,6 +1796,10 @@ def test_a_run_counts_cached_tokens_toward_its_budget_and_records_them_apart(pro
     watcher.join(5)
     assert (live["tokens"], live["budget"]) == (14987 + 1200, 100_000)
     assert (live["cache_read_tokens"], live["cache_write_tokens"]) == (14887 + 900, 37 + 60)
+    # ...and every count new_usage() keeps, so the app can price each at its own price, with the model priced.
+    assert live["usage"] == {"input_tokens": 14978 + 1000, "output_tokens": 9 + 200, "cache_read_tokens": 14887 + 900,
+                             "cache_write_tokens": 37 + 60, "cache_write_1h_tokens": 0}
+    assert live["model_id"] == run.model_id
 
 
 def test_the_reviewers_tokens_are_counted_by_the_same_rule(monkeypatch):
@@ -1836,6 +1840,10 @@ def test_a_run_that_reads_nearly_everything_from_the_cache_still_winds_down_and_
     assert item["tokens"] == {"input_tokens": 5 * 1014 + 4 * 50, "output_tokens": 5 * 186 + 4 * 5, "cache_read_tokens": 5000, "cache_write_tokens": 50, "cache_write_1h_tokens": 0}
     # The month's record has the same counts.
     assert store.get_usage("demo") == {"month": store.get_usage("demo")["month"], "runs": 1, **item["tokens"]}
+    # The day's record for the model is written once too, at the end of the run, whatever the live view saved meanwhile;
+    # and the item names the model, so the app can price the latest run.
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    assert store.get_model_usage("demo", day) == [{"day": day, "model_id": item["tokens_model"], "runs": 1, **item["tokens"]}]
 
     # Without a wind-down, the same calls end the attempt once they pass the budget.
     sandbox.tracker.add(2, "add() is slow", "Make it faster.")

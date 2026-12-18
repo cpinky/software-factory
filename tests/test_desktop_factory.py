@@ -1205,6 +1205,77 @@ def test_an_items_live_view_carries_step_times_and_spend(api, monkeypatch):
     assert all("live" not in i for i in api.factory_board("demo")["items"])       # the board's cards stay as they were
 
 
+OPUS = "us.anthropic.claude-opus-5-5-v1:0"
+# Claude Opus 5.5 regional, as the Price List gives it (mocked): dollars per million tokens by token type.
+OPUS_PRICE = {"input": 4.4, "output": 22.0, "cache_read": 0.44, "cache_write": 5.5, "cache_write_1h": 8.8}
+
+
+def _live_file(monkeypatch, live: dict) -> None:
+    import boto3
+
+    from factory import config
+
+    monkeypatch.setattr(config, "BUCKET_NAME", "runs-bucket")
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="runs-bucket", **({} if config.REGION == "us-east-1" else {"CreateBucketConfiguration": {"LocationConstraint": config.REGION}}))
+    store.upsert_item("demo", "5", {"title": "Add a health check", "kind": "task"})
+    claimed = store.claim_item("demo", "5", "agent-1")
+    s3.put_object(Bucket="runs-bucket", Key=f"runs/demo/5/attempt-{claimed['fence']}/live.json", Body=json.dumps(live).encode())
+
+
+def test_a_working_items_live_view_prices_each_kind_of_token_at_its_price_list_price(api, monkeypatch, price_list):
+    import time as clock
+
+    price_list["Claude Opus 5.5"] = OPUS_PRICE
+    # 6M input of which 2M read from the cache and 3M written to it (1M of those for an hour): 1M fresh input
+    usage = {"input_tokens": 6_000_000, "output_tokens": 100_000, "cache_read_tokens": 2_000_000,
+             "cache_write_tokens": 3_000_000, "cache_write_1h_tokens": 1_000_000}
+    _live_file(monkeypatch, {"at": clock.time(), "tokens": 6_100_000, "cache_read_tokens": 2_000_000, "cache_write_tokens": 3_000_000,
+                             "usage": usage, "model_id": OPUS, "steps": []})
+    live = api.factory_live("demo", "5")
+    assert live["tokens"] == 6_100_000 and live["price_list"] is True
+    assert live["cost"] == pytest.approx(1 * 4.4 + 0.1 * 22.0 + 2 * 0.44 + 2 * 5.5 + 1 * 8.8)
+
+
+def test_a_live_view_saved_before_the_usage_was_kept_shows_its_tokens_without_dollars(api, monkeypatch, price_list):
+    import time as clock
+
+    price_list["Claude Opus 5.5"] = OPUS_PRICE
+    _live_file(monkeypatch, {"at": clock.time(), "tokens": 1_200_000, "cache_read_tokens": 900, "cache_write_tokens": 60, "steps": []})
+    live = api.factory_live("demo", "5")
+    assert live["tokens"] == 1_200_000 and live["cost"] is None
+
+
+def test_a_model_the_price_list_has_no_price_for_gives_no_dollars_not_zero(api, monkeypatch, price_list):
+    import time as clock
+
+    price_list["Claude Opus 5.5"] = OPUS_PRICE
+    _live_file(monkeypatch, {"at": clock.time(), "tokens": 2000, "model_id": "us.example.mystery-1-v1:0", "steps": [],
+                             "usage": {"input_tokens": 1000, "output_tokens": 1000}})
+    live = api.factory_live("demo", "5")
+    assert live["tokens"] == 2000 and live["cost"] is None and live["price_list"] is True
+
+
+def test_an_items_latest_run_is_priced_from_the_price_list_or_left_to_the_projects_prices(api, monkeypatch, price_list):
+    from factory import pricing
+
+    store.upsert_item("demo", "6", {"title": "Speed up", "kind": "task"})
+    tokens = {"input_tokens": 2_000_000, "output_tokens": 100_000, "cache_read_tokens": 1_000_000, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
+    lock = store.claim_item("demo", "6", "agent-1")
+    store.update_locked("demo", "6", "agent-1", int(lock["fence"]), tokens=tokens, tokens_model=OPUS)
+    price_list["Claude Opus 5.5"] = OPUS_PRICE
+    item = api.factory_item("demo", "6")
+    assert item["tokens_cost"] == pytest.approx(4.4 + 2.2 + 0.44) and item["price_list"] is True
+    # a model without a price: no dollars, and not the project's prices either
+    store.update_locked("demo", "6", "agent-1", int(lock["fence"]), tokens_model="us.example.mystery-1-v1:0")
+    item = api.factory_item("demo", "6")
+    assert item["tokens_cost"] is None and item["price_list"] is True
+    # the Price List can't be read: the app falls back to the project's own prices
+    monkeypatch.setattr(pricing, "PRICES", pricing.PriceCache(fetch=lambda region: (_ for _ in ()).throw(RuntimeError("AccessDenied")), background=False))
+    item = api.factory_item("demo", "6")
+    assert item["tokens_cost"] is None and item["price_list"] is False
+
+
 def test_a_queued_item_and_a_working_one_can_both_be_stopped(api, tracker, monkeypatch):
     import boto3
 

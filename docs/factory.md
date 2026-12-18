@@ -276,7 +276,9 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   `monthly_token_budget` at all) and work never waits because of the tokens
   used; they are still counted and shown. Prompt caching is on, and tokens
   the model read from its cache count toward the month and the budget like
-  any others. Enter your model's input and output prices there
+  any others. So do the tokens of attempts that fail, are retried or are
+  stopped from the app: a model call that ended in an error was paid for
+  too. Enter your model's input and output prices there
   and token counts also show an estimated cost when the AWS Price List can't
   be read. That estimate uses the prices you typed, not your AWS bill, and
   prices every input token at the input price: cached tokens are billed for
@@ -662,7 +664,8 @@ The dependency cache is not saved by runs for another branch; see
 ### A task too big for its budget
 
 Each attempt has a token budget (`max_tokens`). Every token the model reads
-or writes counts toward it, including the ones served from the prompt cache.
+or writes counts toward it, including the ones served from the prompt cache
+and the ones of a model turn or review that ended in an error or was stopped.
 A task that needs more than that doesn't have to end as a failure:
 
 - **The agent is told before the budget runs out**, while there is enough

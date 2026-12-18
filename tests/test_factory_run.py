@@ -2776,11 +2776,11 @@ def test_a_response_cut_off_for_length_is_carried_on_from_and_paid_for_on_a_gpt_
     with pytest.raises(factory_run.GaveUp, match="more than its budget of 2,000 tokens"):
         asyncio.run(run.ask(agent, "do the task"))
     assert len(bedrock.requests) == 2 and run.tokens["input_tokens"] == 2000 and run.tokens["output_tokens"] == 400
-    # And one cut off every time fails the turn after the fourth, as before.
+    # And one cut off every time fails the turn after the fourth, as before; that fourth was paid for too (issue 14).
     run, agent = asked([cut_off() for _ in range(5)])
     with pytest.raises(MaxTokensReachedException):
         asyncio.run(run.ask(agent, "do the task"))
-    assert len(bedrock.requests) == factory_run.MAX_CUTOFFS + 1 and run.tokens["input_tokens"] == 3000
+    assert len(bedrock.requests) == factory_run.MAX_CUTOFFS + 1 and run.tokens["input_tokens"] == 4000
 
 
 # ---- saving the dependency cache -------------------------------------------
@@ -3561,3 +3561,131 @@ def test_a_cache_that_could_not_be_used_says_installed_and_the_reason_cut_short(
     assert reason.startswith("what was downloaded is not the archive the project records: its SHA-256 is abab") and reason.endswith("…)")
     assert len(reason) == factory_run.SETUP_REASON_CHARS + 1                   # and the closing bracket
     assert factory_run.setup_message(3.2, [_install()], {**error, "reason": "", "saving": False}).endswith("(the cache could not be used: no reason was recorded)")
+
+
+# ---- the tokens of a turn that fails or is stopped (issue 14) ----
+
+class _FailsMidTurn:
+    """Plays the model: two calls report what they used, then the stream raises (as Bedrock's ValidationException
+    did on a screenshot), or `between` runs between the two calls (a person stopping the agent)."""
+
+    usage = {"inputTokens": 1000, "outputTokens": 200, "cacheReadInputTokens": 300, "cacheWriteInputTokens": 100,
+             "cacheDetails": [{"ttl": "1h", "inputTokens": 40}]}
+
+    def __init__(self, error=None, between=None):
+        self.error, self.between, self.prompts = error, between, []
+
+    async def stream_async(self, prompt):
+        self.prompts.append(prompt)
+        yield {"event": {"metadata": {"usage": dict(self.usage)}}}
+        if self.between:
+            await self.between()
+        yield {"event": {"metadata": {"usage": dict(self.usage)}}}
+        yield {"event": {"contentBlockDelta": {"delta": {"text": "still going"}}}}
+        if self.error:
+            raise self.error
+
+
+TWO_CALLS = {"input_tokens": 2800, "output_tokens": 400, "cache_read_tokens": 600, "cache_write_tokens": 200,
+             "cache_write_1h_tokens": 80}
+
+
+def _recorded(monkeypatch):
+    """Every `store.add_usage` and `TokensUsed` metric a run makes, still recorded as usual."""
+    added, emitted, add_usage = [], [], store.add_usage
+
+    def spy(*args, **kwargs):
+        added.append((args, kwargs))
+        return add_usage(*args, **kwargs)
+
+    monkeypatch.setattr(factory_run.store, "add_usage", spy)
+    monkeypatch.setattr(factory_run.metrics, "emit", lambda name, value=1, **k: emitted.append((name, value)))
+    return added, emitted
+
+
+def _added(added) -> dict:
+    (args, kwargs), = added
+    return {"input_tokens": args[1], "output_tokens": args[2], **{k: v for k, v in kwargs.items() if k != "model_id"},
+            "model_id": kwargs["model_id"]}
+
+
+def test_a_turn_that_raises_mid_turn_counts_its_tokens_in_the_runs_totals_and_usage(sandbox, monkeypatch):
+    added, emitted = _recorded(monkeypatch)
+    monkeypatch.setattr(factory_run, "build_agent", lambda *a, **k: _FailsMidTurn(error=RuntimeError("ValidationException: bad image")))
+    item = sandbox.start(None)
+
+    assert item["status"] == store.READY and "ValidationException" in item["error"]     # failed, to be retried
+    assert item["tokens"] == TWO_CALLS
+    assert _added(added) == {**TWO_CALLS, "model_id": store.default_model()}
+    assert ("TokensUsed", 3200) in emitted
+    month = store.table().get_item(Key={"pk": "USAGE#demo", "sk": time.strftime("%Y-%m", time.gmtime())})["Item"]
+    assert (month["input_tokens"], month["output_tokens"], month["cache_write_1h_tokens"]) == (2800, 400, 80)
+
+
+def test_a_turn_stopped_by_a_lost_lock_counts_its_tokens_in_the_runs_totals_and_usage(sandbox, monkeypatch):
+    added, emitted = _recorded(monkeypatch)
+    runs, init = [], factory_run.Run.__init__
+
+    def keep(self, payload):
+        init(self, payload)
+        runs.append(self)
+
+    monkeypatch.setattr(factory_run.Run, "__init__", keep)
+
+    async def stopped():
+        # The person stops the agent from the app: the item is no longer this sandbox's, and the heartbeat says so.
+        held = store.get_item("demo", "1")
+        store.table().update_item(Key={"pk": "ITEMS#demo", "sk": "1"}, UpdateExpression="SET lock_expires = :t",
+                                  ExpressionAttributeValues={":t": 1})
+        assert store.expire_lock({**held, "lock_expires": 1}, store.READY, "stopped")
+        runs[0].lost.set()
+
+    monkeypatch.setattr(factory_run, "build_agent", lambda *a, **k: _FailsMidTurn(between=stopped))
+    sandbox.start(None)
+
+    assert runs[0].tokens == {**TWO_CALLS, **{k: v // 2 for k, v in TWO_CALLS.items()}}     # the call before the stop
+    assert _added(added)["input_tokens"] == 1400 and _added(added)["cache_write_1h_tokens"] == 40
+    assert ("TokensUsed", 1600) in emitted and sandbox.opened == []
+
+
+def test_a_turn_that_finishes_is_counted_once_and_one_that_fails_once_too(monkeypatch):
+    monkeypatch.setattr(factory_run.store, "add_event", lambda *a, **k: None)
+    run = factory_run.Run({"project": {"id": "demo", "model_id": "m"}, "item": {"item_id": "1"}, "lock": {"owner": "o", "fence": 1}})
+    assert asyncio.run(run.ask(_FailsMidTurn(), "go")) == "still going"
+    assert run.tokens == TWO_CALLS and run.turn_usage == {}
+    with pytest.raises(RuntimeError):
+        asyncio.run(run.ask(_FailsMidTurn(error=RuntimeError("boom")), "go"))
+    assert run.tokens == {k: 2 * v for k, v in TWO_CALLS.items()} and run.turn_usage == {}
+
+
+def test_the_error_that_ends_a_turn_is_not_replaced_by_a_budget_error_from_counting_it(monkeypatch):
+    monkeypatch.setattr(factory_run.store, "add_event", lambda *a, **k: None)
+    run = factory_run.Run({"project": {"id": "demo", "model_id": "m", "max_tokens": 2000}, "item": {"item_id": "1"},
+                           "lock": {"owner": "o", "fence": 1}})
+    run.fold({"input_tokens": 1900, "output_tokens": 200})     # a review that failed took the run past its budget
+
+    class Refused:
+        async def stream_async(self, prompt):
+            raise RuntimeError("ValidationException: bad image")
+            yield       # (an async generator, as the library's stream is)
+
+    # Counting the turn would end the attempt for its budget, but the error that ended the turn is what is raised.
+    with pytest.raises(RuntimeError, match="ValidationException"):
+        asyncio.run(run.ask(Refused(), "go"))
+    assert factory_run.total_tokens(run.tokens) == 2100
+
+    # The next turn that finishes ends the attempt for its budget, as it would have anyway.
+    with pytest.raises(factory_run.GaveUp, match="more than its budget of 2,000 tokens"):
+        asyncio.run(run.ask(ScriptedAgent([]), "go"))
+
+
+def test_a_review_that_fails_counts_what_it_used(monkeypatch):
+    async def answer(reviewer, prompt):
+        reviewer.event_loop_metrics.accumulated_usage.update({"inputTokens": 700, "outputTokens": 30, "totalTokens": 730})
+        raise RuntimeError("ThrottlingException")
+
+    monkeypatch.setattr(review, "invoke", answer)
+    run = factory_run.Run({"project": {"id": "demo", "model_id": "m"}, "item": {"item_id": "1"}, "lock": {"owner": "o", "fence": 1}})
+    with pytest.raises(RuntimeError, match="ThrottlingException"):
+        asyncio.run(factory_run._counting_failures(run, review.review("us.anthropic.claude-fable-5-2", "t", "b", "diff")))
+    assert (run.tokens["input_tokens"], run.tokens["output_tokens"]) == (700, 30)

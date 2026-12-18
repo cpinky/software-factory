@@ -289,12 +289,16 @@ class Run:
         key = f"runs/{self.pid}/{self.item_id}/attempt-{self.fence}/live.json"
         while not self._stop.wait(LIVE_SECONDS):
             try:
+                # Every count new_usage() keeps, the turn in progress included, so the app can price the run as it goes.
+                usage = {key: self.tokens[key] + self.turn_usage.get(key, 0) for key in self.tokens}
                 body = json.dumps({
                     "at": time.time(),                       # the sandbox is alive
                     "active_at": self.active_at,             # the model is producing output
-                    "tokens": total_tokens(self.tokens) + total_tokens(self.turn_usage), "budget": self.setting("max_tokens"),
+                    "tokens": total_tokens(usage), "budget": self.setting("max_tokens"),
                     # of those tokens, how many the prompt cache served and how many were written to it
-                    **{key: self.tokens[key] + self.turn_usage.get(key, 0) for key in ("cache_read_tokens", "cache_write_tokens")},
+                    # (kept at the top level too, as older versions of the desktop app read them there)
+                    **{key: usage[key] for key in ("cache_read_tokens", "cache_write_tokens")},
+                    "usage": usage, "model_id": self.model_id,
                     "calls": sum(1 for entry in list(self.transcript) if entry.get("type") == "tool_call"),
                     "steps": self.recent_steps()}, default=str)
                 if body != last:
@@ -330,6 +334,8 @@ class Run:
     def save(self, status: str | None = None, release: bool = False, **attrs) -> None:
         """Write to our item; raises LostLock if it isn't ours any more."""
         self.check_lock()
+        if "tokens" in attrs:      # the model the tokens were spent on, so the app can price the latest run
+            attrs.setdefault("tokens_model", self.model_id)
         if not store.update_locked(self.pid, self.item_id, self.owner, self.fence, status=status, release=release, **attrs):
             self.lost.set()
             raise LostLock()

@@ -277,9 +277,23 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   used; they are still counted and shown. Prompt caching is on, and tokens
   the model read from its cache count toward the month and the budget like
   any others. Enter your model's input and output prices there
-  and token counts also show an estimated cost. The estimate uses the prices
-  you typed, not your AWS bill, and prices every input token at the input
-  price: cached tokens are billed for less, so it reads high.
+  and token counts also show an estimated cost when the AWS Price List can't
+  be read. That estimate uses the prices you typed, not your AWS bill, and
+  prices every input token at the input price: cached tokens are billed for
+  less, so it reads high.
+- **Live cost of a running item**: while an agent works an item, its sandbox
+  saves its progress file (`runs/<project>/<item>/attempt-<n>/live.json`)
+  every 10 seconds with the run's full usage (input, output, cache read,
+  cache write and 1-hour cache write tokens, the turn in progress included)
+  and its model id. The item's details show that run's dollars so far next to
+  its token count, each kind of token at its own AWS Price List price, so the
+  figure grows as the run goes. A finished run's "Tokens … ≈ $" line is priced
+  the same way, on the model the run used. When the Price List has no price
+  for the model, only the token count is shown (never $0); when the Price List
+  can't be read, the project's own prices are used, as above. A progress file
+  from a run started before an upgrade shows its token count alone. The live
+  figure is only a view: the month's total and its daily, per-model records
+  are still written once, when a run ends, so no run is counted twice.
 
 ### Reviewing the diff before a pull request opens
 

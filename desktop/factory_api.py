@@ -409,6 +409,10 @@ class FactoryApi:
                         for t in item.get("plan") or []]
         view["events"] = [self._event_view(e) for e in store.list_events(project_id, item_id)]
         view["artifacts"] = self._artifacts(project_id, item_id)
+        # The latest run's tokens in dollars, on the model the run used (the project's, for runs saved before it was kept).
+        model_id = item.get("tokens_model") or project.get("model_id") or store.default_model()
+        priced = self._run_cost(item.get("tokens"), model_id)
+        view["tokens_cost"], view["price_list"] = priced["cost"], priced["price_list"]
         return view
 
     def factory_issue(self, project_id: str, issue_id: str) -> dict:
@@ -537,7 +541,22 @@ class FactoryApi:
         except (ClientError, BotoCoreError, ValueError):   # nothing saved yet: the sandbox is still starting
             return {"steps": [], "at": None}
         return {"steps": live.get("steps") or [], "at": live.get("at"), "tokens": live.get("tokens") or 0,
-                "active_at": live.get("active_at"), "budget": live.get("budget") or 0, "calls": live.get("calls") or 0}
+                "active_at": live.get("active_at"), "budget": live.get("budget") or 0, "calls": live.get("calls") or 0,
+                **self._run_cost(live.get("usage"), live.get("model_id") or "")}
+
+    @staticmethod
+    def _run_cost(usage, model_id: str) -> dict:
+        """What one run's tokens cost at the AWS Price List's prices: `cost` in dollars, None without a price
+        for the model or without the counts to price (a progress file from before they were saved). `price_list`
+        says whether the Price List could be read, so the app knows to fall back to the project's own prices."""
+        try:
+            prices = pricing.PRICES.get(config.REGION)
+        except Exception:  # noqa: BLE001 - the token counts are still worth showing
+            return {"cost": None, "price_list": False}
+        if not isinstance(usage, dict) or not model_id:
+            return {"cost": None, "price_list": True}
+        counts = {key: int(usage.get(key) or 0) for key in pricing.USAGE_KEYS}
+        return {"cost": pricing.run_cost(counts, model_id, prices), "price_list": True}
 
     # ---- reviewing and merging ----------------------------------------------
 

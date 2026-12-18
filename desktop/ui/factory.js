@@ -1773,9 +1773,16 @@
     const target = targetOf(i, project(pid));
     if (target) facts.push(["Target branch", `<span class="branch wraps" title="${targetTip(i, target)}">${esc(target)}</span>`]);
     if (i.rework_count) facts.push(["Reworked", `${plural(i.rework_count, "time")}${i.rework_exhausted ? " (limit reached)" : ""}`]);
-    const tokens = tokenCount(i.tokens);
-    const cost = costOf(i.tokens, project(pid));
-    if (tokens) facts.push(["Tokens", `${fmtTokens(tokens)}${cost ? ` · ≈ ${cost}` : ""} <span class="muted">(latest run)</span>`]);
+    // A working item shows the run in hand, priced from its progress file (factory_live); a finished run is
+    // priced at the AWS Price List's prices (tokens_cost), or the project's own when the Price List can't be read.
+    const live = working ? liveFor(i) : null;
+    if (live?.tokens) {
+      facts.push(["Tokens", `${fmtTokens(live.tokens)}${live.cost != null ? ` · ≈ ${fmtUsd(live.cost)}` : ""} <span class="muted">(this run so far)</span>`]);
+    } else {
+      const tokens = tokenCount(i.tokens);
+      const cost = i.tokens_cost != null ? fmtUsd(i.tokens_cost) : i.price_list ? "" : costOf(i.tokens, project(pid));
+      if (tokens) facts.push(["Tokens", `${fmtTokens(tokens)}${cost ? ` · ≈ ${cost}` : ""} <span class="muted">(latest run)</span>`]);
+    }
     if (working && i.lock_expires) {
       const left = Math.round(i.lock_expires - Date.now() / 1000);
       facts.push(["Lock", `held by ${esc((i.lock_owner || "").slice(0, 18))}… · ${left > 0 ? `renews within ${left}s` : "expired, will be reassigned"}`]);
@@ -2176,7 +2183,8 @@
     return { level: "ok", text: stepAt ? `Working. Last step ${ago(stepAt)}.` : "Working.", short: stepAt ? ago(stepAt) : "working" };
   }
 
-  const spendText = (live) => (live?.tokens ? `${fmtTokens(live.tokens)}${live.budget ? ` of ${fmtTokens(live.budget)}` : ""} tokens` : "");
+  // The run's dollars so far (factory_live prices its progress file at the AWS Price List's prices); none without a price.
+  const spendText = (live) => (live?.tokens ? `${fmtTokens(live.tokens)}${live.budget ? ` of ${fmtTokens(live.budget)}` : ""} tokens${live.cost != null ? ` · ≈ ${fmtUsd(live.cost)} so far` : ""}` : "");
 
   /** What the working agent is doing right now. It sits near the top of the drawer and reads
    *  newest first, as History does, so the two read as one timeline with the present on top. */

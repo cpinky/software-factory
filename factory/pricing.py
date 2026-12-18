@@ -188,6 +188,14 @@ def cost(usage: dict, price: dict) -> float:
             + write_1h * price.get("cache_write_1h", rate_write)) / 1_000_000
 
 
+def run_cost(usage: dict, model_id: str, prices: dict) -> float | None:
+    """Dollars for one run's `usage` on `model_id`, or None when the Price List has no price for the model
+    (never $0 for a model it can't price)."""
+    name = match(model_id or "", prices) if model_id else None
+    price = prices.get(name) if name else None
+    return round(cost(usage, price), 6) if price else None
+
+
 def _add(total: dict, usage: dict) -> None:
     for key in USAGE_KEYS:
         total[key] = total.get(key, 0) + (usage.get(key) or 0)

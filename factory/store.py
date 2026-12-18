@@ -316,20 +316,25 @@ def get_model_usage(project_id: str, since: str) -> list[dict]:
              **{key: int(r.get(key) or 0) for key in USAGE_FIELDS}} for r in map(_plain, found)]
 
 
-def keep_earlier_model(project_id: str, model_id: str, month: str | None = None) -> None:
+def keep_earlier_model(project_id: str, model_id: str, month: str | None = None, assumed: bool = False) -> None:
     """Note on the project's record for the month that `model_id` ran the tokens it has no record by
     model for (see get_model_usage), so they keep their price when the project's model setting changes.
-    The first model noted for a month stays: it is the one in effect before the setting first changed."""
+    The first model noted for a month stays: it is the one in effect before the setting first changed.
+    `assumed` says `model_id` is only taken to have run them, as it can't be known."""
     if model_id:
-        _update({"pk": f"USAGE#{project_id}", "sk": month or _month()}, {"earlier_model_id": model_id},
+        _update({"pk": f"USAGE#{project_id}", "sk": month or _month()},
+                {"earlier_model_id": model_id, **({"earlier_model_assumed": True} if assumed else {})},
                 condition="attribute_not_exists(earlier_model_id)")
 
 
 def get_usage(project_id: str, month: str | None = None) -> dict:
-    """A project's tokens for the month; with `earlier_model_id` when keep_earlier_model noted one."""
+    """A project's tokens for the month; with `earlier_model_id` when keep_earlier_model noted one
+    (and `earlier_model_assumed` when it was noted as an assumption)."""
     month = month or _month()
     found = _plain(table().get_item(Key={"pk": f"USAGE#{project_id}", "sk": month}).get("Item") or {})
     earlier = {"earlier_model_id": found["earlier_model_id"]} if found.get("earlier_model_id") else {}
+    if earlier and found.get("earlier_model_assumed"):
+        earlier["earlier_model_assumed"] = True
     return {**earlier, "month": month, "input_tokens": int(found.get("input_tokens") or 0),
             "output_tokens": int(found.get("output_tokens") or 0), "runs": int(found.get("runs") or 0),
             "cache_read_tokens": int(found.get("cache_read_tokens") or 0),      # absent from records made before caching

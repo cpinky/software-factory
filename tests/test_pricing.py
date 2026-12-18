@@ -473,6 +473,7 @@ def test_changing_the_factorys_default_model_never_changes_what_past_runs_of_a_p
     store.put_project({"id": "own", "repo_url": "https://github.com/o/s", "tracker": {"type": "github"}, "model_id": SOL}, new=True)
     table.add_usage("own", 1_000_000, 0)
     before = FactoryApi._project_view(store.get_project("demo"), [])["cost"]
+    own_before = FactoryApi._project_view(store.get_project("own"), [])["cost"]
     monkeypatch.setattr(setup_api.SetupApi, "_require_model", staticmethod(lambda region, model_id: None))
     api = FactoryApi.__new__(FactoryApi)
     api._factory = lambda: {}
@@ -481,4 +482,7 @@ def test_changing_the_factorys_default_model_never_changes_what_past_runs_of_a_p
     after = FactoryApi._project_view(store.get_project("demo"), [])["cost"]
     assert after["total"] == pytest.approx(before["total"]) == pytest.approx(3 * 5.5)
     assert [(m["model_id"], m["assumed"]) for m in after["models"] if m.get("earlier")] == [(OPUS, False)]
-    assert "earlier_model_id" not in store.get_usage("own")                # a project with its own model didn't run on the default
+    # A project with its own model and no note yet keeps its price too, still marked as an assumption.
+    own_after = FactoryApi._project_view(store.get_project("own"), [])["cost"]
+    assert own_after["total"] == pytest.approx(own_before["total"]) == pytest.approx(5.5)
+    assert [(m["model_id"], m["assumed"]) for m in own_after["models"] if m.get("earlier")] == [(OPUS, True)]

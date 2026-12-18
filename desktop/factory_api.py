@@ -244,7 +244,7 @@ class FactoryApi:
             earlier = usage.get("earlier_model_id") or ""
             return pricing.summarize(records, pricing.PRICES.get(config.REGION), usage, earlier or store.default_model(), today,
                                      names=pricing.names_or_none(config.REGION), manual=config.price_names(),
-                                     assumed=not earlier)
+                                     assumed=not earlier or bool(usage.get("earlier_model_assumed")))
         except Exception as exc:  # noqa: BLE001 - the token counts are still worth showing
             return {"total": None, "days": [], "models": [], "unpriced": [], "partial": False, "currency": "USD", "error": str(exc)[:300]}
 
@@ -1308,11 +1308,11 @@ class FactoryApi:
         SetupApi._require_model(self._factory_config()[0], model_id)
         previous = store.default_model()
         if previous != model_id:
-            # Projects without a model of their own ran on the default until now: note it for their tokens with no
-            # record of their model, so the new default doesn't re-price them.
+            # Tokens with no record of their model are priced at the default until a note says otherwise: note it
+            # for every project (a note already made stays), so the new default doesn't re-price them. A project
+            # without a model of its own ran on it; for one with its own, it stays an assumption.
             for project in store.list_projects():
-                if not project.get("model_id"):
-                    store.keep_earlier_model(project["id"], previous)
+                store.keep_earlier_model(project["id"], previous, assumed=bool(project.get("model_id")))
         store.set_default_model(model_id)
         if hasattr(self, "_save_config"):
             self._save_config(model_id=model_id)

@@ -239,9 +239,12 @@ class FactoryApi:
         since = min(f"{usage['month']}-01", pricing.last_days(today)[0])
         try:
             records = store.get_model_usage(project["id"], since)
-            model_id = project.get("model_id") or store.default_model()
-            return pricing.summarize(records, pricing.PRICES.get(config.REGION), usage, model_id, today,
-                                     names=pricing.names_or_none(config.REGION), manual=config.price_names())
+            # Tokens with no record of their model: at the model noted when the project's setting last changed
+            # (store.keep_earlier_model), never at the project's model now; without a note, the factory's default, as an assumption.
+            earlier = usage.get("earlier_model_id") or ""
+            return pricing.summarize(records, pricing.PRICES.get(config.REGION), usage, earlier or store.default_model(), today,
+                                     names=pricing.names_or_none(config.REGION), manual=config.price_names(),
+                                     assumed=not earlier or bool(usage.get("earlier_model_assumed")))
         except Exception as exc:  # noqa: BLE001 - the token counts are still worth showing
             return {"total": None, "days": [], "models": [], "unpriced": [], "partial": False, "currency": "USD", "error": str(exc)[:300]}
 
@@ -799,6 +802,10 @@ class FactoryApi:
                                              form.get("repo_private") is not False,
                                              **({"project": project} if project.get("github_secret_id") else {}))
             project.update(repo_url=created_repo["url"], base_branch=created_repo["default_branch"])
+        if existing and (existing.get("model_id") or None) != project["model_id"]:
+            # The month's tokens with no record of their model ran on the model in effect until now: note it, so
+            # the new setting doesn't re-price them.
+            store.keep_earlier_model(project_id, existing.get("model_id") or store.default_model())
         store.put_project({k: v for k, v in project.items() if k not in ("pk", "sk") and v is not None}, new=not existing)
         project = store.get_project(project_id)
 
@@ -1279,6 +1286,13 @@ class FactoryApi:
             raise RuntimeError("This deployment was made before the model could be changed here. "
                                "Run setup and choose Update the deployment once; after that it can.")
         SetupApi._require_model(self._factory_config()[0], model_id)
+        previous = store.default_model()
+        if previous != model_id:
+            # Tokens with no record of their model are priced at the default until a note says otherwise: note it
+            # for every project (a note already made stays), so the new default doesn't re-price them. A project
+            # without a model of its own ran on it; for one with its own, it stays an assumption.
+            for project in store.list_projects():
+                store.keep_earlier_model(project["id"], previous, assumed=bool(project.get("model_id")))
         store.set_default_model(model_id)
         if hasattr(self, "_save_config"):
             self._save_config(model_id=model_id)

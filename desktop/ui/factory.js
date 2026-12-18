@@ -524,7 +524,11 @@
     const c = p.cost;
     if (!c || c.total == null || !c.models.length) return "";
     const days = c.days.map((d, i) => `<tr><td>${dayLabel(d.day, i, c.days.length)}</td><td class="num">${fmtUsd(d.cost)}</td></tr>`).join("");
-    const models = c.models.map((m) => `<tr title="${esc(m.model_id)}"><td>${esc(m.name || m.model_id)}<small>${fmtTokens(m.input_tokens + m.output_tokens)} tokens</small></td>
+    // Tokens with no record of their model have a line of their own that says which model priced them.
+    const modelLabel = (m) => (m.earlier
+      ? `${esc(m.label || "Earlier runs (model not recorded)")}<small>priced at ${esc(m.name || m.model_id)}${m.assumed ? " (assumed: the factory's default model)" : ""}</small>`
+      : esc(m.name || m.model_id));
+    const models = c.models.map((m) => `<tr title="${esc(m.model_id)}"><td>${modelLabel(m)}<small>${fmtTokens(m.input_tokens + m.output_tokens)} tokens</small></td>
       <td class="num">${m.priced ? fmtUsd(m.cost) : '<span class="muted">no price</span>'}</td></tr>`).join("");
     return `<span class="meta-sep">·</span><span class="f-cost${F.costOpen ? " open" : ""}">
       <button class="meta-link" data-cost aria-expanded="${!!F.costOpen}" aria-haspopup="dialog" title="This month's spend at AWS Price List prices${c.partial ? ", leaving out the models with no price" : ""}">≈ ${fmtUsd(c.total)}${c.partial ? "+" : ""} this month</button>

@@ -50,6 +50,8 @@ CLOSED_LAG_SECONDS = 30    # how long a tracker's issue list may still show an i
 BACKLOG_CACHE_SECONDS = 20 # the board polls every few seconds; the tracker's API shouldn't be
 BACKLOG_ALL_CACHE_SECONDS = 120   # the whole backlog ("See all") can take many requests to the tracker: reread it less often
 
+LIVE_CACHE_SECONDS = 5     # a progress file read for the header is reused by the item's live view (and back) this long
+LIVE_STALE_SECONDS = 120   # a running agent saves its progress file every 10 seconds: one this old is from a run that ended
 MAX_RELATED_REPOS = 8
 # Where a repo names the other repos it belongs with.
 _REFERENCE_FILES = (".gitmodules", "package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml",
@@ -135,6 +137,9 @@ class FactoryApi:
     # Issues closed from here moments ago: (project id, issue id) -> until when the tracker's list isn't trusted about them.
     # A tracker's list of open issues lags its own writes by a few seconds, so a just-closed issue is still in it.
     _factory_closed: dict[tuple[str, str], float] = {}
+    # Progress files read moments ago: (project id, item id, attempt) -> (until when, its contents). Shared by the
+    # project header's "in progress" cost and the item's live view, which poll the same files a few seconds apart.
+    _factory_live_reads: dict[tuple[str, str, str], tuple[float, dict]] = {}
 
     # ---- connection --------------------------------------------------------
 
@@ -229,7 +234,71 @@ class FactoryApi:
             spent = view["usage"]["input_tokens"] + view["usage"]["output_tokens"]
             view["over_budget"] = view["monthly_token_budget"] is not None and spent >= view["monthly_token_budget"]
             view["cost"] = FactoryApi._project_cost(project, view["usage"])
+            view["in_progress"] = FactoryApi._in_progress(project["id"], items)
         return view
+
+    @staticmethod
+    def _read_live(project_id: str, item_id: str, attempt) -> dict | None:
+        """An attempt's progress file (runs/<project>/<item>/attempt-<n>/live.json), or None when there is
+        none yet. A read is kept for LIVE_CACHE_SECONDS, so the header and the item's live view share it."""
+        key = (project_id, item_id, str(attempt))
+        now = time.time()
+        with FactoryApi._factory_state_lock:
+            region, bucket = config.REGION, config.BUCKET_NAME
+            cached = FactoryApi._factory_live_reads.get(key)
+            if cached and cached[0] > now:
+                return cached[1]
+        if not bucket:
+            return None
+        try:
+            body = boto3.client("s3", region_name=region).get_object(
+                Bucket=bucket, Key=f"runs/{project_id}/{item_id}/attempt-{attempt}/live.json")["Body"].read()
+            live = json.loads(body)
+        except (ClientError, BotoCoreError, ValueError):   # nothing saved yet: the sandbox is still starting
+            return None
+        if not isinstance(live, dict):
+            return None
+        with FactoryApi._factory_state_lock:
+            reads = FactoryApi._factory_live_reads
+            for old in [k for k, (until, _) in reads.items() if until <= now]:
+                del reads[old]
+            reads[key] = (now + LIVE_CACHE_SECONDS, live)
+        return live
+
+    @staticmethod
+    def _in_progress(project_id: str, items: list[dict]) -> dict | None:
+        """What the project's running items have cost so far, from their progress files: shown beside the
+        month's total, never added to it or to the stored usage (a run's tokens are recorded once, when it ends).
+        None when nothing is running, without reading anything. Only a live attempt counts: the item is
+        CLAIMED or RUNNING, the file is the one of its current attempt (its fence), its lock hasn't expired,
+        and the agent saved the file in the last LIVE_STALE_SECONDS. An attempt that ended has its usage in
+        the records already, and its file is left alone."""
+        now = time.time()
+        running = [i for i in items if i["status"] in store.ACTIVE and i.get("fence") is not None
+                   and int(i.get("lock_expires") or 0) >= now]
+        if not running:
+            return None
+        try:
+            prices = pricing.PRICES.get(config.REGION)
+        except Exception:  # noqa: BLE001 - the month's total says why there are no prices
+            prices = None
+        lines = []
+        for item in running:
+            live = FactoryApi._read_live(project_id, item["item_id"], item["fence"])
+            if not live or not isinstance(live.get("at"), (int, float)) or now - live["at"] > LIVE_STALE_SECONDS:
+                continue
+            model_id = live.get("model_id") or ""
+            usage = live.get("usage")
+            counts = {key: int(usage.get(key) or 0) for key in pricing.USAGE_KEYS} if isinstance(usage, dict) else {}
+            name = pricing.match(model_id, prices) if prices and model_id else None
+            usd = pricing.run_cost(counts, model_id, prices) if prices and model_id and counts else None
+            lines.append({"item_id": item["item_id"], "title": item.get("title") or "", "model_id": model_id, "name": name or "",
+                          "priced": usd is not None, "cost": usd or 0.0, "tokens": live.get("tokens") or 0})
+        if not lines:
+            return None
+        total = round(sum(line["cost"] for line in lines), 6) if any(line["priced"] for line in lines) else None
+        return {"total": total, "partial": total is not None and not all(line["priced"] for line in lines),
+                "items": lines, "unpriced": sorted({line["model_id"] or "unknown model" for line in lines if not line["priced"]})}
 
     @staticmethod
     def _project_cost(project: dict, usage: dict) -> dict:
@@ -536,14 +605,11 @@ class FactoryApi:
         """What the agent working an item has done in the last minutes."""
         self._factory()
         item = store.get_item(project_id, item_id)
-        s3, bucket = self._factory_bucket()
+        _, bucket = self._factory_bucket()
         if not item or item["status"] not in store.ACTIVE or not bucket:
             return {"steps": [], "at": None}
-        key = f"runs/{project_id}/{item_id}/attempt-{item.get('fence')}/live.json"
-        try:
-            body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
-            live = json.loads(body)
-        except (ClientError, BotoCoreError, ValueError):   # nothing saved yet: the sandbox is still starting
+        live = self._read_live(project_id, item_id, item.get("fence"))
+        if live is None:     # nothing saved yet: the sandbox is still starting
             return {"steps": [], "at": None}
         return {"steps": live.get("steps") or [], "at": live.get("at"), "tokens": live.get("tokens") or 0,
                 "active_at": live.get("active_at"), "budget": live.get("budget") or 0, "calls": live.get("calls") or 0,

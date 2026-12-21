@@ -205,3 +205,34 @@ def test_the_session_views_header_is_left_as_it_was(browser):
     }""")
     assert styles == ["nowrap", "8px", "normal", "none", "visible", "1", "196px", "147px"]
     page.close()
+
+
+COST = {"month": "2025-06", "currency": "USD", "total": 12.4, "partial": False, "unpriced": [], "error": "",
+        "days": [{"day": "2025-06-08", "cost": 1.0}, {"day": "2025-06-09", "cost": 2.0}, {"day": "2025-06-10", "cost": 3.0}],
+        "models": [{"model_id": "us.anthropic.claude-opus-5-5-v1:0", "name": "Claude Opus 5.5", "priced": True, "cost": 12.4,
+                    "input_tokens": 60_000_000, "output_tokens": 2_700_000}]}
+IN_PROGRESS = {"total": 1.85, "partial": True, "unpriced": ["us.example.mystery-1-v1:0"], "items": [
+    {"item_id": "2", "title": "Item 2", "model_id": "us.anthropic.claude-opus-5-5-v1:0", "name": "Claude Opus 5.5",
+     "priced": True, "cost": 1.85, "tokens": 900_000},
+    {"item_id": "5", "title": "Item 5", "model_id": "us.example.mystery-1-v1:0", "name": "", "priced": False, "cost": 0.0, "tokens": 2000}]}
+
+
+def test_running_items_cost_shows_beside_the_months_total_as_in_progress(browser):
+    page = open_project(browser, {**NO_LIMIT, "cost": COST, "in_progress": IN_PROGRESS})
+    button = page.locator("#f-meta [data-cost]")
+    assert button.inner_text() == "≈ $12.40 this month + $1.85+ in progress"
+    assert "leaving out the models with no price" in button.get_attribute("title")
+    pop = page.locator("#f-meta .f-cost-pop")
+    heads = pop.locator(".f-cost-h").all_inner_texts()
+    assert [h.lower() for h in heads] == ["in progress", "daily spend (utc)", "models used in 2025-06"]
+    first = pop.locator("table").first.inner_text()
+    assert "#2 Item 2" in first and "Claude Opus 5.5" in first and "$1.85" in first and "no price" in first
+    assert page.errors == []
+    page.close()
+
+
+def test_with_nothing_running_there_is_no_in_progress_text(browser):
+    page = open_project(browser, {**NO_LIMIT, "cost": COST, "in_progress": None})
+    assert page.locator("#f-meta [data-cost]").inner_text() == "≈ $12.40 this month"
+    assert "in progress" not in page.locator("#f-meta").inner_text().lower()
+    page.close()

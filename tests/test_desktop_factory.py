@@ -1256,6 +1256,128 @@ def test_a_model_the_price_list_has_no_price_for_gives_no_dollars_not_zero(api, 
     assert live["tokens"] == 2000 and live["cost"] is None and live["price_list"] is True
 
 
+def _header(api) -> dict:
+    return next(p for p in api.factory_overview()["projects"] if p["id"] == "demo")
+
+
+RUN_USAGE = {"input_tokens": 1_000_000, "output_tokens": 100_000, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_1h_tokens": 0}
+RUN_COST = 1 * 4.4 + 0.1 * 22.0
+
+
+def test_a_running_items_live_cost_shows_in_the_header_as_in_progress_and_joins_the_month_once_when_it_ends(api, monkeypatch, price_list):
+    import time as clock
+
+    price_list["Claude Opus 5.5"] = OPUS_PRICE
+    store.add_usage("demo", 2_000_000, 0, model_id=OPUS)              # an earlier run this month: $8.80
+    _live_file(monkeypatch, {"at": clock.time(), "tokens": 1_100_000, "usage": RUN_USAGE, "model_id": OPUS, "steps": []})
+    for view in (_header(api), api.factory_board("demo")["project"]):
+        assert view["cost"]["total"] == pytest.approx(8.8)                       # the month's total is what is recorded
+        assert view["cost"]["days"][-1]["cost"] == pytest.approx(8.8)
+        ip = view["in_progress"]
+        assert ip["total"] == pytest.approx(RUN_COST) and ip["partial"] is False and ip["unpriced"] == []
+        assert ip["items"] == [{"item_id": "5", "title": "Add a health check", "model_id": OPUS, "name": "Claude Opus 5.5",
+                                "priced": True, "cost": pytest.approx(RUN_COST), "tokens": 1_100_000}]
+    assert store.get_usage("demo")["input_tokens"] == 2_000_000                  # nothing was written to the records
+
+    # The run ends: its item is released and its usage recorded, and its progress file stays behind in S3.
+    item = store.get_item("demo", "5")
+    store.update_locked("demo", "5", "agent-1", int(item["fence"]), status=store.IN_REVIEW, release=True)
+    store.add_usage("demo", RUN_USAGE["input_tokens"], RUN_USAGE["output_tokens"], model_id=OPUS)
+    FactoryApi._factory_live_reads = {}
+    header = _header(api)
+    assert header["in_progress"] is None
+    assert header["cost"]["total"] == pytest.approx(8.8 + RUN_COST)               # counted once
+    assert header["cost"]["days"][-1]["cost"] == pytest.approx(8.8 + RUN_COST)
+
+
+def test_an_ended_attempts_progress_file_is_not_counted(api, monkeypatch, price_list):
+    import time as clock
+
+    import boto3
+
+    from factory import config
+
+    price_list["Claude Opus 5.5"] = OPUS_PRICE
+    _live_file(monkeypatch, {"at": clock.time(), "tokens": 1_100_000, "usage": RUN_USAGE, "model_id": OPUS, "steps": []})
+    first = store.get_item("demo", "5")
+    # The attempt failed and the item went back to the queue; a new attempt is claimed but hasn't saved a file yet.
+    store.update_locked("demo", "5", "agent-1", int(first["fence"]), status=store.READY, release=True)
+    store.claim_item("demo", "5", "agent-2")
+    assert _header(api)["in_progress"] is None                                    # attempt 1's file is not read for attempt 2
+
+    # A file the agent stopped saving long ago (the sandbox is gone) is not counted either.
+    item = store.get_item("demo", "5")
+    boto3.client("s3", region_name=config.REGION).put_object(
+        Bucket="runs-bucket", Key=f"runs/demo/5/attempt-{item['fence']}/live.json",
+        Body=json.dumps({"at": clock.time() - 3600, "usage": RUN_USAGE, "model_id": OPUS}).encode())
+    assert _header(api)["in_progress"] is None
+
+    # Nor one whose item's lock has run out: the agent lost it, and its usage was recorded as it stopped.
+    FactoryApi._factory_live_reads = {}
+    boto3.client("s3", region_name=config.REGION).put_object(
+        Bucket="runs-bucket", Key=f"runs/demo/5/attempt-{item['fence']}/live.json",
+        Body=json.dumps({"at": clock.time(), "usage": RUN_USAGE, "model_id": OPUS}).encode())
+    assert _header(api)["in_progress"]["total"] == pytest.approx(RUN_COST)
+    store.renew_lock("demo", "5", "agent-2", int(item["fence"]), ttl=-10)
+    assert _header(api)["in_progress"] is None
+
+
+def test_a_running_item_whose_model_has_no_price_adds_nothing_and_is_named_as_left_out(api, monkeypatch, price_list):
+    import time as clock
+
+    price_list["Claude Opus 5.5"] = OPUS_PRICE
+    mystery = "us.example.mystery-1-v1:0"
+    _live_file(monkeypatch, {"at": clock.time(), "tokens": 2000, "model_id": mystery, "steps": [],
+                             "usage": {"input_tokens": 1000, "output_tokens": 1000}})
+    ip = _header(api)["in_progress"]
+    assert ip["total"] is None and ip["unpriced"] == [mystery]
+    assert ip["items"][0]["priced"] is False and ip["items"][0]["cost"] == 0.0
+
+    # Beside a priced one, the total is the priced one's alone and says it leaves the other out.
+    store.upsert_item("demo", "6", {"title": "Speed up", "kind": "task"})
+    claimed = store.claim_item("demo", "6", "agent-2")
+    import boto3
+
+    from factory import config
+    boto3.client("s3", region_name=config.REGION).put_object(
+        Bucket="runs-bucket", Key=f"runs/demo/6/attempt-{claimed['fence']}/live.json",
+        Body=json.dumps({"at": clock.time(), "usage": RUN_USAGE, "model_id": OPUS}).encode())
+    ip = _header(api)["in_progress"]
+    assert ip["total"] == pytest.approx(RUN_COST) and ip["partial"] is True and ip["unpriced"] == [mystery]
+
+
+def test_with_nothing_running_no_progress_file_is_read(api, monkeypatch, price_list):
+    from factory import config
+
+    monkeypatch.setattr(config, "BUCKET_NAME", "runs-bucket")
+    store.upsert_item("demo", "5", {"title": "Add a health check", "kind": "task"})
+    reads = []
+    monkeypatch.setattr(FactoryApi, "_read_live", staticmethod(lambda *args: reads.append(args)))
+    assert _header(api)["in_progress"] is None and api.factory_board("demo")["project"]["in_progress"] is None
+    assert reads == []
+
+
+def test_the_header_and_the_live_view_share_one_read_of_a_progress_file(api, monkeypatch, price_list):
+    import time as clock
+
+    import boto3
+
+    price_list["Claude Opus 5.5"] = OPUS_PRICE
+    _live_file(monkeypatch, {"at": clock.time(), "tokens": 1_100_000, "usage": RUN_USAGE, "model_id": OPUS, "steps": []})
+    gets, real = [], boto3.client
+
+    def client(service, **kwargs):
+        made = real(service, **kwargs)
+        if service == "s3":
+            original = made.get_object
+            made.get_object = lambda **kw: gets.append(kw["Key"]) or original(**kw)
+        return made
+    monkeypatch.setattr(boto3, "client", client)
+    assert _header(api)["in_progress"]["total"] == pytest.approx(RUN_COST)
+    assert api.factory_live("demo", "5")["cost"] == pytest.approx(RUN_COST)
+    assert len(gets) == 1
+
+
 def test_an_items_latest_run_is_priced_from_the_price_list_or_left_to_the_projects_prices(api, monkeypatch, price_list):
     from factory import pricing
 

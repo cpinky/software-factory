@@ -301,6 +301,22 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   from a run started before an upgrade shows its token count alone. The live
   figure is only a view: the month's total and its daily, per-model records
   are still written once, when a run ends, so no run is counted twice.
+- **In progress, in the project header**: while items are running, the
+  header's cost reads, for example, "≈ $12.40 this month + $1.85 in
+  progress", and its breakdown has an "In progress" line with each running
+  item, its model and its cost so far. The app reads only the progress files
+  of the project's running items (none at all when nothing runs), priced as
+  above, and the read is shared with the item's live view for a few seconds.
+  It is added at display time only: never to the month's stored total or to
+  the daily rows. A progress file counts only while its attempt is live: the
+  item is starting or running, the file is the one of the item's current
+  attempt (its fence), the item's lock hasn't run out, and the agent saved
+  the file in the last two minutes. A finished, failed or stopped attempt's
+  file stays in S3 but is not counted again, as its usage is in the records:
+  when a run ends its "in progress" amount goes and the month's total and
+  today's row take it, once. A running item whose model has no Price List
+  price adds nothing, and the header marks the amount as leaving it out
+  ("+"), or says "in progress (no price)" when no running item has a price.
 
 ### Reviewing the diff before a pull request opens
 

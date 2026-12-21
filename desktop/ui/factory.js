@@ -506,7 +506,7 @@
     if (!u) return "";
     const spent = u.input_tokens + u.output_tokens;
     const limit = p.monthly_token_budget ?? null;      // null: this project has no monthly limit
-    if (!spent && limit === null) return "";
+    if (!spent && limit === null) return costHtml(p);     // nothing recorded yet: only what a running item has used, if anything
     const cost = p.cost?.total == null ? costOf(u, p) : "";     // the project's own prices, when the AWS Price List can't be read
     const cap = limit === null ? "" : ` of ${fmtTokens(limit)}`;
     const title = p.over_budget ? "The monthly token budget is spent, so queued work is waiting. Raise it or set it to no limit in the Configuration tab, or wait for next month."
@@ -519,23 +519,35 @@
     : new Date(`${day}T00:00:00Z`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" }));
 
   /** This month's dollars at the AWS Price List's prices (p.cost, factory_api._project_cost); hovering or
-   *  clicking it shows the last three days' spend and what each model cost. */
+   *  clicking it shows the last three days' spend and what each model cost. What the running items have cost
+   *  so far (p.in_progress, factory_api._in_progress) shows beside it, never added into it: a run's usage is
+   *  recorded when it ends, and from then on it is in the month's total instead. */
   function costHtml(p) {
     const c = p.cost;
-    if (!c || c.total == null || !c.models.length) return "";
-    const days = c.days.map((d, i) => `<tr><td>${dayLabel(d.day, i, c.days.length)}</td><td class="num">${fmtUsd(d.cost)}</td></tr>`).join("");
+    const ip = p.in_progress;
+    const month = !!(c && c.total != null && c.models.length);
+    if (!month && !ip) return "";
+    const days = month ? c.days.map((d, i) => `<tr><td>${dayLabel(d.day, i, c.days.length)}</td><td class="num">${fmtUsd(d.cost)}</td></tr>`).join("") : "";
     // Tokens with no record of their model have a line of their own that says which model priced them.
     const modelLabel = (m) => (m.earlier
       ? `${esc(m.label || "Earlier runs (model not recorded)")}<small>priced at ${esc(m.name || m.model_id)}${m.assumed ? " (assumed: the factory's default model)" : ""}</small>`
       : esc(m.name || m.model_id));
-    const models = c.models.map((m) => `<tr title="${esc(m.model_id)}"><td>${modelLabel(m)}<small>${fmtTokens(m.input_tokens + m.output_tokens)} tokens</small></td>
-      <td class="num">${m.priced ? fmtUsd(m.cost) : '<span class="muted">no price</span>'}</td></tr>`).join("");
+    const models = month ? c.models.map((m) => `<tr title="${esc(m.model_id)}"><td>${modelLabel(m)}<small>${fmtTokens(m.input_tokens + m.output_tokens)} tokens</small></td>
+      <td class="num">${m.priced ? fmtUsd(m.cost) : '<span class="muted">no price</span>'}</td></tr>`).join("") : "";
+    const running = ip ? ip.items.map((r) => `<tr title="${esc(r.model_id)}"><td>${esc(ref(r.item_id))}${r.title ? ` ${esc(r.title)}` : ""}<small>${esc(r.name || r.model_id || "model not known yet")} · ${fmtTokens(r.tokens)} tokens</small></td>
+      <td class="num">${r.priced ? fmtUsd(r.cost) : '<span class="muted">no price</span>'}</td></tr>`).join("") : "";
+    const monthText = month ? `≈ ${fmtUsd(c.total)}${c.partial ? "+" : ""} this month` : "";
+    const ipText = !ip ? "" : ip.total != null ? `${month ? " + " : "≈ "}${fmtUsd(ip.total)}${ip.partial ? "+" : ""} in progress`
+      : `${month ? " + " : ""}in progress (no price)`;
+    const leftOut = (month && c.partial) || (ip && (ip.partial || ip.total == null));
+    const unpriced = [...new Set([...(month ? c.unpriced : []), ...(ip ? ip.unpriced : [])])];
     return `<span class="meta-sep">·</span><span class="f-cost${F.costOpen ? " open" : ""}">
-      <button class="meta-link" data-cost aria-expanded="${!!F.costOpen}" aria-haspopup="dialog" title="This month's spend at AWS Price List prices${c.partial ? ", leaving out the models with no price" : ""}">≈ ${fmtUsd(c.total)}${c.partial ? "+" : ""} this month</button>
+      <button class="meta-link" data-cost aria-expanded="${!!F.costOpen}" aria-haspopup="dialog" title="${month ? "This month's spend" : "Spend"} at AWS Price List prices${ip ? ", and what the running items have used so far (added to the month when each run ends)" : ""}${leftOut ? ", leaving out the models with no price" : ""}">${monthText}${ipText}</button>
       <div class="f-cost-pop" role="dialog" aria-label="Spend breakdown">
-        <div class="f-cost-h">Daily spend (UTC)</div><table>${days}</table>
-        <div class="f-cost-h">Models used in ${esc(c.month)}</div><table>${models}</table>
-        <small class="muted">On-demand prices from the AWS Price List, by input, output and prompt-cache tokens (1-hour cache writes at their own price).${c.unpriced.length ? ` No price was found for ${c.unpriced.map(esc).join(", ")}.` : ""}</small>
+        ${ip ? `<div class="f-cost-h">In progress</div><table>${running}</table>` : ""}
+        ${month ? `<div class="f-cost-h">Daily spend (UTC)</div><table>${days}</table>
+        <div class="f-cost-h">Models used in ${esc(c.month)}</div><table>${models}</table>` : ""}
+        <small class="muted">On-demand prices from the AWS Price List, by input, output and prompt-cache tokens (1-hour cache writes at their own price).${ip ? " In progress is what the running items have used so far: each run joins the month's total when it ends." : ""}${unpriced.length ? ` No price was found for ${unpriced.map(esc).join(", ")}.` : ""}</small>
       </div></span>`;
   }
 

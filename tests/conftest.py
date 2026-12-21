@@ -170,6 +170,7 @@ def fresh_desktop_caches():
     """What the desktop app remembers between calls (the backlog, issues it just closed) is kept on the class."""
     from desktop.factory_api import FactoryApi
     FactoryApi._factory_backlogs, FactoryApi._factory_closed, FactoryApi._factory_conflict_checks = {}, {}, {}
+    FactoryApi._factory_live_reads = {}
 
 
 @pytest.fixture(autouse=True)
